@@ -1,0 +1,78 @@
+name: CyNCC Headless CPU CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  cpu-linux:
+    name: Linux (${{ matrix.compiler }} / ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [ gcc, clang ]
+        build_type: [ Release ]
+    steps:
+      - name: Checkout CyNCC
+        uses: actions/checkout@v4
+        with:
+          path: CyNCC
+
+      - name: Checkout CyNNL 0.4
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/CyNNL
+          path: CyNNL
+        continue-on-error: true
+
+      - name: Configure (Headless CPU-only)
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        env:
+          CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
+          CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
+        run: |
+          cmake -S CyNCC -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCYNCC_ENABLE_VULKAN=OFF \
+            -DCYNCC_BUILD_TESTS=ON \
+            -DCYNCC_BUILD_BENCHMARKS=OFF \
+            -DCYNCC_WARNINGS_AS_ERRORS=ON \
+            -DCYNNL_DIR=$PWD/CyNNL
+
+      - name: Build & Run cyncc-tests-cpu
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        run: |
+          cmake --build build-cpu --parallel
+          ctest --test-dir build-cpu --output-on-failure
+
+  cpu-windows:
+    name: Windows (MSVC Release)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout CyNCC
+        uses: actions/checkout@v4
+        with:
+          path: CyNCC
+
+      - name: Checkout CyNNL 0.4
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/CyNNL
+          path: CyNNL
+        continue-on-error: true
+
+      - name: Configure, Build & Test (Headless CPU-only)
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        shell: pwsh
+        run: |
+          cmake -S CyNCC -B build-cpu -G "Visual Studio 17 2022" -A x64 `
+            -DCYNCC_ENABLE_VULKAN=OFF `
+            -DCYNCC_BUILD_TESTS=ON `
+            -DCYNCC_BUILD_BENCHMARKS=OFF `
+            -DCYNCC_WARNINGS_AS_ERRORS=ON `
+            -DCYNNL_DIR="$PWD/CyNNL"
+          cmake --build build-cpu --config Release --parallel
+          ctest --test-dir build-cpu -C Release --output-on-failure

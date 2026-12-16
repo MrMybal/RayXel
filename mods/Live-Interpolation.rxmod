@@ -1,0 +1,4 @@
+# Generate a frame between each pair of real viewport frames.
+preset=realtime
+pipeline=restir-di-gi
+modules=upscale,nfi

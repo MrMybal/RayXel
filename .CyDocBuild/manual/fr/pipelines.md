@@ -1,0 +1,32 @@
+---
+id: pipelines
+title: Comparer les modes de rendu
+description: Choisir un pipeline, régler ses modules et lire les compteurs de performances.
+section: RayXel
+parent: overview
+order: 1
+sourceRevision: 1
+---
+
+## Choisir un point de départ {#choose}
+
+| Objectif | Point de départ | Ce qu’il faut observer |
+| --- | --- | --- |
+| Image fixe | **Presets**, puis **Balanced** ou **Quality** | Wavefront accumule les échantillons. Laissez la caméra immobile avant de juger le résultat d’OIDN. |
+| Explorer la lumière | **Pipeline**, puis ReSTIR DI/GI ou ReSTIR PT | Comparez la première image à la vue stabilisée. Les deux modes réutilisent des échantillons entre pixels et entre images. |
+| Essayer une représentation neuronale de la scène | `RayXel-CyNDL-Jeu.cmd` | Observez l’évolution de la lumière pendant la mise à jour des sondes. Réglez le nombre d’échantillons dans **CyNDL**. |
+| Évaluer les caches neuronaux | **Mods → Neural-Lab** | Testez un module à la fois avec le même cadrage sous Wavefront. |
+
+Un preset charge des réglages par défaut. Un mod est un fichier texte `.rxmod` qui sélectionne un preset et remplace certains de ses réglages. Chargez d’abord le preset, ajustez **Modules** et **Débruitage**, puis utilisez **Mods → Enregistrer la configuration** pour garder le résultat. Une entrée grisée indique une incompatibilité ou une dépendance manquante.
+
+## Comparer la même image {#compare}
+
+Lancez `RayXel-Live.cmd` pour essayer ReSTIR PT avec CyNKP. **Tab** place le brut à gauche et le résultat traité à droite. Faites glisser le séparateur avec le bouton droit. **F7** affiche le brut et **1** le résultat traité. En reconstruction 2×, la grille tracée a la moitié de la résolution affichée sur chaque axe.
+
+Utilisez **K** pour activer CyNKP, **M** pour son mode rapide et **U** pour la reconstruction 2× si disponible. Cy3DGNE renforce les détails. CyNFI insère des images intermédiaires pendant la lecture. Quittez la vue séparée pour les voir.
+
+## Lire la barre de titre {#time}
+
+**F11** affiche ou masque les compteurs. Les millisecondes mesurent une étape de rendu, traitements compris. Les FPS comptent les images présentées, attentes comprises. Avec CyNFI, la cadence entre parenthèses compte les images calculées. **F9** active ou retire la limite de 30 rendus par seconde. **Espace** met en pause. Une image fixe terminée affiche le temps total et zéro FPS au repos.
+
+Conservez le cadrage, la résolution et le nombre d’échantillons. Fermez les autres tâches qui utilisent le GPU avant de comparer les temps. Un changement de réglage peut réinitialiser l’historique temporel.

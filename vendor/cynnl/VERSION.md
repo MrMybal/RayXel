@@ -1,0 +1,67 @@
+# CyNNL 0.4.0
+
+[Français](VERSION.fr.md) · [README](README.md) · [Migration guide](docs/migration-0.4.md) · [Build manifest](docs/BuildManifest.md)
+
+This source snapshot uses **0.4.0**, as declared by CMake and exposed by the generated `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). No stable/alpha/beta designation or binary release is established by this snapshot. CyDoc **0.2.0** is a separate documentation dependency.
+
+0.4.0 prepares CyNNL for an engine that compiles its sources and owns the GPU: Cyngine and its renderer Cyveyl 2.3.0 (handoff sheet "Neural libraries"). Most changes are additive; what can break a 0.3 build is listed under [Breaking changes](#breaking-changes) and in the [migration guide](docs/migration-0.4.md). Notes of earlier versions are in the git history.
+
+## Highlights in 0.4.0
+
+### Nothing blocks in a frame
+
+- Every synchronous transfer has a `record…` form recorded into the host's command buffer, with staging the host owns (`StagingRange`): `recordUploadFromCpu`, `recordDownloadToCpu` + `applyDownloadToCpu`, `recordReinitialize`, `recordUploadMlpLayer`, `recordTrainStateReadback` + `decodeTrainState`. The synchronous forms are built on the same code and give the same bits.
+- Frozen weights: `setWeightsFrozen(true)` makes every training call record nothing (forward outputs still written), for reproducible frames; `recordReinitialize(cmd, staging, seed)` returns to a known state.
+
+### The engine owns threads, memory and shaders
+
+- `IParallelExecutor` / `setParallelExecutor`: the CPU path runs on the host's threads and creates none; `shutdownThreadPool()` frees CyNNL's own pool.
+- `setHostAllocator` routes the long-lived CPU memory (`cynnl::Vector<T>`, `HostAllocated`), with `hostMemoryStats()`. `ExternalVkContext::allocationCallbacks` is passed to every Vulkan create/destroy; `VkContext::deviceMemoryStats()` and `VkNetwork::allocatedDeviceMemoryBytes()` give the GPU memory.
+- No run-time shader compilation and no embedded SPIR-V required: `SpirvLibrary` loads the programs from a folder or from memory (`ExternalVkContext::shaderSource`); `spirvPrograms()` and `src/vk/programs.inc` list them; `CYNNL_EMBED_SPIRV=OFF` builds `cynnl_vk` without them.
+- The Vulkan headers and volk are Cyveyl's (1.4.350, `VK_NO_PROTOTYPES`), in `third_party/`; nothing is downloaded at configuration.
+
+### Two paths at run time, one inline interface
+
+- The path follows what the device **enabled** (never the vendor); `ExternalVkContext::disableCooperativeVector` / `disableCooperativeMatrix` force the paths without; `executionBackendName(activeInferBackend())` names the one in use.
+- `cynnlEvalInline(desc, networkId, net, in, out)` exists in `cynnl_inline_eval` (FP16) and `cynnl_inline_eval_coopvec` (CoopVec when the network holds CoopVec weights, FP16 otherwise) with the same signature: a host shader compiled with and without `CYVEYL_COOPVEC=1` changes nothing else. The network comes as bound buffers (`CynnlInlineBuffers`) or device addresses (`CynnlInlineAddresses`, `VkNetworkCreateInfo::deviceAddressBuffers`, `inlineInferAddresses`).
+- The public Slang modules take generic storage (`ICynnlArray<T>`, `ICynnlBytes`, `CynnlBytesAt`) and compile with Cyveyl's options (`-profile spirv_1_6 -fvk-use-scalar-layout -fvk-use-entrypoint-name`).
+
+### Images
+
+- `VkNetworkCreateInfo::imageInference` + `recordInferImages`: up to four input images (RGBA16F, RG16F, R32F...) with per-channel scale and offset, one output image, any region; bit-identical to `recordInfer`. `ComputeKernel` binds sampled and storage images (`ComputeKernelDesc::sampledImageCount` / `storageImageCount`).
+
+### Conventions and build
+
+- Space, unit, sign and resolution of every input and output are written at the top of `<cynnl/vk/network.hpp>`: CyNNL has no unit and no frame; the host maps its centimetres into each encoding's domain.
+- `CYNNL_CYNGINE_STRICT` / `CYNNL_CYNGINE_TIER` reproduce Cyngine's options and its four tiers; `scripts/validate_cyngine.py` builds and tests them on Windows and Linux (WSL). `docs/BuildManifest.md` lists sources, definitions, shader programs, system libraries and dependencies. Unity builds are supported.
+
+## Breaking changes
+
+1. **`cynnl::Vector<T>`:** `CpuNetwork` containers and `OptimizerState::m` / `v` use the host allocator; code that assigns them to a `std::vector` copies explicitly or takes a `std::span`.
+2. **Slang:** `CynnlCoopLayerMeta` moved to `cynnl_common` (re-exported by `cynnl_coopvec`); public functions gained deduced storage generics (calls compile unchanged).
+3. **Device requirements:** `shaderInt64` (with `bufferDeviceAddress`) and `shaderStorageImageWriteWithoutFormat` are requested; without them only the features that need them are `Unsupported`.
+4. **Build:** `cmake/FetchDeps.cmake` is gone (dependencies in `third_party/`).
+5. **Thread pool:** freed by `shutdownThreadPool()` or by installing an executor (it lived until process exit).
+
+`.cynnl` files written by 0.3 remain readable, and a file trained on one path loads on the other.
+
+## Included
+
+- C++20 CPU reference with graphical encodings, tiny MLPs, training, EMA, QAT and `.cynnl` persistence.
+- Optional Vulkan/Slang runtime with feature-dependent inference/training backends, direct/indirect recording, a split training API, image inputs and outputs, and inline shader modules with one interface on both paths.
+- CMake presets and package, CPU/Vulkan tests, GPU benchmark and English/French documentation.
+
+## Known limitations
+
+- The host creates the Vulkan device, enables the required features (see `queryDeviceRequirements`), and manages submission, synchronization and device lifetime.
+- Without a pipeline cache, the NVIDIA driver needs minutes to compile the large CoopVec kernels the first time (about 3.5 minutes for `mlp_infer_coopvec` on an RTX 3090): keep a `VkPipelineCache` between runs ([build manifest](docs/BuildManifest.md)).
+- `recordInferImages` adds two conversion passes around `recordInfer`; reading textures with no extra pass at all is the inline path (`cynnlEvalInline` in the host's own shader).
+- GPU QAT uses the FP16 training kernels (no cooperative-matrix QAT).
+- By default GPU gradient reductions use float atomics and are not bit-reproducible between runs. `deterministicReductions` makes the loss and the MLP gradients reproducible; gradients of trainable encodings (grids) still use atomics. The CPU reference is deterministic.
+- Cooperative backends require compatible hardware and dimensions; requests can fall back. Cooperative vector inference supports hidden widths 16, 32, 64 and 128 and up to 64 outputs. Cooperative vector and INT8 are inference paths, not separate training engines.
+- CPU FP16 and INT8 modes emulate inference precision without GPU hardware.
+- CI targets Windows and Linux. Validate other platforms/devices directly. Benchmark values describe one configuration and do not predict performance elsewhere.
+
+## Issues
+
+This snapshot does not contain a maintained bug-by-bug list. Consult or report reproducible problems in the [issue tracker](https://github.com/MrMybal/CyNNL/issues), including your configuration and active backend.

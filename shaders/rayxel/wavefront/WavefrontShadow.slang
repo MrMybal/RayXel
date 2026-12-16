@@ -1,0 +1,86 @@
+import rayxel.common.PrimaryRay;
+import rayxel.common.Bindless;
+import rayxel.common.RayXelScene;
+import rayxel.material.OpenPbrBsdf;
+import rayxel.material.MaterialSampling;
+import rayxel.wavefront.WavefrontCommon;
+import cynvc_common;
+
+[[vk::push_constant]]
+ConstantBuffer<WavefrontPushConstants> pc;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
+    WavefrontParams* p = pc.params;
+    uint idx = wavefrontQueueIndex(tid);
+    if (idx >= p.counters.shadowRayCount) {
+        return;
+    }
+
+    WavefrontShadowRay sr = p.shadowQueue[idx];
+
+    RayDesc ray;
+    ray.Origin = sr.origin;
+    ray.Direction = sr.dir;
+    ray.TMin = 1e-4;
+    ray.TMax = sr.tMax;
+
+    RaytracingAccelerationStructure tlas =
+        gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            if (acceptCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(), q.CandidatePrimitiveIndex(),
+                                q.CandidateTriangleBarycentrics())) {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+
+    bool occluded = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+    WavefrontNeuralParams* np = p.neural;
+
+    if (!occluded) {
+        p.pathStates[sr.pathIndex].radiance += sr.radiance;
+        if ((sr.meta & (1u << 17u)) != 0u && (p.flags & kNdlQuality) != 0u) {
+            p.pathStates[sr.pathIndex].padPath0 += sr.radiance.x;
+            p.pathStates[sr.pathIndex].padPath1 += sr.radiance.y;
+            p.pathStates[sr.pathIndex].padPath2 += sr.radiance.z;
+        }
+        p.pathStates[sr.pathIndex].diffRadiance += sr.diffuseRadiance;
+        p.pathStates[sr.pathIndex].specRadiance += max(sr.radiance - sr.diffuseRadiance, float3(0.0));
+        // meta carries the originating vertex. The path may already have advanced.
+        if ((sr.meta & 0xFFu) == 0u) {
+            p.pathStates[sr.pathIndex].directDiffuse += sr.diffuseRadiance;
+            p.pathStates[sr.pathIndex].directSpecular += max(sr.radiance - sr.diffuseRadiance, float3(0.0));
+        }
+        if (sr.trainSlot != kInvalidTrainSlot && np != nullptr && np.trainHistory != nullptr) {
+            uint bounceIdx = sr.meta & 0xFFu;
+            if (bounceIdx < kMaxTrainPathVerts) {
+                np.trainHistory[sr.trainSlot].vertices[bounceIdx].directRadiance += sr.localDirect;
+            }
+        }
+    }
+
+    // Record ground-truth binary visibility sample for CyNVC online BCE training
+    if (np != nullptr && ((sr.meta & (1u << 16u)) != 0u) &&
+        np.nvcTrainSamples != nullptr && np.nvcTrainCount != nullptr) {
+        uint stride = max(np.trainStride, 1u);
+        uint h = (sr.pathIndex * 2654435761u) ^ (np.frameSeed * 7919u) ^ idx;
+        if ((h % stride) == 0u) {
+            uint slot = 0u;
+            InterlockedAdd(np.nvcTrainCount[0], 1u, slot);
+            if (slot < np.maxNvcTrainSamples) {
+                CynvcTrainSample s;
+                s.shadingPos = sr.worldPos;
+                s.clusterId = (sr.meta >> 8u) & 0xFFu;
+                s.lightPos = float3(0.0);
+                s.visibility = occluded ? 0.0 : 1.0;
+                np.nvcTrainSamples[slot] = s;
+            }
+        }
+    }
+}

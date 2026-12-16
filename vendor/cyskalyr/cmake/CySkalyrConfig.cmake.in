@@ -1,0 +1,41 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+# The foundation dependency. The CySokl flavour (static / shared) must be the one CySkalyr was
+# built against: one CySokl copy per process.
+find_dependency(CySokl 0.3.1 CONFIG)
+
+set(CySkalyr_TRACE_ENABLED @CYSKALYR_TRACE@)
+if(CySkalyr_TRACE_ENABLED)
+    if(NOT TARGET CyInsightLib::CyInsightLib)
+        find_dependency(CyInsightLib 0.1.1 CONFIG)
+    endif()
+    if(NOT TARGET CyInsightLib::Headers)
+        set(CySkalyr_FOUND FALSE)
+        set(CySkalyr_NOT_FOUND_MESSAGE "This CySkalyr package requires CyInsightLib::Headers and the common runtime target.")
+        return()
+    endif()
+    get_target_property(_cyskalyr_trace_type CyInsightLib::CyInsightLib TYPE)
+    if(NOT _cyskalyr_trace_type STREQUAL "SHARED_LIBRARY")
+        set(CySkalyr_FOUND FALSE)
+        set(CySkalyr_NOT_FOUND_MESSAGE "This instrumented CySkalyr package needs a shared CyInsightLib runtime (BUILD_SHARED_LIBS=ON).")
+        return()
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/CySkalyrTargets.cmake")
+
+# No FMA contraction in the inline functions of the headers, spelled for the consumer's compiler
+# (decided here, in the consumer's project: see CySkalyrFpContract.cmake). Once per imported target.
+set(CySkalyr_PROPAGATE_FP_CONTRACT @CYSKALYR_PROPAGATE_FP_CONTRACT@)
+if(CySkalyr_PROPAGATE_FP_CONTRACT)
+    get_target_property(_cyskalyr_fp_contract_done CySkalyr::CySkalyr CYSKALYR_FP_CONTRACT_DONE)
+    if(NOT _cyskalyr_fp_contract_done)
+        include("${CMAKE_CURRENT_LIST_DIR}/CySkalyrFpContract.cmake")
+        cyskalyr_fp_contract_options(_cyskalyr_fp_contract)
+        set_property(TARGET CySkalyr::CySkalyr APPEND PROPERTY INTERFACE_COMPILE_OPTIONS ${_cyskalyr_fp_contract})
+        set_property(TARGET CySkalyr::CySkalyr PROPERTY CYSKALYR_FP_CONTRACT_DONE TRUE)
+    endif()
+endif()
+
+check_required_components(CySkalyr)

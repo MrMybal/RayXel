@@ -1,0 +1,153 @@
+#pragma once
+
+#include "rayxel/core/Status.h"
+#include "rayxel/rhi/BindlessHeap.h"
+#include "rhi/vulkan/VulkanCommon.h"
+
+#include <mutex>
+#include <vector>
+
+namespace rayxel::rhi::vk {
+
+enum class BindlessSlotKind : u8 {
+    StorageBuffer = 0,
+    SampledTexture,
+    StorageTexture,
+    Sampler,
+    AccelerationStructure,
+};
+
+// Optional descriptor-indexing features actually enabled on the VkDevice. UPDATE_AFTER_BIND is
+// only requested per binding type when the matching descriptorBinding*UpdateAfterBind feature is
+// enabled (samplers follow descriptorBindingSampledImageUpdateAfterBind, as required by the spec).
+struct BindlessHeapFeatures {
+    bool storageBufferUpdateAfterBind = false;
+    bool sampledImageUpdateAfterBind = false;
+    bool storageImageUpdateAfterBind = false;
+    bool accelerationStructureUpdateAfterBind = false;
+    bool updateUnusedWhilePending = false;
+    bool hasAccelerationStructures = false;
+};
+
+// Descriptor count limits that apply to the global set. The device selects the
+// maxDescriptorSetUpdateAfterBind* / maxPerStageDescriptorUpdateAfterBind* family when at least one
+// binding uses UPDATE_AFTER_BIND (those limits then count every descriptor of the set), and the core
+// maxDescriptorSet* / maxPerStageDescriptor* family otherwise.
+struct BindlessHeapLimits {
+    u32 maxSetStorageBuffers = 0u;
+    u32 maxStageStorageBuffers = 0u;
+    u32 maxSetSampledImages = 0u;
+    u32 maxStageSampledImages = 0u;
+    u32 maxSetStorageImages = 0u;
+    u32 maxStageStorageImages = 0u;
+    u32 maxSetSamplers = 0u;
+    u32 maxStageSamplers = 0u;
+    u32 maxSetAccelerationStructures = 0u;
+    u32 maxStageAccelerationStructures = 0u;
+    u32 maxPerStageResources = 0u;
+};
+
+class VulkanBindlessHeap final : public BindlessHeap {
+public:
+    VulkanBindlessHeap() = default;
+    ~VulkanBindlessHeap() override;
+
+    [[nodiscard]] Status initialize(VkDevice device, const BindlessHeapConfig& requestedConfig,
+                                    const BindlessHeapLimits& limits,
+                                    const BindlessHeapFeatures& features,
+                                    const VkAllocationCallbacks* allocationCallbacks = nullptr);
+    void shutdown();
+
+    [[nodiscard]] BindlessHeapStats stats() const noexcept override;
+
+    [[nodiscard]] VkDescriptorSetLayout descriptorSetLayout() const noexcept {
+        return setLayout_;
+    }
+    [[nodiscard]] VkPipelineLayout pipelineLayout() const noexcept {
+        return pipelineLayout_;
+    }
+    [[nodiscard]] VkDescriptorSet descriptorSet() const noexcept {
+        return descriptorSet_;
+    }
+    [[nodiscard]] bool hasAccelerationStructureBinding() const noexcept {
+        return hasAccelerationStructures_;
+    }
+
+    // Null-safe descriptors written into a slot when it is released (before it is recycled) and
+    // into freshly reserved stable sampled slots. Any of them may be VK_NULL_HANDLE.
+    void setFallbackDescriptors(VkBuffer storageBuffer, VkDeviceSize storageBufferRange,
+                                VkImageView sampledView, VkImageLayout sampledLayout,
+                                VkImageView storageView, VkSampler sampler,
+                                VkAccelerationStructureKHR accelerationStructure);
+
+    [[nodiscard]] u32 registerStorageBuffer(VkBuffer buffer, VkDeviceSize offset,
+                                            VkDeviceSize range);
+    [[nodiscard]] u32 registerSampledTexture(VkImageView imageView,
+                                             VkImageLayout layout =
+                                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    [[nodiscard]] u32 registerStorageTexture(VkImageView imageView);
+    [[nodiscard]] u32 registerSampler(VkSampler sampler);
+    [[nodiscard]] u32 registerAccelerationStructure(VkAccelerationStructureKHR tlas);
+
+    // Stable sampled slot: allocated and initialized with the fallback descriptor.
+    [[nodiscard]] u32 reserveSampledTexture();
+    // Rewrites an already allocated sampled slot.
+    void writeSampledTexture(u32 index, VkImageView imageView, VkImageLayout layout);
+
+    // Rewrites the slot with the fallback descriptor and returns it to the free list. The caller
+    // (VulkanDevice) only calls this once every GPU submission that may index the slot completed.
+    void releaseSlot(BindlessSlotKind kind, u32 index);
+
+private:
+    class SlotAllocator {
+    public:
+        void init(u32 capacity);
+        [[nodiscard]] u32 allocate();
+        void free(u32 index);
+        [[nodiscard]] u32 allocated() const noexcept {
+            return allocated_;
+        }
+        [[nodiscard]] u32 capacity() const noexcept {
+            return capacity_;
+        }
+
+    private:
+        u32 capacity_ = 0u;
+        u32 nextIndex_ = 0u;
+        u32 allocated_ = 0u;
+        std::vector<u32> freeList_;
+    };
+
+    void writeStorageBufferLocked(u32 index, VkBuffer buffer, VkDeviceSize offset,
+                                  VkDeviceSize range);
+    void writeImageLocked(u32 binding, VkDescriptorType type, u32 index, VkImageView view,
+                          VkImageLayout layout);
+    void writeSamplerLocked(u32 index, VkSampler sampler);
+    void writeAccelerationStructureLocked(u32 index, VkAccelerationStructureKHR as);
+    void writeFallbackLocked(BindlessSlotKind kind, u32 index);
+
+    VkDevice device_ = VK_NULL_HANDLE;
+    const VkAllocationCallbacks* allocCallbacks_ = nullptr;
+    VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet descriptorSet_ = VK_NULL_HANDLE;
+    bool hasAccelerationStructures_ = false;
+
+    VkBuffer fallbackBuffer_ = VK_NULL_HANDLE;
+    VkDeviceSize fallbackBufferRange_ = 0ull;
+    VkImageView fallbackSampledView_ = VK_NULL_HANDLE;
+    VkImageLayout fallbackSampledLayout_ = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageView fallbackStorageView_ = VK_NULL_HANDLE;
+    VkSampler fallbackSampler_ = VK_NULL_HANDLE;
+    VkAccelerationStructureKHR fallbackAccelerationStructure_ = VK_NULL_HANDLE;
+
+    mutable std::mutex mutex_;
+    SlotAllocator storageBufferSlots_;
+    SlotAllocator sampledTextureSlots_;
+    SlotAllocator storageTextureSlots_;
+    SlotAllocator samplerSlots_;
+    SlotAllocator accelerationStructureSlots_;
+};
+
+} // namespace rayxel::rhi::vk

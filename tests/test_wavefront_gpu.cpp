@@ -1,0 +1,1183 @@
+#include "rayxel/RayXel.hpp"
+#include "rayxel/c_api.h"
+#include "../apps/rayxel_sandbox/FrameMeter.h"
+
+#include <tinyexr.h>
+
+#include <algorithm>
+#include <bit>
+#include <map>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <chrono>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int checkFail(const char* msg) {
+    std::fprintf(stderr, "[FAIL] %s\n", msg);
+    return 1;
+}
+
+// Use a decoder independent from the renderer, including for C ABI exports.
+bool verifyExr(const std::filesystem::path& path, int width, int height, bool adaptive, bool filtered = false) {
+    struct Decoded {
+        EXRHeader header{};
+        EXRImage image{};
+        const char* error = nullptr;
+        ~Decoded() {
+            if (error) {
+                std::fprintf(stderr, "TinyEXR: %s\n", error);
+                FreeEXRErrorMessage(error);
+            }
+            FreeEXRImage(&image);
+            FreeEXRHeader(&header);
+        }
+    } data;
+    EXRVersion version{};
+    const auto file = path.string();
+    if (ParseEXRVersionFromFile(&version, file.c_str()) != TINYEXR_SUCCESS ||
+        ParseEXRHeaderFromFile(&data.header, &version, file.c_str(), &data.error) != TINYEXR_SUCCESS ||
+        LoadEXRImageFromFile(&data.image, &data.header, file.c_str(), &data.error) != TINYEXR_SUCCESS ||
+        data.image.width != width || data.image.height != height) return false;
+
+    std::map<std::string, const float*> channels;
+    for (int i = 0; i < data.header.num_channels; ++i) {
+        if (data.header.pixel_types[i] != TINYEXR_PIXELTYPE_FLOAT) return false;
+        channels[data.header.channels[i].name] = reinterpret_cast<const float*>(data.image.images[i]);
+    }
+    for (const char* name : {"Depth.Z", "Normal.Z", "Motion.X", "Motion.Y", "CryptoObject00.R",
+                             "CryptoObject00.G", "CryptoObject00.B", "CryptoObject00.A",
+                             "SampleCount.V", "Variance.V", "Albedo.R"}) {
+        if (!channels.contains(name)) return false;
+    }
+    bool manifest = false;
+    for (int i = 0; i < data.header.num_custom_attributes; ++i) {
+        const auto& attr = data.header.custom_attributes[i];
+        if (std::string(attr.name) == "cryptomatte/3ae39a5/manifest") {
+            std::string json(reinterpret_cast<char*>(attr.value), attr.size);
+            manifest = json.find("\"object_1\":\"cfd2598c\"") != std::string::npos;
+        }
+    }
+    bool hashFound = false, edge = false, stopped = false, active = false;
+    for (int i = 0; i < width * height; ++i) {
+        hashFound |= std::bit_cast<uint32_t>(channels.at("CryptoObject00.R")[i]) == 0xcfd2598cu;
+        const float a = channels.at("CryptoObject00.G")[i], b = channels.at("CryptoObject00.A")[i];
+        if (!(a >= b && b >= 0.0f && a + b < 1.00001f)) return false;
+        edge |= b > 0;
+        const float n = channels.at("SampleCount.V")[i];
+        if (adaptive && !(n >= 8 && n <= 24)) return false;
+        stopped |= n < 24;
+        active |= n == 24;
+    }
+    if (!manifest || !hashFound || !edge || (adaptive && !(stopped && active))) return false;
+    bool different = false;
+    for (const std::string c : {"R", "G", "B"}) {
+        if (!channels.contains(c) || !channels.contains("Emission." + c)) return false;
+        for (const std::string lobe : {"Diffuse", "Specular"}) {
+            auto factor = channels[lobe + "Albedo." + c];
+            auto total = channels[lobe + "." + c];
+            auto direct = channels[lobe + "Direct." + c];
+            auto indirect = channels[lobe + "Indirect." + c];
+            auto dd = channels[lobe + "DirectDemod." + c];
+            auto id = channels[lobe + "IndirectDemod." + c];
+            if (!factor || !total || !direct || !indirect || !dd || !id) return false;
+            for (int i = 0; i < width * height; ++i) {
+                const float tol = 1e-4f * std::max(1.0f, total[i]);
+                if (std::abs(total[i] - (direct[i] + indirect[i])) > tol ||
+                    std::abs(total[i] - (dd[i] + id[i]) * std::max(factor[i], 0.02f)) > tol) return false;
+            }
+        }
+        for (int i = 0; i < width * height; ++i) {
+            float sum = channels.at("Diffuse." + c)[i] + channels.at("Specular." + c)[i] + channels.at("Emission." + c)[i];
+            const float raw = channels.at("RawCombined." + c)[i];
+            const float beauty = channels.at(c)[i];
+            if (!std::isfinite(raw) || !std::isfinite(beauty) || beauty < 0 ||
+                std::abs(sum - raw) > 1e-4f * std::max(1.0f, sum)) return false;
+            different |= std::abs(raw - beauty) > 1e-5f;
+        }
+    }
+    if (filtered != different) return false;
+    std::printf("[EXR] %zu channels, mixed coverage, signed hashes, reconstruction and sample counts OK\n", channels.size());
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    using rayxel::render::fittedRenderArea;
+    static_assert(fittedRenderArea({1920, 1080}, {640, 640}) == rayxel::Rect2D{{0, 140}, {640, 360}});
+    static_assert(fittedRenderArea({2048, 2048}, {1280, 720}) == rayxel::Rect2D{{280, 0}, {720, 720}});
+    static_assert(fittedRenderArea({3840, 2160}, {641, 481}) == rayxel::Rect2D{{0, 60}, {641, 361}});
+    static_assert(fittedRenderArea({3840, 2160}, {1, 1}).extent == rayxel::Extent2D{1, 1});
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    using rayxel::render::RenderMode;
+    {
+        using Meter = rayxel::app::FrameMeter;
+        using namespace std::chrono;
+        Meter meter;
+        Meter::Clock::time_point start{};
+        meter.present(start, 900.0, false);
+        // 4 ms to render but 30 real frames per second. Five extra CyNFI
+        // presentations in half a second bring the presented rate to 40.
+        for (int i = 1; i <= 15; ++i)
+            meter.present(start + microseconds(500000*i/15), 4.0, i % 3 == 0);
+        if (meter.renderMs != 4 || meter.renderFps != 30 || meter.presentFps != 40)
+            return checkFail("Render time, limiter or CyNFI presentation accounting");
+        char label[96]{};
+        meter.format(label, true, false, 0);
+        if (std::string_view(label) != "4.00 ms | 40.0 FPS (30.0 rendus) | ")
+            return checkFail("Unexpected CyNFI counters");
+        meter.reset();
+        meter.present(start + seconds(10), 3.0, false);
+        meter.present(start + seconds(10) + milliseconds(500), 2.0, false);
+        if (meter.renderMs != 2 || meter.renderFps != 2 || meter.presentFps != 2)
+            return checkFail("Frame statistics leaked across pause or reset");
+        meter.format(label, false, false, 0);
+        if (*label) return checkFail("Hidden FPS display");
+        meter.format(label, true, true, 127.5);
+        if (std::string_view(label) != "127.5 ms total | 0 FPS | ")
+            return checkFail("Final render should be idle");
+        std::puts("[PASS] Frame time, presentation FPS, interpolation, pause and final render");
+    }
+    for (auto name : RenderMode::presets) {
+        auto m = RenderMode::preset(name);
+        if (!m || !m.value().validate()) return checkFail("Invalid built-in preset");
+    }
+    const auto modFile = std::filesystem::temp_directory_path() /
+        ("rayxel_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".rxmod");
+    auto mod = RenderMode::preset("realtime-pt").takeValue();
+    mod.settings.neural.nkpFast = true;
+    mod.settings.ptCandidates = 2u;
+    mod.settings.ptMis = mod.settings.randomWalkSss = true;
+    mod.settings.indirectClamp = 8.0f;
+    if (!mod.saveMod(modFile) || mod.saveMod(modFile)) return checkFail("Mod creation or overwrite");
+    auto loaded = RenderMode::loadMod(modFile);
+    if (!loaded || loaded.value().pipeline() != mod.pipeline() || !loaded.value().settings.stabilize ||
+        !loaded.value().settings.neural.nkpUpscale || !loaded.value().settings.neural.nkpFast)
+        return checkFail("Fast CyNKP mod round trip");
+    const auto& pt = loaded.value().settings;
+    if (pt.ptCandidates != 2u || !pt.ptMis || !pt.randomWalkSss || pt.indirectClamp != 8.0f)
+        return checkFail("ReSTIR PT quality settings did not round trip");
+    std::ofstream(modFile) << "preset=realtime-pt\npt_candidates=2\npt_mis=1\nnrc_bounce=3\n"
+                              "modules=nrc,npg,nvc,ncc,bssrdf,upscale,3dgne-model,nfi\n";
+    loaded = RenderMode::loadMod(modFile);
+    if (!loaded || loaded.value().pipeline() != rayxel::render::Pipeline::RestirPt)
+        return checkFail("Neural PT mod");
+    std::filesystem::remove(modFile);
+    if (!loaded.value().saveMod(modFile)) return checkFail("Saving neural PT mod");
+    loaded = RenderMode::loadMod(modFile);
+    if (!loaded) return checkFail("Loading saved neural PT mod");
+    auto hybrid = loaded.takeValue();
+    const auto& transport = hybrid.settings.neural;
+    auto allEnabled = [&]() {
+        return transport.enableNrc && transport.enableNpg && transport.enableNvc &&
+               transport.enableNcc && transport.enableBssrdf && transport.enableNkp &&
+               transport.nkpUpscale && transport.enable3dgne && transport.enableNfi;
+    };
+    if (!allEnabled() || transport.nrcCacheBounce != 3u || !hybrid.settings.ptMis ||
+        hybrid.settings.ptCandidates != 2u) return checkFail("Neural PT round trip");
+    hybrid.selectPipeline(rayxel::render::Pipeline::Wavefront);
+    hybrid.selectPipeline(rayxel::render::Pipeline::RestirPt);
+    if (!hybrid.validate() || !allEnabled()) return checkFail("Switching to PT dropped neural transport");
+    hybrid.selectPipeline(rayxel::render::Pipeline::RestirDiGi);
+    if (!hybrid.validate() || transport.enableNrc || transport.enableNpg || transport.enableNvc ||
+        transport.enableNcc || transport.enableBssrdf || !transport.enableNkp || !transport.enableNfi)
+        return checkFail("DI/GI transport compatibility");
+    for (auto bad : {"preset=realtime-pt\nmodules=walk,bssrdf", "preset=realtime-pt\npt_candidates=0", "preset=realtime-pt\npt_candidates=5",
+                     "preset=realtime\npt_mis=1", "preset=realtime\nmodules=walk", "preset=neural\nnrc_bounce=0"}) {
+        std::ofstream(modFile) << bad;
+        if (RenderMode::loadMod(modFile)) return checkFail("Invalid PT or NRC option accepted");
+    }
+    std::ofstream(modFile) << "preset=neural\nnrc_bounce=4\nmodules=nrc,nkp,walk\n";
+    loaded = RenderMode::loadMod(modFile);
+    if (!loaded || loaded.value().settings.neural.nrcCacheBounce != 4u)
+        return checkFail("NRC threshold reset by module list");
+    std::filesystem::remove(modFile);
+    if (!loaded.value().saveMod(modFile)) return checkFail("Saving NRC threshold");
+    loaded = RenderMode::loadMod(modFile);
+    if (!loaded || loaded.value().settings.neural.nrcCacheBounce != 4u)
+        return checkFail("NRC threshold round trip");
+    std::ofstream(modFile) << "preset=neural\nmodules=nkp,oidn-idle\n";
+    loaded = RenderMode::loadMod(modFile);
+    if (!loaded || !loaded.value().oidnIdle || loaded.value().oidn) return checkFail("Idle OIDN mod");
+    std::filesystem::remove(modFile);
+    if (!loaded.value().saveMod(modFile)) return checkFail("Saving idle OIDN mod");
+    loaded = RenderMode::loadMod(modFile);
+    if (!loaded || !loaded.value().oidnIdle) return checkFail("Idle OIDN round trip");
+    for (auto bad : {"preset=neural\nmodules=upscale,oidn-idle", "preset=realtime-pt\nmodules=oidn-idle",
+                     "preset=quality\nmodules=oidn-idle"}) {
+        std::ofstream(modFile) << bad;
+        if (RenderMode::loadMod(modFile)) return checkFail("Incompatible idle OIDN accepted");
+    }
+    if (rayxel::render::RenderSession::hasOidn()) {
+        std::ofstream(modFile) << "preset=balanced\nmodules=oidn-fast,walk\n";
+        loaded = RenderMode::loadMod(modFile);
+        if (!loaded || !loaded.value().oidnFast || !loaded.value().oidn) return checkFail("Fast OIDN mod");
+        std::filesystem::remove(modFile);
+        if (!loaded.value().saveMod(modFile)) return checkFail("Saving fast OIDN mod");
+        loaded = RenderMode::loadMod(modFile);
+        if (!loaded || !loaded.value().oidnFast || !loaded.value().oidn) return checkFail("Fast OIDN round trip");
+    }
+    std::ofstream(modFile) << "preset=realtime\nmodules=nrc,nkp\n";
+    if (RenderMode::loadMod(modFile)) return checkFail("Incompatible module accepted");
+    std::filesystem::remove(modFile);
+    {
+        using rayxel::render::Pipeline;
+        auto mode = RenderMode::preset("cyndl").takeValue();
+        mode.settings.ndlScale = 4;
+        mode.settings.ndl.model = rayxel::neural::NdlModel::Ultra;
+        mode.settings.ndl.temporal = false;
+        mode.settings.ndl.points = 2049;
+        mode.settings.ndl.spp = 7;
+        mode.settings.ndl.steps = 1;
+        if (mode.pipeline() != Pipeline::CyNdl || !mode.saveMod(modFile))
+            return checkFail("Saving CyNDL mode");
+        loaded = RenderMode::loadMod(modFile);
+        if (!loaded || loaded.value().pipeline() != Pipeline::CyNdl ||
+            loaded.value().settings.ndlScale != 4 || !loaded.value().settings.randomWalkSss ||
+            loaded.value().settings.ndl.model != rayxel::neural::NdlModel::Ultra ||
+            loaded.value().settings.ndl.points != 2049 || loaded.value().settings.ndl.spp != 7 ||
+            loaded.value().settings.ndl.temporal || loaded.value().settings.ndl.steps != 1)
+            return checkFail("CyNDL mod round trip");
+        for (auto bad : {"modules=nkp", "modules=nrc", "ndl_scale=3", "pt_mis=1", "ndl_spp=0",
+                         "ndl_temporal=2", "ndl_spp=33", "ndl_points=16385", "ndl_spp=4.5", "ndl_steps=3", "ndl_model=unknown"}) {
+            std::ofstream(modFile) << "preset=cyndl\n" << bad << "\n";
+            if (RenderMode::loadMod(modFile)) return checkFail("Invalid CyNDL mod accepted");
+        }
+        std::filesystem::remove(modFile);
+        mode = RenderMode::preset("realtime-pt").takeValue();
+        mode.selectPipeline(Pipeline::CyNdl);
+        if (!mode.validate() || mode.settings.neural.enableNkp || mode.settings.enableRestirPt)
+            return checkFail("Switching from ReSTIR PT to CyNDL");
+        mode.selectPipeline(Pipeline::Wavefront);
+        if (!mode.validate() || mode.pipeline() != Pipeline::Wavefront)
+            return checkFail("Leaving CyNDL");
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--modes-only") {
+        std::puts("[PASS] Presets, CyNDL and fast denoiser mod round trips");
+        return 0;
+    }
+    std::string shaderDir;
+    if (argc > 1) {
+        shaderDir = argv[1];
+    } else {
+        std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
+        shaderDir = std::filesystem::exists(exeDir / "shaders") ? (exeDir / "shaders").string() : "shaders";
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 1: C++ Wavefront Path Tracer + Cornell Box + All AOVs + 0 Validation Errors
+    // -------------------------------------------------------------------------
+    {
+        rayxel::rhi::DeviceDesc dd{};
+        dd.applicationName = "RayXel GPU Tests";
+        dd.enableValidation = true;
+        dd.headless = true;
+
+        auto devRes = rayxel::rhi::createVulkanDevice(dd);
+        if (!devRes) {
+            std::fprintf(stderr, "Skipping GPU test: Vulkan device unavailable (%s)\n",
+                         devRes.status().message.c_str());
+            return 77;
+        }
+        auto device = devRes.takeValue();
+        if (!device->capabilities().hasRayQuery) {
+            std::fprintf(stderr, "Skipping GPU test: GPU lacks VK_KHR_ray_query\n");
+            return 77;
+        }
+
+        std::printf("[Test] GPU: %s (Validation=%s)\n",
+                    device->capabilities().deviceName.c_str(),
+                    device->validationEnabled() ? "ON" : "OFF");
+
+        rayxel::scene::Scene scene(*device);
+        if (auto st = rayxel::scene::populateCornellBoxScene(scene); !st) {
+            return checkFail(st.message.c_str());
+        }
+
+        rayxel::render::RenderSession session(*device);
+        if (auto st = session.initialize(shaderDir); !st) {
+            return checkFail(st.message.c_str());
+        }
+
+        rayxel::render::RenderSettings rs{};
+        rs.width = 256u;
+        rs.height = 256u;
+        rs.maxBounces = 8u;
+        rs.samplesPerStep = 8u;
+        rs.fireflyClamp = 0.0f; // strictly unbiased
+
+        for (int i = 0; i < 4; ++i) {
+            if (auto st = session.renderStep(scene, rs); !st) {
+                return checkFail(st.message.c_str());
+            }
+        }
+        if (session.stats().accumulatedSamples != 32u) {
+            return checkFail("Expected 32 accumulated samples");
+        }
+
+        // Verify Combined HDR AOV: finite, positive energy, left wall red > green, right wall green > red
+        std::vector<rayxel::f32> hdr;
+        if (auto st = session.readAovRgba32f(rayxel::render::AovType::Combined, hdr); !st) {
+            return checkFail(st.message.c_str());
+        }
+        double meanLuma = 0.0;
+        for (std::size_t i = 0u; i < 256u * 256u; ++i) {
+            const float r = hdr[i * 4u + 0u];
+            const float g = hdr[i * 4u + 1u];
+            const float b = hdr[i * 4u + 2u];
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || r < 0.0f || g < 0.0f || b < 0.0f) {
+                return checkFail("Non-finite or negative radiance in Combined AOV");
+            }
+            meanLuma += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        meanLuma /= static_cast<double>(256u * 256u);
+        std::printf("[Test] Cornell Box 32 spp mean linear luminance = %.4f\n", meanLuma);
+        if (meanLuma < 0.05 || meanLuma > 50.0) {
+            return checkFail("Cornell Box mean luminance out of expected physical range");
+        }
+
+        // Sample left red wall (x=28, y=128) and right green wall (x=228, y=128)
+        auto sampleRegion = [&](rayxel::u32 x0, rayxel::u32 y0, float& r, float& g, float& b) {
+            r = g = b = 0.0f;
+            int cnt = 0;
+            for (rayxel::u32 y = y0 - 4u; y <= y0 + 4u; ++y) {
+                for (rayxel::u32 x = x0 - 4u; x <= x0 + 4u; ++x) {
+                    const std::size_t idx = (static_cast<std::size_t>(y) * 256u + x) * 4u;
+                    r += hdr[idx + 0u];
+                    g += hdr[idx + 1u];
+                    b += hdr[idx + 2u];
+                    ++cnt;
+                }
+            }
+            r /= static_cast<float>(cnt);
+            g /= static_cast<float>(cnt);
+            b /= static_cast<float>(cnt);
+        };
+
+        float lr, lg, lb, rr, rg, rb;
+        sampleRegion(28u, 128u, lr, lg, lb);
+        sampleRegion(228u, 128u, rr, rg, rb);
+        std::printf("[Test] Left wall RGB=(%.3f, %.3f, %.3f) | Right wall RGB=(%.3f, %.3f, %.3f)\n",
+                    lr, lg, lb, rr, rg, rb);
+        if (!(lr > lg * 2.0f && rg > rr * 1.5f)) {
+            return checkFail("Cornell Box wall color signature failed");
+        }
+
+        // Verify Albedo, Normal/Depth, Variance AOVs are finite and populated
+        std::vector<rayxel::f32> normalDepth;
+        if (auto st = session.readAovRgba32f(rayxel::render::AovType::Normal, normalDepth); !st) {
+            return checkFail(st.message.c_str());
+        }
+        const std::size_t center = (128u * 256u + 128u) * 4u;
+        const float nLen = std::sqrt(normalDepth[center] * normalDepth[center] +
+                                     normalDepth[center + 1u] * normalDepth[center + 1u] +
+                                     normalDepth[center + 2u] * normalDepth[center + 2u]);
+        const float centerDepth = normalDepth[center + 3u];
+        std::printf("[Test] Center pixel |N|=%.3f depth=%.3f m\n", nLen, centerDepth);
+        if (nLen < 0.9f || nLen > 1.1f || centerDepth < 1.0f || centerDepth > 6.0f) {
+            return checkFail("Normal/Depth AOV sanity check failed");
+        }
+
+        if (device->validationErrorCount() > 0ull || device->validationWarningCount() > 0ull) {
+            std::fprintf(stderr, "[FAIL] Vulkan validation: errors=%llu warnings=%llu\n",
+                         static_cast<unsigned long long>(device->validationErrorCount()),
+                         static_cast<unsigned long long>(device->validationWarningCount()));
+            return 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 2: Pure C ABI (c_api.h) End-to-End Smoke Test
+    // -------------------------------------------------------------------------
+    {
+        if (rxGetApiVersion() != RX_C_API_VERSION) return checkFail("C API version mismatch");
+
+        RxContextDesc cdesc{};
+        cdesc.apiVersion = RX_C_API_VERSION;
+        cdesc.enableValidation = 1;
+        cdesc.headless = 1;
+        cdesc.preferredDeviceIndex = -1;
+        cdesc.shaderDir = shaderDir.c_str();
+
+        RxContext ctx = nullptr;
+        if (rxCreateContext(&cdesc, &ctx) != RX_OK || !ctx) return checkFail("rxCreateContext failed");
+
+        RxScene scene = nullptr;
+        if (rxCreateScene(ctx, &scene) != RX_OK || !scene) return checkFail("rxCreateScene failed");
+        if (rxScenePopulateCornellBox(scene) != RX_OK) return checkFail("rxScenePopulateCornellBox failed");
+
+        RxSession sess = nullptr;
+        if (rxCreateSession(ctx, &sess) != RX_OK || !sess) return checkFail("rxCreateSession failed");
+
+        RxRenderSettings rs{};
+        rs.width = 128u;
+        rs.height = 128u;
+        rs.maxBounces = 6u;
+        rs.samplesPerStep = 4u;
+        rs.toneMap = RX_TONEMAP_AGX;
+        rs.displayAov = RX_AOV_COMBINED;
+        rs.exposure = 1.0f;
+
+        RxRenderStats stats{};
+        if (rxSessionRenderStep(sess, scene, &rs, &stats) != RX_OK) return checkFail("rxSessionRenderStep failed");
+        if (stats.accumulatedSamples != 4u) return checkFail("C API expected 4 spp");
+
+        std::vector<uint8_t> rgba(128u * 128u * 4u, 0u);
+        if (rxSessionReadDisplayRgba8(sess, rgba.data(), rgba.size()) != RX_OK) {
+            return checkFail("rxSessionReadDisplayRgba8 failed");
+        }
+        uint64_t sum = 0ull;
+        for (uint8_t b : rgba) sum += b;
+        if (sum == 0ull) return checkFail("C API display image is completely black");
+
+        auto lensFrame = [&](RxDofMode mode, float radius, float focus, std::vector<float>& combined,
+                             std::vector<float>& raw, std::vector<float>& depth) {
+            combined.resize(128u*128u*4u);
+            raw.resize(combined.size());
+            depth.resize(combined.size());
+            return rxSceneSetDof(scene,mode,radius,focus)==RX_OK &&
+                rxSessionRenderStep(sess,scene,&rs,&stats)==RX_OK && stats.accumulatedSamples==4 &&
+                rxSessionReadAovRgba32f(sess,RX_AOV_COMBINED,combined.data(),combined.size())==RX_OK &&
+                rxSessionReadAovRgba32f(sess,RX_AOV_RAW_COMBINED,raw.data(),raw.size())==RX_OK &&
+                rxSessionReadAovRgba32f(sess,RX_AOV_DEPTH,depth.data(),depth.size())==RX_OK;
+        };
+        std::vector<float> sharp, original, guide, blurred, raw, depth;
+        if (rxSceneSetDof(scene,RX_DOF_PHYSICAL,-1,3)!=RX_ERR_INVALID_ARG ||
+            rxSceneSetDof(scene,RX_DOF_REALTIME,.04f,0)!=RX_ERR_INVALID_ARG ||
+            !lensFrame(RX_DOF_OFF,.04f,1.5f,sharp,original,guide) || sharp!=original ||
+            !lensFrame(RX_DOF_REALTIME,.04f,1.5f,blurred,raw,depth) ||
+            sharp==blurred || raw!=original || depth!=guide)
+            return checkFail("Realtime DOF changes Combined only");
+        auto previous = blurred;
+        if (!lensFrame(RX_DOF_REALTIME,.04f,4.f,blurred,raw,depth) || previous==blurred ||
+            raw!=original || depth!=guide)
+            return checkFail("Realtime refocus or depth mismatch");
+        if (rayxel::render::RenderSession::hasOidn()) {
+            if (rxSessionDenoiseOidn(sess,1)!=RX_OK ||
+                rxSessionReadAovRgba32f(sess,RX_AOV_RAW_COMBINED,raw.data(),raw.size())!=RX_OK || raw!=original)
+                return checkFail("Realtime DOF and OIDN must preserve RawCombined");
+        }
+        if (!lensFrame(RX_DOF_PHYSICAL,.04f,4.f,blurred,raw,depth) || raw==original || raw!=blurred ||
+            !lensFrame(RX_DOF_OFF,0,3.f,blurred,raw,depth) || sharp!=blurred || depth!=guide)
+            return checkFail("Physical lens or DOF reset mismatch");
+        std::printf("[DOF] Physical and Realtime camera changes passed\n");
+        const auto cPath = std::filesystem::temp_directory_path() / "rayxel_c_api.exr";
+        std::vector<float> pass(128u * 128u * 4u);
+        if (rxSessionReadAovRgba32f(sess, RX_AOV_DIFFUSE_DIRECT, pass.data(), pass.size()) != RX_OK ||
+            rxSessionSaveExr(sess, cPath.string().c_str()) != RX_OK || !verifyExr(cPath, 128, 128, false))
+            return checkFail("C ABI AOV / EXR round trip");
+        if (rayxel::render::RenderSession::hasOidn()) {
+            if (rxSessionDenoiseOidn(sess, 1) != RX_OK ||
+                rxSessionSaveExr(sess, cPath.string().c_str()) != RX_OK || !verifyExr(cPath, 128, 128, false, true))
+                return checkFail("C ABI CPU OIDN / EXR round trip");
+        } else if (rxSessionDenoiseOidn(sess, 0) != RX_ERR_UNSUPPORTED) {
+            return checkFail("Expected disabled OIDN status");
+        }
+        std::filesystem::remove(cPath);
+
+        if (rxSessionRenderCyNdlStep(sess, scene, &rs, 3, &stats) != RX_ERR_INVALID_ARG)
+            return checkFail("C ABI accepted invalid CyNDL scale");
+        const auto ndlStatus = rxSessionRenderCyNdlStep(sess, scene, &rs, 2, &stats);
+        if ((ndlStatus != RX_OK && ndlStatus != RX_ERR_UNSUPPORTED) ||
+            (ndlStatus == RX_OK && stats.accumulatedSamples != 1))
+            return checkFail("C ABI CyNDL render");
+        const uint64_t valErr = rxContextGetValidationErrorCount(ctx);
+        rxDestroySession(sess);
+        rxDestroyScene(scene);
+        rxDestroyContext(ctx);
+        if (valErr != 0ull) return checkFail("C API triggered Vulkan validation errors");
+        std::printf("[Test] Pure C ABI smoke test PASSED (128x128 @ 4 spp, 0 validation errors)\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 3: Jalon 2 NeuralHub (CyNNL + CyNRC + CyNPG + CyNVC) Parity & Speed
+    // -------------------------------------------------------------------------
+    {
+        rayxel::neural::NeuralDeviceRequest neuralReq{};
+        rayxel::rhi::DeviceDesc dd{};
+        dd.applicationName = "RayXel Neural GPU Tests";
+        dd.enableValidation = true;
+        dd.headless = true;
+        dd.hostDeviceRequest = neuralReq.callback();
+
+        auto devRes = rayxel::rhi::createVulkanDevice(dd);
+        if (!devRes) return checkFail(devRes.status().message.c_str());
+        auto device = devRes.takeValue();
+
+        rayxel::neural::NeuralHub hub{};
+        if (auto st = hub.initialize(*device, neuralReq, {-1.2f, -0.2f, -1.2f}, {1.2f, 2.2f, 1.2f}); !st) {
+            return checkFail(st.message.c_str());
+        }
+        const auto info = hub.info();
+        std::printf("[Test Neural] CyNNL active: infer=%s train=%s CoopVec=%d CoopMat=%d VRAM=%.1f MiB\n",
+                    info.inferBackend.c_str(), info.trainBackend.c_str(),
+                    info.hasCoopVec ? 1 : 0, info.hasCoopMat ? 1 : 0,
+                    static_cast<double>(info.allocatedDeviceBytes) / (1024.0 * 1024.0));
+
+        rayxel::scene::Scene scene(*device);
+        if (auto st = rayxel::scene::populateCornellBoxScene(scene); !st) return checkFail(st.message.c_str());
+
+        rayxel::render::RenderSession session(*device);
+        if (auto st = session.initialize(shaderDir); !st) return checkFail(st.message.c_str());
+        session.setNeuralHub(&hub);
+
+        auto computePsnrAndMean = [](const std::vector<rayxel::f32>& ref,
+                                     const std::vector<rayxel::f32>& img,
+                                     double& outMeanLuma) -> double {
+            double mse = 0.0;
+            double lumaSum = 0.0;
+            const std::size_t nPix = img.size() / 4u;
+            for (std::size_t i = 0u; i < nPix; ++i) {
+                for (int c = 0; c < 3; ++c) {
+                    const double a = std::clamp<double>(ref[i * 4u + c], 0.0, 2.0);
+                    const double b = std::clamp<double>(img[i * 4u + c], 0.0, 2.0);
+                    const double d = a - b;
+                    mse += d * d;
+                }
+                lumaSum += 0.2126 * img[i * 4u + 0u] + 0.7152 * img[i * 4u + 1u] + 0.0722 * img[i * 4u + 2u];
+            }
+            mse /= static_cast<double>(nPix * 3u);
+            outMeanLuma = lumaSum / static_cast<double>(nPix);
+            return (mse > 1e-12) ? (10.0 * std::log10(4.0 / mse)) : 99.0;
+        };
+
+        auto renderBatch = [&](rayxel::render::RenderSettings rs, int steps, std::vector<rayxel::f32>& outHdr,
+                               double& outMs) -> bool {
+            outMs = 0.0;
+            rs.resetAccumulation = true;
+            for (int i = 0; i < steps; ++i) {
+                if (auto st = session.renderStep(scene, rs); !st) {
+                    std::fprintf(stderr, "[FAIL] renderStep: %s\n", st.message.c_str());
+                    return false;
+                }
+                rs.resetAccumulation = false;
+                outMs += session.stats().lastStepMs;
+            }
+            if (auto st = session.readAovRgba32f(rayxel::render::AovType::Combined, outHdr); !st) return false;
+            for (float v : outHdr) {
+                if (!std::isfinite(v) || v < 0.0f) return false;
+            }
+            return true;
+        };
+
+        rayxel::render::RenderSettings base{};
+        base.width = 256u;
+        base.height = 256u;
+        base.maxBounces = 8u;
+        base.samplesPerStep = 8u;
+
+        // 1. Reference 64 spp unbiased
+        std::vector<rayxel::f32> refHdr;
+        double refMs = 0.0;
+        if (!renderBatch(base, 8, refHdr, refMs)) return checkFail("Ref 64spp failed");
+
+        // Compare both versions of exactly the same 1-spp sample, against the 64-spp reference.
+        auto offline = base;
+        offline.profile = rayxel::render::RenderProfile::OfflineNeural;
+        offline.samplesPerStep = 1u;
+        offline.neural.enableNkp = true;
+        std::vector<float> raw1, clean1;
+        double ms = 0, luma = 0;
+        if (!renderBatch(offline, 1, clean1, ms) ||
+            !session.readAovRgba32f(rayxel::render::AovType::RawCombined, raw1))
+            return checkFail("Native CyNKP readback");
+        double before = computePsnrAndMean(refHdr, raw1, luma);
+        double after = computePsnrAndMean(refHdr, clean1, luma);
+        std::printf("[CyNKP] Native 1 spp, PSNR %.2f -> %.2f dB (linear clipped at 2)\n", before, after);
+        if (!hub.info().nkpNeural || after <= before) return checkFail("CyNKP did not improve 1 spp");
+
+        if (session.hasOidn()) {
+            using rayxel::render::AovType;
+            std::vector<float> raw, filtered, unchanged;
+            std::vector<rayxel::u8> displayBefore, displayAfter;
+            auto cfg = base;
+            cfg.samplesPerStep = 1;
+            if (!renderBatch(cfg, 1, raw, ms) || !session.readDisplayRgba8(displayBefore))
+                return checkFail("OIDN raw readback");
+            if (auto st = session.denoiseOidn(); !st) return checkFail(st.message.c_str());
+            if (!session.readAovRgba32f(AovType::Combined, filtered) || !session.readDisplayRgba8(displayAfter) ||
+                displayBefore == displayAfter || !session.denoiseOidn() ||
+                !session.readAovRgba32f(AovType::Combined, unchanged) || filtered != unchanged ||
+                !session.readAovRgba32f(AovType::RawCombined, unchanged) || raw != unchanged)
+                return checkFail("OIDN must update Combined only, once");
+            before = computePsnrAndMean(refHdr, raw, luma);
+            after = computePsnrAndMean(refHdr, filtered, luma);
+            std::printf("[OIDN] %s 1 spp, PSNR %.2f -> %.2f dB (linear clipped at 2)\n",
+                        session.oidnBackend().data(), before, after);
+            if (!(after > before)) return checkFail("OIDN did not improve 1 spp");
+            if (!session.renderStep(scene, cfg) || session.stats().accumulatedSamples != 2u ||
+                !session.oidnBackend().empty() || !session.readAovRgba32f(AovType::Combined, unchanged))
+                return checkFail("Continuing after OIDN");
+            cfg.samplesPerStep = 2;
+            if (!renderBatch(cfg, 1, raw, ms) || raw.size() != unchanged.size())
+                return checkFail("OIDN progressive reference");
+            for (size_t i = 0; i < raw.size(); ++i)
+                if (std::abs(raw[i] - unchanged[i]) > 1e-5f) return checkFail("Accumulation changed after OIDN");
+            if (!session.denoiseOidn(false, true) || !session.denoiseOidn(false, true) || session.denoiseOidn() ||
+                !session.readAovRgba32f(AovType::Combined, filtered) || filtered == raw ||
+                !session.readAovRgba32f(AovType::RawCombined, unchanged) || raw != unchanged)
+                return checkFail("Fast OIDN must denoise once and preserve the original");
+        }
+
+        // 2. Unbiased 16 spp baseline
+        std::vector<rayxel::f32> base16Hdr;
+        double base16Ms = 0.0;
+        if (!renderBatch(base, 2, base16Hdr, base16Ms)) return checkFail("Base 16spp failed");
+        double base16Luma = 0.0;
+        const double base16Psnr = computePsnrAndMean(refHdr, base16Hdr, base16Luma);
+
+        // 3. CyNPG (Path Guiding — 16 warmup steps online, then 16 spp frozen unbiased eval)
+        rayxel::render::RenderSettings npgWarm = base;
+        npgWarm.samplesPerStep = 1u;
+        npgWarm.neural.enableNpg = true;
+        npgWarm.neural.trainNpg = true;
+        npgWarm.neural.trainStride = 4u;
+        std::vector<rayxel::f32> dummyHdr;
+        double warmMs = 0.0;
+        if (!renderBatch(npgWarm, 16, dummyHdr, warmMs)) return checkFail("CyNPG warmup failed");
+
+        rayxel::render::RenderSettings npgEval = base;
+        npgEval.neural.enableNpg = true;
+        npgEval.neural.trainNpg = false;
+        npgEval.neural.freezeWeights = true;
+        std::vector<rayxel::f32> npg16Hdr;
+        double npg16Ms = 0.0;
+        if (!renderBatch(npgEval, 2, npg16Hdr, npg16Ms)) return checkFail("CyNPG 16spp failed");
+        double npg16Luma = 0.0;
+        const double npg16Psnr = computePsnrAndMean(refHdr, npg16Hdr, npg16Luma);
+
+        // 4. CyNRC (Radiance Cache — 24 warmup steps online, then 16 spp frozen eval)
+        rayxel::render::RenderSettings nrcWarm = base;
+        nrcWarm.samplesPerStep = 1u;
+        nrcWarm.neural.enableNrc = true;
+        nrcWarm.neural.trainNrc = true;
+        nrcWarm.neural.nrcCacheBounce = 1u;
+        nrcWarm.neural.trainStride = 8u;
+        if (!renderBatch(nrcWarm, 24, dummyHdr, warmMs)) return checkFail("CyNRC warmup failed");
+
+        rayxel::render::RenderSettings nrcEval = base;
+        nrcEval.neural.enableNrc = true;
+        nrcEval.neural.trainNrc = false;
+        nrcEval.neural.nrcCacheBounce = 1u;
+        nrcEval.neural.freezeWeights = true;
+        std::vector<rayxel::f32> nrc16Hdr;
+        double nrc16Ms = 0.0;
+        if (!renderBatch(nrcEval, 2, nrc16Hdr, nrc16Ms)) return checkFail("CyNRC 16spp failed");
+        double nrc16Luma = 0.0;
+        const double nrc16Psnr = computePsnrAndMean(refHdr, nrc16Hdr, nrc16Luma);
+
+        // 5. CyNVC (Multi-light visibility cache — add 3 local lights + train + eval)
+        for (int li = 0; li < 3; ++li) {
+            rayxel::scene::LightDesc pl{};
+            pl.type = rayxel::scene::LightType::Point;
+            pl.position = {-0.6 + 0.6 * li, 1.5, -0.5 + 0.4 * li};
+            pl.color = {1.0f, 0.9f, 0.8f};
+            pl.intensity = 1.5f;
+            pl.radius = 0.04f;
+            if (!scene.addLight(pl)) return checkFail("Failed adding extra light for CyNVC test");
+        }
+        rayxel::render::RenderSettings nvcWarm = base;
+        nvcWarm.samplesPerStep = 1u;
+        nvcWarm.neural.enableNvc = true;
+        nvcWarm.neural.trainNvc = true;
+        nvcWarm.neural.trainStride = 4u;
+        if (!renderBatch(nvcWarm, 12, dummyHdr, warmMs)) return checkFail("CyNVC warmup failed");
+
+        rayxel::render::RenderSettings nvcEval = base;
+        nvcEval.neural.enableNvc = true;
+        nvcEval.neural.trainNvc = false;
+        nvcEval.neural.freezeWeights = true;
+        std::vector<rayxel::f32> nvc16Hdr;
+        double nvc16Ms = 0.0;
+        if (!renderBatch(nvcEval, 2, nvc16Hdr, nvc16Ms)) return checkFail("CyNVC 16spp failed");
+        double nvc16Luma = 0.0;
+        (void)computePsnrAndMean(nvc16Hdr, nvc16Hdr, nvc16Luma);
+
+        std::printf("[Test Neural] 256x256 @ 16spp Results vs 64spp Ref:\n");
+        std::printf("  Unbiased : PSNR=%.2f dB | luma=%.4f | %.2f ms\n", base16Psnr, base16Luma, base16Ms);
+        std::printf("  CyNPG    : PSNR=%.2f dB | luma=%.4f | %.2f ms (unbiased MIS)\n", npg16Psnr, npg16Luma, npg16Ms);
+        std::printf("  CyNRC    : PSNR=%.2f dB | luma=%.4f | %.2f ms (bounce>=1 cache)\n", nrc16Psnr, nrc16Luma, nrc16Ms);
+        std::printf("  CyNVC    : multi-light luma=%.4f | %.2f ms (unbiased WRS)\n", nvc16Luma, nvc16Ms);
+
+        if (std::abs(npg16Luma - base16Luma) > base16Luma * 0.15) {
+            return checkFail("CyNPG mean luminance drifted too far from unbiased baseline");
+        }
+        if (nrc16Luma < base16Luma * 0.4 || nrc16Luma > base16Luma * 1.8) {
+            return checkFail("CyNRC mean luminance out of expected physical range");
+        }
+        if (nvc16Luma < 0.2 || nvc16Luma > 20.0) {
+            return checkFail("CyNVC multi-light luminance out of expected physical range");
+        }
+        if (device->validationErrorCount() > 0ull || device->validationWarningCount() > 0ull) {
+            std::fprintf(stderr, "[FAIL] Neural Vulkan validation: errors=%llu warnings=%llu\n",
+                         static_cast<unsigned long long>(device->validationErrorCount()),
+                         static_cast<unsigned long long>(device->validationWarningCount()));
+            return 1;
+        }
+        std::printf("[Test Neural] Jalon 2 NeuralHub (CyNNL+CyNPG+CyNRC+CyNVC) PASSED with 0 validation errors!\n");
+
+        // ---------------------------------------------------------------------
+        // Test 4: Jalon 2B — CyNCC (Neural Caustics Cache) + CyBSSRDF (Neural SSS)
+        // ---------------------------------------------------------------------
+        if (auto st = rayxel::scene::populateNeuralShowcaseScene(scene); !st) return checkFail(st.message.c_str());
+
+        // A tight clamp must only affect indirect lobes. Compare the same
+        // physical paths (including random-walk exits) in both renders.
+        {
+            using rayxel::render::AovType;
+            auto hq = rayxel::render::RenderSettings::highQuality();
+            hq.width = hq.height = 128;
+            hq.indirectClamp = 0;
+            std::vector<float> unbounded, limited, d, s, pass;
+            if (!renderBatch(hq, 2, unbounded, ms) ||
+                !session.readAovRgba32f(AovType::DiffuseDirect, d) ||
+                !session.readAovRgba32f(AovType::SpecularDirect, s))
+                return checkFail("Random walk render");
+            hq.indirectClamp = 0.5f;
+            if (!renderBatch(hq, 2, limited, ms) || limited == unbounded ||
+                !session.readAovRgba32f(AovType::DiffuseDirect, pass) || pass != d ||
+                !session.readAovRgba32f(AovType::SpecularDirect, pass) || pass != s)
+                return checkFail("Indirect clamp changed direct lighting");
+            for (size_t i = 0; i < limited.size(); ++i)
+                if (limited[i] > unbounded[i] + 1e-4f * std::max(1.0f, unbounded[i]))
+                    return checkFail("Indirect clamp added energy");
+            if (session.hasOidn()) {
+                for (int i = 0; i < 2; ++i) {
+                    if (!session.renderStep(scene, hq) || !session.denoiseOidn())
+                        return checkFail("Repeated high quality denoise");
+                }
+            }
+        }
+
+        rayxel::render::RenderSettings nccWarm = base;
+        nccWarm.samplesPerStep = 1u;
+        nccWarm.neural.enableNcc = true;
+        nccWarm.neural.trainNcc = true;
+        nccWarm.neural.nccPhotonsPerStep = 32768u;
+        if (!renderBatch(nccWarm, 12, dummyHdr, warmMs)) return checkFail("CyNCC warmup failed");
+
+        rayxel::render::RenderSettings nccEval = base;
+        nccEval.neural.enableNcc = true;
+        nccEval.neural.trainNcc = false;
+        nccEval.neural.enableBssrdf = true;
+        nccEval.neural.freezeWeights = true;
+        std::vector<rayxel::f32> showcaseHdr;
+        double showcaseMs = 0.0;
+        if (!renderBatch(nccEval, 2, showcaseHdr, showcaseMs)) return checkFail("CyNCC + CyBSSRDF 16spp failed");
+        double showcaseLuma = 0.0;
+        (void)computePsnrAndMean(showcaseHdr, showcaseHdr, showcaseLuma);
+        std::printf("[Test Neural 2B] Showcase (CyNCC + CyBSSRDF) 256x256 @ 16spp: luma=%.4f | %.2f ms\n",
+                    showcaseLuma, showcaseMs);
+        if (showcaseLuma < 0.15 || showcaseLuma > 25.0) {
+            return checkFail("CyNCC + CyBSSRDF showcase luminance out of expected physical range");
+        }
+        if (device->validationErrorCount() > 0ull || device->validationWarningCount() > 0ull) {
+            std::fprintf(stderr, "[FAIL] Jalon 2B Vulkan validation: errors=%llu warnings=%llu\n",
+                         static_cast<unsigned long long>(device->validationErrorCount()),
+                         static_cast<unsigned long long>(device->validationWarningCount()));
+            return 1;
+        }
+        std::printf("[Test Neural 2B] Jalon 2B (CyNCC + CyBSSRDF) PASSED with 0 validation errors!\n");
+
+        // ---------------------------------------------------------------------
+        // Test 5: Jalon 3 — ReSTIR DI/GI + CyNKP + Cy3DGNE + CyNFI + Adaptive + EXR
+        // ---------------------------------------------------------------------
+        {
+            // 5a. Adaptive sampling + Multi-layer EXR export (with Cryptomatte)
+            rayxel::render::RenderSettings adaptCfg = base;
+            adaptCfg.samplesPerStep = 4u;
+            adaptCfg.adaptiveThreshold = 0.05f;
+            adaptCfg.adaptiveMinSamples = 8u;
+            std::vector<rayxel::f32> adaptHdr;
+            double adaptMs = 0.0;
+            if (!renderBatch(adaptCfg, 6, adaptHdr, adaptMs)) return checkFail("Adaptive sampling failed");
+            double adaptLuma = 0.0;
+            (void)computePsnrAndMean(adaptHdr, adaptHdr, adaptLuma);
+            if (adaptLuma < 0.15 || adaptLuma > 25.0) return checkFail("Adaptive sampling luminance out of range");
+
+            const std::filesystem::path exrPath = std::filesystem::temp_directory_path() / "rayxel_test_j3.exr";
+            if (auto st = session.saveMultiLayerExr(exrPath.string()); !st) {
+                return checkFail(("saveMultiLayerExr failed: " + st.message).c_str());
+            }
+            if (!verifyExr(exrPath, 256, 256, true)) return checkFail("Adaptive EXR round trip");
+            std::filesystem::remove(exrPath);
+            std::vector<float> beforeResume, afterResume;
+            adaptCfg.adaptiveThreshold = 0;
+            adaptCfg.samplesPerStep = 1;
+            if (!session.readAovRgba32f(rayxel::render::AovType::Variance, beforeResume) ||
+                !session.renderStep(scene, adaptCfg) ||
+                !session.readAovRgba32f(rayxel::render::AovType::Variance, afterResume))
+                return checkFail("Resuming adaptive sampling failed");
+            for (std::size_t i = 2; i < beforeResume.size(); i += 4)
+                if (afterResume[i] != beforeResume[i] + 1) return checkFail("Per-pixel sample count lost");
+
+            // 5b. Realtime ReSTIR DI + GI + CyNKP Denoiser + Cy3DGNE + CyNFI (4 consecutive frames)
+            rayxel::render::RenderSettings rtCfg{};
+            rtCfg.width = 256u;
+            rtCfg.height = 256u;
+            rtCfg.maxBounces = 4u;
+            rtCfg.samplesPerStep = 1u;
+            rtCfg.fireflyClamp = 20.0f;
+            rtCfg.enableRestir = true;
+            rtCfg.neural.enableNkp = true;
+            rtCfg.neural.enable3dgne = true;
+            rtCfg.neural.enableNfi = true;
+
+            double rtMs = 0.0;
+            for (int f = 0; f < 4; ++f) {
+                rtCfg.resetAccumulation = (f == 0);
+                if (auto st = session.renderStep(scene, rtCfg); !st) {
+                    return checkFail(("Jalon 3 ReSTIR+NKP+3DGNE+NFI failed: " + st.message).c_str());
+                }
+                if (session.hasInterpolatedFrame() != (f > 0)) return checkFail("NFI history transition");
+                std::vector<rayxel::u8> intermediate;
+                if (session.readInterpolatedRgba8(intermediate).isOk() != (f > 0) ||
+                    (f > 0 && intermediate.size() != rtCfg.width * rtCfg.height * 4u))
+                    return checkFail("NFI frame readback");
+                rtMs += session.stats().lastStepMs;
+            }
+            std::vector<rayxel::f32> rtHdr;
+            if (auto st = session.readAovRgba32f(rayxel::render::AovType::Combined, rtHdr); !st) {
+                return checkFail("readAovRgba32f after Jalon 3 post-process failed");
+            }
+            double rtLuma = 0.0;
+            (void)computePsnrAndMean(rtHdr, rtHdr, rtLuma);
+            std::printf("[Test Jalon 3] ReSTIR DI/GI + CyNKP + Cy3DGNE + CyNFI (4 frames 256x256): luma=%.4f | %.2f ms/frame | EXR=OK\n",
+                        rtLuma, rtMs * 0.25);
+            if (!std::isfinite(rtLuma) || rtLuma < 0.1 || rtLuma > 30.0) {
+                return checkFail("Jalon 3 ReSTIR+PostProcess luminance out of expected physical range");
+            }
+            // Force a mode transition, odd dimensions and a camera move. Static
+            // frames after the move must not retain old motion or NFI reset flags.
+            rtCfg.enableRestir = false;
+            rtCfg.profile = rayxel::render::RenderProfile::InteractiveViewport;
+            rtCfg.enableRestirPt = true;
+            rtCfg.neural.nkpUpscale = true;
+            rtCfg.neural.g3dUseNeuralModel = true;
+            rtCfg.width = 257;
+            rtCfg.height = 193;
+            rtCfg.samplesPerStep = 4;
+            using Aov = rayxel::render::AovType;
+            std::vector<float> pass;
+            for (int f = 0; f < 4; ++f) {
+                if (f == 1) {
+                    auto camera = scene.camera();
+                    camera.position.x += 0.1;
+                    scene.setCamera(camera);
+                }
+                if (f == 3) session.resetAccumulation();
+                if (auto st = session.renderStep(scene, rtCfg); !st) return checkFail(st.message.c_str());
+                if (session.stats().accumulatedSamples != 1 || session.hasInterpolatedFrame() != (f == 1 || f == 2))
+                    return checkFail("PT history or sample accounting");
+                if (!session.readAovRgba32f(Aov::Motion, pass) || pass.size() != 257 * 193 * 4)
+                    return checkFail("Odd-resolution guide extent");
+                float peak = 0;
+                for (float v : pass) peak = std::max(peak, std::abs(v));
+                if (!std::isfinite(peak) || (peak > 1e-4f) != (f == 1)) return checkFail("Camera motion");
+                for (auto type : {Aov::RawCombined, Aov::Combined, Aov::DiffuseIndirect}) {
+                    if (!session.readAovRgba32f(type, pass) || pass.size() != 257 * 193 * 4)
+                        return checkFail("PT readback");
+                    double energy = 0.0;
+                    for (std::size_t i = 0; i < pass.size(); i += 4) {
+                        energy += pass[i] + pass[i+1] + pass[i+2];
+                    }
+                    if (!std::isfinite(energy) || energy < 1.0 || energy > 30 * pass.size())
+                        return checkFail("PT or joint reconstruction energy");
+                }
+            }
+            auto preview = RenderMode::preset("realtime-pt").takeValue().settings;
+            preview.width = 257;
+            preview.height = 193;
+            for (unsigned f = 0; f < 6; ++f) {
+                if (f == 5) {
+                    auto camera = scene.camera();
+                    camera.position.x -= 0.1;
+                    scene.setCamera(camera);
+                }
+                if (!session.renderStep(scene, preview) || session.stats().stableFrames != (f == 5 ? 1u : f+1u) ||
+                    session.stats().accumulatedSamples != 1u || session.hasInterpolatedFrame())
+                    return checkFail("Stationary preview history after camera or mode change");
+            }
+            preview.ptCandidates = 4u;
+            preview.ptMis = preview.randomWalkSss = true;
+            preview.indirectClamp = 8.f;
+            if (!session.renderStep(scene, preview) || session.stats().stableFrames != 1u ||
+                !session.renderStep(scene, preview) || session.stats().stableFrames != 2u ||
+                !session.readAovRgba32f(Aov::Combined, pass))
+                return checkFail("ReSTIR PT MIS and random walk history");
+            for (const auto value : pass)
+                if (!std::isfinite(value)) return checkFail("Non-finite ReSTIR PT output");
+            auto moved = scene.camera();
+            moved.position.y += 0.05;
+            scene.setCamera(moved);
+            if (!session.renderStep(scene, preview) || session.stats().stableFrames != 1u ||
+                !session.renderStep(scene, preview) || session.stats().stableFrames != 2u)
+                return checkFail("PT camera motion failed to restart accumulation");
+            preview.ptCandidates = 3u;
+            if (!session.renderStep(scene, preview) || session.stats().stableFrames != 1u)
+                return checkFail("Changing PT candidate count retained stale history");
+            for (bool fast : {true, false}) {
+                preview.neural.nkpFast = fast;
+                if (!session.renderStep(scene, preview) || session.stats().stableFrames != 1u ||
+                    !hub.info().nkpNeural || !session.readAovRgba32f(Aov::Combined, pass))
+                    return checkFail("CyNKP spatial filter switch must restart post history");
+            }
+            const auto backends = hub.info();
+            if (!backends.nkpNeural || !backends.nfiNeural || !backends.g3dModelLoaded)
+                return checkFail("Missing neural post model or unexpected fallback");
+
+            // Exercise the neural evaluator on all three proposal sources,
+            // including odd dimensions, frozen weights, AOVs and a return to inline PT.
+            auto neuralPt = preview;
+            neuralPt.width = 129u;
+            neuralPt.height = 97u;
+            neuralPt.ptCandidates = 2u;
+            neuralPt.randomWalkSss = false;
+            auto& nn = neuralPt.neural;
+            nn.enableNrc = nn.enableNpg = nn.enableNvc = nn.enableNcc = nn.enableBssrdf = true;
+            nn.nrcCacheBounce = 3u;
+            for (unsigned frame = 0; frame < 5; ++frame) {
+                if (frame == 2) nn.freezeWeights = true;
+                if (frame == 4) {
+                    auto cam = scene.camera();
+                    cam.position.x += 0.02;
+                    scene.setCamera(cam);
+                }
+                if (auto st = session.renderStep(scene, neuralPt); !st) return checkFail(st.message.c_str());
+                if (session.stats().accumulatedSamples != 1u ||
+                    session.stats().stableFrames != (frame % 2 + 1u))
+                    return checkFail("Neural PT history or sample accounting");
+                std::vector<float> raw, total;
+                if (!session.readAovRgba32f(Aov::RawCombined, raw) || raw.size() != 129u*97u*4u)
+                    return checkFail("Neural PT extent");
+                total.resize(raw.size(), 0.0f);
+                for (auto layer : {Aov::Emission, Aov::DiffuseDirect, Aov::SpecularDirect,
+                                   Aov::DiffuseIndirect, Aov::SpecularIndirect}) {
+                    if (!session.readAovRgba32f(layer, pass) || pass.size() != total.size())
+                        return checkFail("Neural PT AOV");
+                    for (size_t j = 0; j < total.size(); ++j) total[j] += pass[j];
+                }
+                double sum = 0;
+                for (size_t j = 0; j < raw.size(); ++j) {
+                    if (j % 4 == 3) continue;
+                    if (!std::isfinite(raw[j]) || !std::isfinite(total[j]) ||
+                        std::abs(total[j] - raw[j]) > 1e-3f * (1.0f + std::abs(raw[j])))
+                        return checkFail("Neural PT AOV reconstruction");
+                    sum += raw[j];
+                }
+                if (!(sum > 1.0 && sum < 30.0 * raw.size())) return checkFail("Neural PT energy");
+            }
+            nn.enableBssrdf = false;
+            neuralPt.randomWalkSss = true;
+            neuralPt.ptCandidates = 1u;
+            neuralPt.stabilize = false;
+            nn.enableNfi = nn.enable3dgne = nn.g3dUseNeuralModel = true;
+            nn.nkpUpscale = false;
+            if (!session.renderStep(scene, neuralPt) || session.hasInterpolatedFrame() ||
+                !session.renderStep(scene, neuralPt) || !session.hasInterpolatedFrame())
+                return checkFail("Neural PT native interpolation");
+            // The following resize destroys the post sessions, so inspect
+            // all three backends while they are actually requested.
+            const auto replayBackends = hub.info();
+            if (!replayBackends.nkpNeural || !replayBackends.nfiNeural || !replayBackends.g3dModelLoaded ||
+                !replayBackends.nrcReady || !replayBackends.npgReady || !replayBackends.nvcReady ||
+                !replayBackends.nccReady || !replayBackends.bssrdfReady)
+                return checkFail("Neural PT module unavailable");
+            // Switch from ReSTIR to native Wavefront above the 1M-query limit. An odd
+            // extent exercises a partial last batch, then the return to a small viewport.
+            auto guided = RenderMode::preset("progressive").takeValue().settings;
+            guided.width = 1441;
+            guided.height = 817;
+            guided.maxBounces = 3;
+            guided.samplesPerStep = 1;
+            guided.neural.enableNpg = guided.neural.enableNvc = true;
+            guided.neural.freezeWeights = true;
+            if (auto st = session.renderStep(scene, guided); !st) return checkFail(st.message.c_str());
+            if (!session.readAovRgba32f(Aov::Combined, pass) || pass.size() != guided.width * guided.height * 4u)
+                return checkFail("Batched neural readback");
+            double sumGuided = 0;
+            for (std::size_t i = 0; i < pass.size(); i += 4)
+                sumGuided += pass[i] + pass[i+1] + pass[i+2];
+            if (!std::isfinite(sumGuided) || sumGuided < 1.0 || sumGuided > 30 * pass.size())
+                return checkFail("Batched neural output");
+            if (!session.renderStep(scene, preview) || session.stats().stableFrames != 1u)
+                return checkFail("Returning to inline PT");
+            std::puts("[Test] Neural ReSTIR PT: replay, motion, AOVs, training, CyNFI and pipeline switches OK");
+            if (session.hasOidn()) {
+                if (session.denoiseOidn(false, false, true)) return checkFail("Raw OIDN accepted upscaling");
+                auto native = RenderMode::preset("neural").takeValue().settings;
+                native.width = 257;
+                native.height = 193;
+                native.neural.nrcCacheBounce = 4u;
+                if (!session.renderStep(scene, native) || !session.readAovRgba32f(Aov::RawCombined, pass) ||
+                    !session.denoiseOidn(false, false, true) || session.hasInterpolatedFrame() ||
+                    !session.denoiseOidn(false, false, true) || session.denoiseOidn())
+                    return checkFail("Native OIDN input selection");
+                std::vector<float> raw;
+                if (!session.readAovRgba32f(Aov::RawCombined, raw) || raw != pass ||
+                    !session.renderStep(scene, native) || !session.oidnBackend().empty())
+                    return checkFail("Idle OIDN damaged the accumulated HDR or did not resume");
+            }
+            std::printf("[Test Jalon 3] PT / CyNKP 2x / camera / history OK\n");
+            auto ndl = RenderMode::preset("cyndl").takeValue().settings;
+            ndl.width = 129;
+            ndl.height = 97;
+            for (unsigned f = 1; f <= 3; ++f) {
+                if (auto st = session.renderStep(scene, ndl); !st) return checkFail(st.message.c_str());
+                if (session.stats().ndlTrainingPaths != 188u || session.stats().ndlUpdates != 2u * f ||
+                    session.stats().accumulatedSamples != 1) return checkFail("CyNDL learning statistics");
+            }
+            ndl.neural.freezeWeights = true;
+            auto nextCam = scene.camera();
+            nextCam.position.x += 0.05;
+            scene.setCamera(nextCam);
+            for (auto scale : {1u, 4u}) {
+                ndl.ndlScale = scale;
+                if (!session.renderStep(scene, ndl) || session.stats().ndlTrainingPaths != 0 ||
+                    session.stats().ndlUpdates != 6) return checkFail("CyNDL frozen camera / scale");
+                std::vector<float> d, s, e;
+                if (!session.readAovRgba32f(Aov::Combined, pass) || pass.size() != 129u * 97u * 4u ||
+                    !session.readAovRgba32f(Aov::Diffuse, d) || !session.readAovRgba32f(Aov::Specular, s) ||
+                    !session.readAovRgba32f(Aov::Emission, e)) return checkFail("CyNDL output AOVs");
+                float energy = 0;
+                for (size_t j = 0; j < pass.size(); ++j) {
+                    if (j % 4 == 3) continue;
+                    float sum = d[j] + s[j] + e[j];
+                    if (!std::isfinite(sum) || !std::isfinite(pass[j]) || std::abs(sum - pass[j]) > 1e-3f)
+                        return checkFail("CyNDL HDR composition");
+                    energy += d[j] + s[j];
+                }
+                if (energy <= 0) return checkFail("CyNDL produced no lighting");
+            }
+            // Force a capacity increase while frozen, then reproduce the exact view.
+            auto large = ndl;
+            large.width = large.height = 513;
+            large.ndlScale = 1;
+            if (auto st = session.renderStep(scene, large); !st) return checkFail(st.message.c_str());
+            std::vector<float> resized;
+            if (!session.renderStep(scene, ndl) || session.stats().ndlUpdates != 6 ||
+                !session.readAovRgba32f(Aov::Combined, resized) || pass != resized)
+                return checkFail("CyNDL changed frozen weights on resize");
+            ndl.neural.freezeWeights = false;
+            ndl.ndl.points = 203;
+            ndl.ndl.steps = 1;
+            ndl.ndl.spp = 7;
+            if (!session.renderStep(scene, ndl) || session.stats().ndlUpdates != 7 ||
+                session.stats().ndlFrames != 4 || session.stats().ndlTrainingPaths != 203 * 7)
+                return checkFail("Changing CyNDL batch in place");
+            ndl.ndl.model = rayxel::neural::NdlModel::Lite;
+            ndl.ndl.points = 16384;
+            ndl.ndl.spp = 32;
+            if (!session.renderStep(scene, ndl) || session.stats().ndlUpdates != 1 ||
+                session.stats().ndlTrainingPaths != 129 * 97 * 32)
+                return checkFail("CyNDL Lite, max spp and clamped training points");
+            ndl.ndl.model = rayxel::neural::NdlModel::Ultra;
+            ndl.ndl.spp = 2;
+            ndl.ndl.steps = 2;
+            ndl.ndl.points = 512;
+            if (!session.renderStep(scene, ndl) || session.stats().ndlUpdates != 2 ||
+                session.stats().ndlTrainingPaths != 1024 || !session.readAovRgba32f(Aov::Combined, pass))
+                return checkFail("CyNDL Ultra model change");
+            for (float v : pass) if (!std::isfinite(v)) return checkFail("Non-finite CyNDL Ultra image");
+            if (!session.renderStep(scene, ndl) || session.stats().ndlUpdates != 4)
+                return checkFail("CyNDL Ultra updates");
+            hub.resetNdl();
+            if (!session.renderStep(scene, ndl) || session.stats().ndlUpdates != 2 ||
+                session.stats().ndlFrames != 1)
+                return checkFail("Resetting CyNDL");
+            // Growing the inference grid must preserve both heads and the training counters.
+            for (auto profile : {1u, 2u}) {
+                ndl.ndl.profile = profile;
+                ndl.ndl.temporal = false;
+                ndl.ndlScale = 2;
+                ndl.neural.freezeWeights = false;
+                if (!session.renderStep(scene, ndl)) return checkFail("Training CyNDL before resize");
+                ndl.neural.freezeWeights = true;
+                if (!session.renderStep(scene, ndl) || !session.readAovRgba32f(Aov::Combined, pass))
+                    return checkFail("CyNDL reference before resize");
+                large = ndl;
+                large.width = 257;
+                large.height = 145;
+                if (auto st = session.renderStep(scene, large); !st) return checkFail(st.message.c_str());
+                if (session.stats().width != 257 || session.stats().height != 145 || session.stats().ndlTrainingPaths ||
+                    !session.renderStep(scene, ndl) || session.stats().ndlUpdates != 2 || session.stats().ndlFrames != 1 ||
+                    !session.readAovRgba32f(Aov::Combined, resized) || pass != resized)
+                    return checkFail("CyNDL Quality/Split changed frozen weights on resize");
+            }
+            std::puts("[Test] CyNDL Classic, Quality and Split preserve frozen output after resize");
+            // Compare the same predictions before/after temporal resolve. Use
+            // second differences to separate flicker from gradual learning.
+            for (auto profile : {0u, 3u}) {
+                auto temporal = RenderMode::preset("cyndl").takeValue().settings;
+                temporal.width = 129;
+                temporal.height = 97;
+                temporal.ndl.profile = profile;
+                temporal.ndl.points = 4096;
+                temporal.ndl.temporal = true;
+                std::vector<float> raw[3], resolved[3];
+                double rawChange = 0, resolvedChange = 0;
+                for (unsigned f = 0; f < 48; ++f) {
+                    if (auto st = session.renderStep(scene, temporal); !st) return checkFail(st.message.c_str());
+                    if (f < 24) continue;
+                    const auto a = f % 3, b = (f + 2) % 3, c = (f + 1) % 3;
+                    if (!session.readAovRgba32f(Aov::RawCombined, raw[a]) ||
+                        !session.readAovRgba32f(Aov::Combined, resolved[a])) return checkFail("CyNDL temporal AOVs");
+                    if (f < 26) continue;
+                    for (size_t j = 0; j < raw[a].size(); ++j) {
+                        if (j % 4 == 3) continue;
+                        rawChange += std::abs(raw[a][j] - 2*raw[b][j] + raw[c][j]);
+                        resolvedChange += std::abs(resolved[a][j] - 2*resolved[b][j] + resolved[c][j]);
+                    }
+                }
+                std::printf("[Test] CyNDL %s fixed-view HDR second differences: raw %.6f resolved %.6f\n",
+                            temporal.ndl.profileName(), rawChange, resolvedChange);
+                if (!std::isfinite(rawChange) || !(resolvedChange < rawChange))
+                    return checkFail("CyNDL temporal resolve did not reduce flicker");
+                // Toggle both ways, reset, change scale, move, then stop. No
+                // stale history, training restart or stale motion on a still view.
+                for (unsigned k = 0; k < 6; ++k) {
+                    temporal.ndl.temporal = k != 0;
+                    temporal.resetAccumulation = k == 2;
+                    if (k == 3) temporal.ndlScale = 1;
+                    if (k == 4) {
+                        auto cam = scene.camera();
+                        cam.position.x += .015;
+                        scene.setCamera(cam);
+                    }
+                    if (!session.renderStep(scene, temporal) || session.stats().ndlFrames != 49 + k ||
+                        !session.readAovRgba32f(Aov::RawCombined, raw[0]) ||
+                        !session.readAovRgba32f(Aov::Combined, resolved[0]) ||
+                        !session.readAovRgba32f(Aov::Motion, pass)) return checkFail("CyNDL temporal switching");
+                    bool motion = false;
+                    for (size_t j = 0; j < pass.size(); ++j) {
+                        if (j % 4 < 2 && std::abs(pass[j]) > 1e-6f) motion = true;
+                        if (!std::isfinite(resolved[0][j]) || (k < 4 && raw[0][j] != resolved[0][j])) {
+                            std::fprintf(stderr,"CyNDL %u switch %u component %zu raw %g resolved %g\n",
+                                         profile,k,j,raw[0][j],resolved[0][j]);
+                            return checkFail("Stale CyNDL temporal history");
+                        }
+                    }
+                    if (motion != (k == 4)) return checkFail("Stale CyNDL motion vectors");
+                }
+            }
+            if (!session.renderStep(scene, preview) || session.stats().ndlUpdates)
+                return checkFail("Leaving CyNDL");
+            std::puts("[Test] CyNDL Lite/Balanced/Ultra, multi-spp, batch, reset, freeze, camera, scale, AOVs and pipeline switches OK");
+            if (device->validationErrorCount() > 0ull || device->validationWarningCount() > 0ull) {
+                std::fprintf(stderr, "[FAIL] Jalon 3 Vulkan validation: errors=%llu warnings=%llu\n",
+                             static_cast<unsigned long long>(device->validationErrorCount()),
+                             static_cast<unsigned long long>(device->validationWarningCount()));
+                return 1;
+            }
+            std::printf("[Test Jalon 3] PASSED with 0 validation errors!\n");
+        }
+    }
+
+    std::printf("[PASS] All RayXel Milestone 1 + 2 + 2B + 3 GPU tests passed!\n");
+    return 0;
+}

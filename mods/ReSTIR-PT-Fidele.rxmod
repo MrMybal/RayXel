@@ -1,0 +1,8 @@
+# More independent paths and two-way light sampling. One primary ray per input pixel.
+preset=realtime-pt
+bounces=6
+samples=48
+pt_mis=1
+pt_candidates=4
+clamp_indirect=8
+modules=upscale,steady,walk

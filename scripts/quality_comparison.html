@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RayXel et Cycles · Rendus et temps de calcul</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#101314;--line:#343c3e;--text:#f4f6f1;--sub:#b1bbba;--mint:#9aefcd;--orange:#ffc091}
+body{margin:0;color:var(--text);background:var(--bg);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1280px;margin:auto;padding:26px 28px 56px}
+header,nav,.bar,.choices,figcaption,.title,.stat{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:18px}
+h1,h2,h3,p,figure{margin:0}
+h1{font-size:clamp(29px,4vw,43px);letter-spacing:-.05em;line-height:1.15;margin-top:3px}
+h2{font-size:21px;letter-spacing:-.025em;font-weight:650}
+.eyebrow{letter-spacing:.15em;font-size:12px;font-weight:650;color:var(--mint)}
+small,.muted,p,summary{color:var(--sub)}
+p{max-width:100ch;margin:8px 0}
+small{font-size:13px}
+nav{margin:16px 0 20px}
+button,select,.link{background:#202627;border:1px solid #404a4c;color:inherit;padding:9px 13px;border-radius:6px;font:inherit;cursor:pointer;text-decoration:none}
+button:hover,select:hover,.link:hover{border-color:var(--mint)}
+button[aria-pressed=true]{background:var(--mint);border-color:var(--mint);color:#112c21;font-weight:600}
+.choices{gap:5px;justify-content:flex-start}
+[hidden]{display:none!important}
+.gallery{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px 15px;margin-top:16px}
+.wide .gallery{grid-template-columns:repeat(3,minmax(0,1fr))}
+.card{padding:0;text-align:left;overflow:hidden;background:#1a1f20;border:1px solid var(--line);border-radius:8px}
+.card:hover{background:#222a2a;box-shadow:0 0 0 1px var(--mint)}
+.card img{border-bottom:1px solid var(--line)}
+.body{padding:11px 13px 13px}
+.body strong{font-size:16px;letter-spacing:-.025em}
+.body small{display:block;margin:2px 0 9px}
+.stat{gap:4px;font-size:13px;color:var(--sub);padding-top:3px}
+html:not(.timed) .stat,html:not(.timed) #diff,html:not(.timed) #galleryNote,.timed #visualNote{display:none}
+html:not(.timed) .body small{margin-bottom:0}
+.stat b{font-size:15px;color:var(--mint);font-weight:620}
+.stat.bake b{color:var(--orange)}
+.rx{color:var(--mint)}.cy,.cycles .stat b{color:var(--orange)}
+img{display:block;width:100%;height:auto;aspect-ratio:1}
+.wide img{aspect-ratio:16/9}
+.badge{font-size:11px;letter-spacing:.06em;text-transform:uppercase;font-weight:600}
+.title{gap:4px}
+#compare{max-width:1084px;margin:auto}
+.wide #compare{max-width:none}
+.row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.picker{width:100%;margin-bottom:10px}
+figcaption{font-size:17px;font-weight:650;line-height:1.35;margin-bottom:10px}
+.caption{margin-top:7px;min-height:40px;font-size:14px;color:var(--sub)}
+#wipe{max-width:700px;margin:0 auto}
+.wide #wipe{max-width:100%}
+#stack{position:relative;cursor:ew-resize;touch-action:pan-y;--split:50%}
+#left{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#stack:after{content:"";position:absolute;inset:0 auto 0 var(--split);width:2px;background:#fff;box-shadow:0 0 4px #111}
+input{width:100%;accent-color:var(--mint);margin:14px 0 0}
+#tools{margin:12px 0 16px}
+.table{overflow-x:auto;margin:10px 0 20px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+th,td{text-align:right;border-bottom:1px solid var(--line);padding:10px 8px}
+th{font-weight:600;color:var(--sub)}
+th:first-child,td:first-child{text-align:left}
+tbody tr:hover{background:#202727}
+td button{padding:0;border:0;background:transparent;color:var(--mint)}
+td button:hover{text-decoration:underline}
+.module{font-weight:650;text-align:center;color:var(--mint)}
+.module.off{color:#626d6e;font-weight:400}
+.group{margin:22px 0 10px}
+details{margin-top:20px}
+summary{cursor:pointer}
+#matrix th:first-child,#matrix td:first-child{position:sticky;left:0;background:var(--bg)}
+#matrix th{text-align:center}
+#matrix th:first-child{text-align:left}
+.still main{padding:16px 20px;width:1084px}
+.still header,.still nav,.still #tools,.still #selectors,.still #compare>p,.still footer,.still .caption,.still #pairLinks{display:none}
+.still figcaption{font-size:18px;line-height:28px;margin-bottom:12px}
+@media(max-width:1110px){.gallery{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:880px){main{padding:18px 15px}.gallery,.wide .gallery{grid-template-columns:repeat(2,minmax(0,1fr))}.body{padding:10px}.body strong{font-size:15px}.bar{align-items:flex-start}}
+@media(max-width:630px){button,select,.link{font-size:14px;padding:8px 10px}.row,.wide .gallery{grid-template-columns:1fr}.row{gap:10px}#selectors{gap:0}nav{gap:12px}.gallery{gap:10px}.badge{display:none}.stat{display:block}.stat b{display:block}.body small{min-height:36px;font-size:12px}figcaption{font-size:15px}th,td{font-size:13px}#selectors select{margin-bottom:6px}.caption{min-height:0}}
+@media(max-width:355px){.gallery{grid-template-columns:1fr}}
+</style>
+<main>
+<header>
+<div><div class="eyebrow">SHOWCASE &nbsp; / &nbsp; PATH TRACING</div><h1>RayXel et Cycles</h1></div>
+<div><strong id="gpu"></strong><br><small id="hardware"></small></div>
+</header>
+<nav aria-label="Vues du rapport">
+<div class="choices"><button data-page="gallery">Tous les rendus</button><button data-page="compare">Comparer A / B</button><button data-page="modules">Modules et mesures</button></div>
+<div class="choices" id="formats"><button data-format="fixed">Vue fixe · 512 × 512</button><button data-format="motion">En mouvement · 720p</button><button id="timing" aria-pressed="false">Afficher les temps</button></div>
+</nav>
+<section id="gallery">
+<div class="bar"><h2 id="galleryTitle"></h2><div class="choices"><button id="ptFidele" hidden>PT avant / après</button><button id="labFidele" hidden>Neural-Lab avant / après</button><button class="shortcut">ReSTIR DI/GI vs PT</button><button id="native">RayXel vs Cycles</button></div></div>
+<p id="galleryNote"></p>
+<p id="visualNote"></p>
+<div class="gallery" id="cards"></div>
+</section>
+<section id="compare" hidden>
+<div class="bar" id="tools">
+<div class="choices"><button class="shortcut">ReSTIR DI/GI vs PT</button><button id="swap">Inverser A / B</button></div>
+<div class="choices" id="nativePair"><small>Natif + OIDN</small><button data-spp="64">64 spp</button><button data-spp="128">128 spp</button><button data-spp="512">512 spp</button></div>
+<select id="mode" aria-label="Affichage"><option value="pair">Côte à côte</option><option value="split">Superposition avec curseur</option></select>
+</div>
+<div class="row" id="selectors">
+<select class="picker" id="a" aria-label="Rendu A"></select><select class="picker" id="b" aria-label="Rendu B"></select>
+</div>
+<div class="row" id="pair">
+<figure><figcaption class="rx"><span id="rname"></span><span id="rt"></span></figcaption><img id="rx" alt=""><div class="caption" id="rnote"></div></figure>
+<figure><figcaption class="cy"><span id="cname"></span><span id="ct"></span></figcaption><img id="cy" alt=""><div class="caption" id="cnote"></div></figure>
+</div>
+<figure id="wipe" hidden>
+<figcaption><span class="rx" id="lcap"></span><span class="cy" id="rcap"></span></figcaption>
+<div id="stack"><img id="right" alt=""><img id="left" alt=""></div>
+<input type="range" min="0" max="100" value="50" id="cursor" aria-label="Position de la séparation">
+<div class="caption" id="wipeNote"></div>
+</figure>
+<div id="pairLinks" class="bar"><a class="link" id="downloadA">PNG original A</a><a class="link" id="downloadB">PNG original B</a></div>
+<p id="diff" aria-live="polite"></p>
+</section>
+<section id="modulePanel" hidden>
+<h2>Modules demandés et chargés</h2>
+<p>CyNNL est la bibliothèque commune. Les cinq modules de transport de Wavefront ne sont pas exécutés par ReSTIR. Les coches indiquent les modules activés et prêts, sans mesurer leur contribution à chaque pixel.</p>
+<div class="table"><table id="matrix"></table></div>
+<p>CyNRC estime l’éclairage indirect, CyNPG guide les chemins, CyNVC estime la visibilité et CyNCC traite les caustiques. CyBSSRDF intervient sur les matériaux diffusants comme la cire.</p>
+<p>CyNKP débruite et peut reconstruire en 2×. Cy3DGNE rehausse les détails à partir des données 3D. CyNFI génère une image intermédiaire entre deux images calculées. OIDN est le débruiteur Open Image Denoise.</p>
+<h2 class="group">Caméra mobile · 1 spp · 1280 × 720</h2>
+<p id="motionNote"></p>
+<div class="table"><table id="motionTable"></table></div>
+<h2 class="group">Caméra fixe · 512 × 512</h2>
+<p>Temps cumulé de toutes les étapes de la capture. La première étape peut inclure le chargement des modèles. La préparation de Neural-Lab est mesurée séparément.</p>
+<div class="table"><table id="fixedTable"></table></div>
+<h2 class="group">Rendu natif avec OIDN</h2>
+<div class="table"><table id="times"></table></div>
+<h2 class="group">Variantes Wavefront à 128 spp</h2>
+<div class="table"><table id="extra"></table></div>
+<details><summary>Mesures individuelles des rendus finaux en millisecondes</summary><div id="runs"></div></details>
+</section>
+<footer>
+<details><summary>Scène, protocole et limites de la comparaison</summary>
+<p id="config"></p>
+<p>En mouvement, le sandbox mesure 96 images après 12 images de chauffe. Le temps par image comprend la synchronisation GPU et, si elle est active, l’interpolation. Le débit compte uniquement les images calculées, hors affichage et export. Les modes 2× tracent à demi-résolution sur chaque axe, avec un rayon de guidage par pixel de sortie.</p>
+<p>À caméra fixe, le temps indiqué sur les modes interactifs est le cumul des étapes du rendu. ReSTIR et les modes 2× tracent un échantillon par pixel d’entrée à chaque étape, avec réutilisation temporelle. Le mode neuronal natif accumule 48 spp. Le mode progressif brut accumule 64 spp par lots de huit.</p>
+<p>Les rendus finaux indiquent la médiane de trois essais après chauffe, débruitage inclus, hors lancement et export. Les variantes neuronales à 128 spp utilisent 32 étapes de préparation puis figent les poids. Neural-Lab est lancé directement avec le fichier du mod. La variante complète du profil Qualité utilise les mêmes modules avec le protocole de trois essais.</p>
+<p>La scène Blender reprend la caméra, la géométrie et les lumières de Showcase. Les matériaux OpenPBR et Principled, la diffusion dans la cire, l’environnement et les transformations AgX diffèrent. L’écart RVB inclut ces différences et ne mesure pas à lui seul la qualité.</p>
+</details>
+</footer>
+</main>
+<script>
+const data=__RESULTS__;
+const el=id=>document.getElementById(id);
+const put=(id,t)=>el(id).textContent=t;
+const fmt=(n,d=2)=>n.toFixed(d).replace(".",",");
+const ms=n=>fmt(n)+" ms";
+const sec=n=>fmt(n/1000,3)+" s";
+const entries=Object.entries;
+const fixed={},moving={};
+const shots=data.interactive, keys=Object.keys(data.rx.timings);
+const names={
+  cyndl:"CyNDL Live",realtime:"ReSTIR DI/GI","realtime-pt":"ReSTIR PT","Live-Wavefront":"Wavefront 2×",
+  neural:"Wavefront natif","Live-Interpolation":"Live-Interpolation",progressive:"Progressif brut",
+  "Neural-Lab":"Neural-Lab",guide:"Guided-128",oidn:"5 modules + OIDN",full:"8 modules · Qualité"
+};
+const notes={
+  cyndl:"\u00c9clairage neuronal \u00b7 apprentissage actif \u00b7 inf\u00e9rence 1/2",
+  realtime:"CyNKP 2× · stabilisé","realtime-pt":"CyNKP 2× · stabilisé",
+  "Live-Wavefront":"Live-Wavefront · CyNKP 2×",neural:"CyNKP natif · 4 rebonds",
+  "Live-Interpolation":"ReSTIR DI/GI · CyNKP 2× · CyNFI",progressive:"Wavefront · sans filtre",
+  "Neural-Lab":"Wavefront · les 8 modules CyN",guide:"CyNPG · CyNVC · OIDN",
+  oidn:"Wavefront · transport neuronal",full:"CyNKP · Cy3DGNE · CyNFI"
+};
+const bench=m=>data.bake_capture && m.history.reference ? m.history.reference : m.motion;
+const refLabel=data.bake_capture?"1ʳᵉ série":"Mesure";
+const wideNote=(data.bake_capture?"La première série sert de référence. Les captures 720p de la seconde série ont été enregistrées pendant le bake GPU dans Unreal.":"Le temps est la moyenne des images calculées après la chauffe.")+" CyNDL et les variantes Fidèle et ReSTIR PT Neural ont été mesurées séparément.";
+put("gpu",data.rx.gpu);
+put("hardware","Vulkan   /   Blender "+data.cy.version+" · Cycles "+data.cy.device);
+put("config","Les paires natives RayXel et Cycles utilisent OIDN sur GPU, 12 rebonds maximum et une limite indirecte de "+data.cy.clamp+", sans échantillonnage adaptatif. Chaque moteur compte ses rebonds selon sa propre convention.");
+function add(group,key,title,detail,kind,stats,context,modules=[],oidn=false){
+  group[key]={title,detail,kind,stats,context,modules,oidn};
+}
+for(const [key,m] of entries(shots)){
+  const kind=m.args[0]==="--mod"?"Mod":"Preset";
+  const count=!m.spp||m.spp===1?m.steps+" images":m.spp+" spp";
+  const avg=bench(m);
+  const t=ms(avg.mean_ms);
+  const line=m.args[1].split("/").pop()+" · "+(m.modules.join(", ")||"sans module neuronal");
+  add(fixed,key,names[key],notes[key],kind,[[count+" · cumul",sec(m.total_ms)],["720p · en mouvement",t]],
+      line+" · 720p en mouvement "+t+"/image"+(m.preparation_ms?" · préparation "+sec(m.preparation_ms):""),m.modules);
+  const stats=[[refLabel+" · par image",t],[fmt(avg.fps,1)+" i/s calculées",m.scale===2?"Tracé 640 × 360":"Tracé 1280 × 720"]];
+  if(key==="cyndl"){
+    stats[0][0]="Mesure CyNDL";
+    stats[1][1]="Inf\u00e9rence 640 \u00d7 360";
+  }
+  if(m.history.unreal)stats.push(["Bake Unreal",ms(m.history.unreal.mean_ms)]);
+  const detail=notes[key].replace(" · stabilisé","");
+  add(moving,"motion-"+key,names[key],detail,kind,stats,line+" · "+fmt(avg.fps,1)+" i/s calculées"+(m.motion.interpolated?" · 96 images interpolées en plus":""),m.modules);
+}
+for(const [key,m] of entries(shots)){
+  if(!m.motion.interpolated)continue;
+  const source=moving["motion-"+key];
+  add(moving,"middle-"+key,names[key]+" · CyNFI","Image intermédiaire entre les deux dernières","CyNFI",
+      [["Par paire de sorties",ms(bench(m).mean_ms)],...source.stats.slice(1)],
+      "Image interpolée. Temps d’une étape complète, interpolation incluse. Le calcul de CyNFI seul n’est pas chronométré.",m.modules);
+}
+function finalVariant(key){
+  const m=data.modes[key];
+  if(!m)return;
+  add(fixed,key,names[key],notes[key],key==="guide"?"Mod":"Variante",
+      [["128 spp · médiane",sec(m.median_ms)],["Préparation",sec(m.preparation_ms)]],
+      "128 spp · "+m.modules.join(", ")+(key==="full"?" · 127 images interpolées":" · OIDN")+" · préparation "+sec(m.preparation_ms),m.modules,key!=="full");
+}
+finalVariant("guide");
+const variants=data.variants||{};
+for(const [key,m] of entries(variants)){
+  const pt=key.startsWith("ReSTIR-PT-"),neuralPt=key==="ReSTIR-PT-Neural";
+  const label=pt?"48 images":"128 spp";
+  const detail=neuralPt?"5 modules de transport · CyNKP 2×":pt?"4 candidats · 6 rebonds · MIS · CyNKP 2×":"CyNRC au rebond 4 · OIDN sur le HDR brut";
+  const note=neuralPt?"1 candidat · 5 rebonds · MIS · apprentissage en direct":pt?"Diffusion sous la surface · limite indirecte 8":
+      "Diffusion sous la surface · 32 étapes de préparation · CyNKP et CyNFI pour l’aperçu";
+  add(fixed,key,neuralPt?"ReSTIR PT · Neural":(pt?"ReSTIR PT":"Neural-Lab")+" · Fidèle",detail,"Mod",[[label+" · cumul",sec(m.total_ms)]],
+      note+" · "+m.modules.join(", ")+(m.oidn?" · OIDN final inclus":""),m.modules,m.oidn);
+  if(!neuralPt)el(pt?"ptFidele":"labFidele").onclick=()=>openCard((format==="motion"?"motion-":"")+key);
+  if(!m.motion)continue;
+  const stats=[["Par image",ms(m.motion.mean_ms)],[fmt(m.motion.fps,1)+" i/s calculées",pt?"Tracé 640 × 360":"Tracé 1280 × 720"]];
+  const context="Série séparée · caméra mobile · "+m.modules.join(", ");
+  add(moving,"motion-"+key,fixed[key].title,pt?detail:"CyNKP natif · CyNFI · OIDN à l’arrêt uniquement",
+      "Mod",stats,context,m.modules);
+  if(m.motion.interpolated)add(moving,"middle-"+key,fixed[key].title+" · CyNFI",
+      "Image intermédiaire entre les deux dernières","CyNFI",[["Par paire de sorties",ms(m.motion.mean_ms)],stats[1]],
+      context+" · temps de l’étape entière",m.modules);
+}
+for(const engine of ["rayxel","cycles"]){
+  const rx=engine==="rayxel",result=rx?data.rx:data.cy;
+  for(const k of keys){
+    const t=result.timings[k];
+    const label=rx?({64:"Qualité · cible réduite",128:"Balanced",512:"Quality"})[k]:"Blender · "+data.cy.device;
+    add(fixed,engine+k,(rx?"RayXel":"Cycles")+" · "+k+" spp",label+" · OIDN",rx?"Natif":"Cycles",
+        [["Médiane",sec(t.median_ms)],["3 essais",sec(Math.min(...t.ms))+" – "+sec(Math.max(...t.ms))]],
+        label+" · 12 rebonds · OIDN GPU · médiane de 3 essais",[],true);
+  }
+  finalVariant(rx?"oidn":"full");
+}
+const groups={fixed,motion:moving};
+let format="fixed",page="gallery",timed=false;
+let pairs={fixed:["realtime","cycles512"],motion:["motion-realtime","motion-realtime-pt"]};
+const tableData={};
+function node(tag,txt,cls){
+  const n=document.createElement(tag);
+  if(txt!==undefined)n.textContent=txt;
+  if(cls)n.className=cls;
+  return n;
+}
+function setImage(img,key){
+  img.src=data.images[key];
+  img.alt=groups[format][key].title;
+}
+function makeCards(){
+  const group=groups[format],wide=format==="motion";
+  el("ptFidele").hidden=wide?!moving["motion-ReSTIR-PT-Fidele"]:!variants["ReSTIR-PT-Fidele"];
+  el("labFidele").hidden=wide?!moving["motion-Neural-Lab-Fidele"]:!variants["Neural-Lab-Fidele"];
+  put("galleryTitle",wide?"Caméra mobile · 1 spp":"Tous les modes · caméra fixe");
+  put("visualNote",wide?"Clique sur un rendu pour comparer les modes pendant le déplacement. Les sorties CyNFI montrent l’instant intermédiaire.":"Clique sur une image pour la comparer à Cycles ou à un autre rendu. Observe le grain au plafond, le reflet sur le métal et le bord de la sphère en verre.");
+  put("galleryNote",wide?wideNote+" Clique sur une image pour la comparer.":"Clique sur un rendu pour le comparer à Cycles ou à un autre mode. Le cumul correspond à la vue fixe. Le temps en 720p est mesuré séparément, caméra mobile.");
+  el("cards").replaceChildren();
+  for(const [key,item] of entries(group)){
+    const card=node("button",undefined,"card"+(item.kind==="Cycles"?" cycles":""));
+    card.dataset.key=key;
+    card.title="Comparer "+item.title;
+    const image=node("img");
+    setImage(image,key);
+    const body=node("div",undefined,"body"),title=node("div",undefined,"title");
+    title.append(node("strong",item.title),node("span",item.kind,"badge "+(item.kind==="Cycles"?"cy":"rx")));
+    body.append(title,node("small",item.detail));
+    for(const [label,value] of item.stats){
+      const stat=node("div",undefined,"stat"+(label==="Bake Unreal"?" bake":""));
+      stat.append(node("span",label),node("b",value));body.append(stat);
+    }
+    card.append(image,body);
+    card.onclick=()=>openCard(key);
+    el("cards").append(card);
+  }
+}
+function openCard(key){
+  if(format==="motion"){
+    if(key==="motion-ReSTIR-PT-Fidele"||key==="motion-ReSTIR-PT-Neural"||key==="motion-Neural-Lab-Fidele"){
+      compare(key.startsWith("motion-ReSTIR-PT-")?"motion-realtime-pt":"motion-Neural-Lab",key);
+      window.scrollTo(0,0);
+      return;
+    }
+    const other=key.startsWith("middle-")?key.replace("middle-","motion-"):
+        key==="motion-realtime"?"motion-realtime-pt":"motion-realtime";
+    compare(key,other);
+  }else if(key.startsWith("ReSTIR-PT-"))compare("realtime-pt",key);
+  else if(key==="Neural-Lab-Fidele")compare("Neural-Lab",key);
+  else if(key.startsWith("cycles"))compare(key.replace("cycles","rayxel"),key);
+  else{
+    const spp=key.startsWith("rayxel")?key.slice(6):data.modes[key]?"128":"512";
+    compare(key,"cycles"+spp);
+  }
+  window.scrollTo(0,0);
+}
+function compare(a,b){
+  pairs[format]=[a,b];
+  show("compare",format);
+}
+function displayPair(){
+  const [a,b]=pairs[format], group=groups[format];
+  for(const [key,select,side,id,other,download] of [[a,"a","r","rx","left","downloadA"],[b,"b","c","cy","right","downloadB"]]){
+    const item=group[key];
+    el(select).value=key;
+    setImage(el(id),key);setImage(el(other),key);
+    put(side+"name",item.title);
+    const time=(shots[key]||variants[key]?item.stats[0][0]+" · ":"")+item.stats[0][1]+(format==="motion"?" / image":"");
+    const sample=shots[key]?(!shots[key].spp||shots[key].spp===1?shots[key].steps+" images":shots[key].spp+" spp"):key.startsWith("ReSTIR-PT-")?"48 images":(data.modes[key]||variants[key])?"128 spp":"";
+    put(side+"t",timed?time:sample);
+    put(side+"note",timed?item.context+(format==="motion" && data.bake_capture && item.stats.at(-1)[0]==="Bake Unreal"?" · Bake Unreal "+item.stats.at(-1)[1]:""):item.detail);
+    put(side==="r"?"lcap":"rcap",timed?item.title+" · "+time:item.title);
+    el(download).href=data.images[key];
+    el(download).download=key+".png";
+  }
+  put("wipeNote","A · "+el("rnote").textContent+" / B · "+el("cnote").textContent);
+  const error=data.pair_errors[a][b]??data.pair_errors[b][a]??0;
+  let text="Écart absolu moyen des PNG · "+fmt(error)+" niveaux par canal sur 255. ";
+  if(format==="motion"){
+    text+=wideNote;
+    if(a.startsWith("middle-")||b.startsWith("middle-"))text+=" Attention, une image interpolée correspond à un instant différent.";
+    else if(error===0 && a!==b)text+=" Les images calculées sont identiques. Choisis la sortie CyNFI pour voir l’image intermédiaire.";
+  }else text+="Les différences de matériaux et de couleur sont incluses. Les temps cumulés des aperçus et les médianes des rendus finaux suivent des protocoles différents.";
+  put("diff",text);
+  for(const btn of document.querySelectorAll("[data-spp]")){
+    const k=btn.dataset.spp;
+    btn.setAttribute("aria-pressed",a==="rayxel"+k&&b==="cycles"+k);
+  }
+}
+function show(nextPage,nextFormat){
+  const changed=format!==nextFormat;
+  if(changed && nextPage==="compare"){
+    const other=pairs[format].map(key=>nextFormat==="motion"?"motion-"+key:key.replace(/^motion-/,""));
+    if(other.every(key=>groups[nextFormat][key]))pairs[nextFormat]=other;
+  }
+  page=nextPage;format=nextFormat;
+  const wide=format==="motion";
+  document.documentElement.classList.toggle("wide",wide);
+  for(const id of ["gallery","compare","modules"])el(id==="modules"?"modulePanel":id).hidden=id!==page;
+  for(const b of document.querySelectorAll("[data-page]"))b.setAttribute("aria-pressed",b.dataset.page===page);
+  for(const b of document.querySelectorAll("[data-format]"))b.setAttribute("aria-pressed",b.dataset.format===format);
+  el("formats").hidden=page==="modules";
+  el("nativePair").hidden=wide;
+  el("native").hidden=wide;
+  if(changed||!el("cards").childElementCount){
+    makeCards();
+    for(const id of ["a","b"]){
+      const picker=el(id);
+      picker.replaceChildren();
+      for(const [key,item] of entries(groups[format])){
+        picker.add(new Option(id.toUpperCase()+" · "+item.title+" — "+item.detail,key));
+      }
+    }
+  }
+  if(page==="compare")displayPair();
+}
+el("timing").onclick=()=>{
+  timed=!timed;
+  document.documentElement.classList.toggle("timed",timed);
+  el("timing").setAttribute("aria-pressed",timed);
+  put("timing",timed?"Masquer les temps":"Afficher les temps");
+  if(page==="compare")displayPair();
+};
+for(const btn of document.querySelectorAll("[data-page]"))btn.onclick=()=>show(btn.dataset.page,format);
+for(const btn of document.querySelectorAll("[data-format]"))btn.onclick=()=>show(page,btn.dataset.format);
+for(const btn of document.querySelectorAll(".shortcut"))btn.onclick=()=>{
+  const prefix=format==="motion"?"motion-":"";
+  compare(prefix+"realtime",prefix+"realtime-pt");
+};
+for(const btn of document.querySelectorAll("[data-spp]"))btn.onclick=()=>compare("rayxel"+btn.dataset.spp,"cycles"+btn.dataset.spp);
+el("native").onclick=()=>compare("rayxel512","cycles512");
+el("swap").onclick=()=>compare(el("b").value,el("a").value);
+el("a").onchange=el("b").onchange=()=>compare(el("a").value,el("b").value);
+el("mode").onchange=()=>{el("pair").hidden=el("mode").value==="split";el("wipe").hidden=!el("pair").hidden};
+el("cursor").oninput=()=>el("stack").style.setProperty("--split",el("cursor").value+"%");
+function drag(e){
+  const r=el("stack").getBoundingClientRect();
+  el("cursor").value=100*(e.clientX-r.left)/r.width;
+  el("cursor").oninput();
+}
+el("stack").onpointerdown=e=>{e.preventDefault();el("stack").setPointerCapture(e.pointerId);drag(e)};
+el("stack").onpointermove=e=>{if(el("stack").hasPointerCapture(e.pointerId))drag(e)};
+function initTable(id,headers){
+  const row=el(id).createTHead().insertRow();
+  for(const h of headers)row.append(node("th",h));
+  tableData[id]=el(id).createTBody();
+}
+function tableRow(id,values,key){
+  const row=tableData[id].insertRow();
+  values.forEach((value,i)=>{
+    const cell=row.insertCell();
+    if(!i && key){
+      const button=node("button",value);
+      button.onclick=()=>{
+        show("compare",key.startsWith("motion-")?"motion":"fixed");
+        openCard(key);
+      };
+      cell.append(button);
+    }else if(typeof value==="boolean"){
+      cell.className=value?"module":"module off";cell.textContent=value?"✓":"–";
+      cell.setAttribute("aria-label",value?"Actif":"Inactif");
+    }else cell.textContent=value;
+  });
+}
+const modules=["CyNDL","CyNRC","CyNPG","CyNVC","CyNCC","CyBSSRDF","CyNKP","Cy3DGNE","CyNFI"];
+initTable("matrix",["Configuration","CyNNL",...modules,"OIDN"]);
+for(const [key,item] of entries(fixed)){
+  if(key.startsWith("cycles")||key==="rayxel64")continue;
+  const title=key==="rayxel128"?"Balanced":key==="rayxel512"?"Quality":item.title;
+  tableRow("matrix",[title,!!item.modules.length,...modules.map(v=>item.modules.includes(v)),item.oidn],key);
+}
+put("motionNote",wideNote+" Moyenne sur 96 images après 12 images de chauffe. Les écarts de temps peuvent refléter une charge GPU différente. Les images intermédiaires sont comptées séparément.");
+initTable("motionTable",["Pipeline","Tableau initial","Mesure","Bake Unreal","95ᵉ centile","Images/s","1ʳᵉ image","Intermédiaires"]);
+initTable("fixedTable",["Mode","Cible","Cumul","1ʳᵉ étape","Moy. suivante","Préparation","Intermédiaires"]);
+for(const [key,m] of entries(shots)){
+  const s=bench(m);
+  tableRow("motionTable",[names[key],m.history.initial?ms(m.history.initial.mean_ms):"–",ms(s.mean_ms),
+    m.history.unreal?ms(m.history.unreal.mean_ms):"–",ms(s.p95_ms),fmt(s.fps,1),ms(s.first_ms),s.interpolated],"motion-"+key);
+  tableRow("fixedTable",[names[key],!m.spp||m.spp===1?m.steps+" images":m.spp+" spp",sec(m.total_ms),
+    ms(m.first_ms),ms(m.subsequent_ms),m.preparation_ms?sec(m.preparation_ms):"–",m.interpolated],key);
+}
+for(const [key,m] of entries(variants)){
+  const s=m.motion;
+  if(s)tableRow("motionTable",[fixed[key].title,"–",ms(s.mean_ms),"–",ms(s.p95_ms),fmt(s.fps,1),
+    ms(s.first_ms),s.interpolated],"motion-"+key);
+  tableRow("fixedTable",[fixed[key].title,m.oidn?"128 spp + OIDN":"48 images",sec(m.total_ms),
+    ms(m.first_ms),ms(m.subsequent_ms),m.preparation_ms?sec(m.preparation_ms):"–",m.interpolated],key);
+}
+initTable("times",["Échantillons / pixel","RayXel","Cycles","Écart de temps RayXel","Écart RVB / 255"]);
+for(const k of keys){
+  const a=data.rx.timings[k],b=data.cy.timings[k];
+  tableRow("times",[k+" spp",sec(a.median_ms),sec(b.median_ms),new Intl.NumberFormat("fr-FR",{signDisplay:"always",maximumFractionDigits:1}).format(100*(a.median_ms/b.median_ms-1))+" %",fmt(data.diff[k].mean_absolute_rgb_8bit)],"rayxel"+k);
+  el("runs").append(node("p",k+" spp · RayXel "+a.ms.join(" / ")+" · Cycles "+b.ms.join(" / ")+" · dont OIDN RayXel "+a.oidn_ms.join(" / ")));
+}
+initTable("extra",["Configuration","Préparation","Médiane","Écart RVB avec Cycles / 255"]);
+for(const [key,m] of entries(data.modes)){
+  tableRow("extra",[names[key],sec(m.preparation_ms),sec(m.median_ms),fmt(m.mean_absolute_rgb_8bit)],key);
+  el("runs").append(node("p",names[key]+" · "+m.ms.join(" / ")+" ms"));
+}
+function start(){
+  const hash=location.hash.slice(1);
+  document.documentElement.classList.toggle("still",["still","restir-still","wavefront-still","pt-fidele-still","lab-fidele-still","pt-neural-still"].includes(hash));
+  if(hash==="still")compare("rayxel512","cycles512");
+  else if(hash==="cyndl"&&shots.cyndl)compare("cyndl","cycles512");
+  else if(hash==="cyndl-motion"&&shots.cyndl){show("gallery","motion");compare("motion-cyndl","motion-realtime-pt");}
+  else if((hash==="pt-neural"||hash==="pt-neural-still")&&variants["ReSTIR-PT-Neural"])compare("realtime-pt","ReSTIR-PT-Neural");
+  else if((hash==="pt-fidele"||hash==="pt-fidele-still")&&variants["ReSTIR-PT-Fidele"])compare("realtime-pt","ReSTIR-PT-Fidele");
+  else if((hash==="lab-fidele"||hash==="lab-fidele-still")&&variants["Neural-Lab-Fidele"])compare("Neural-Lab","Neural-Lab-Fidele");
+  else if(hash==="wavefront-still")compare("Live-Wavefront","Neural-Lab");
+  else if(hash==="restir"||hash==="restir-still")compare("realtime","realtime-pt");
+  else if(hash==="pt-fidele-motion"&&moving["motion-ReSTIR-PT-Fidele"]){
+    show("gallery","motion");openCard("motion-ReSTIR-PT-Fidele");
+  }else if(hash==="lab-fidele-motion"&&moving["motion-Neural-Lab-Fidele"]){
+    show("gallery","motion");openCard("motion-Neural-Lab-Fidele");
+  }else if(hash==="motion")show("gallery","motion");
+  else if(hash==="modules")show("modules","fixed");
+  else show("gallery","fixed");
+}
+window.onhashchange=start;
+start();
+</script>
+</html>

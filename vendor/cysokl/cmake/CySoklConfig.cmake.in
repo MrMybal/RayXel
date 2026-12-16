@@ -1,0 +1,24 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_dependency(Threads)
+set(CySokl_TRACE_ENABLED @CYSOKL_TRACE@)
+if(CySokl_TRACE_ENABLED)
+    find_dependency(CyInsightLib 0.1.1 CONFIG)
+    if(NOT TARGET CyInsightLib::Headers OR NOT TARGET CyInsightLib::CyInsightLib)
+        set(CySokl_FOUND FALSE)
+        set(CySokl_NOT_FOUND_MESSAGE "This CySokl package needs a CyInsightLib package providing the common Headers and runtime targets.")
+        return()
+    endif()
+    get_target_property(_cysokl_trace_type CyInsightLib::CyInsightLib TYPE)
+    if(NOT _cysokl_trace_type STREQUAL "SHARED_LIBRARY")
+        set(CySokl_FOUND FALSE)
+        set(CySokl_NOT_FOUND_MESSAGE "This instrumented CySokl package requires a shared CyInsightLib runtime (BUILD_SHARED_LIBS=ON).")
+        return()
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/CySoklTargets.cmake")
+
+check_required_components(CySokl)

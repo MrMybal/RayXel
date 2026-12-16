@@ -1,0 +1,6 @@
+# ReSTIR PT + CyNKP with neural defocus after reconstruction.
+preset=realtime-pt
+dof=neural-realtime
+dof_cap=7
+dof_temporal=1
+dof_strict=1

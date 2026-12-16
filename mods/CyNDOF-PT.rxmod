@@ -1,0 +1,9 @@
+# Native Wavefront lens samples. Pick 1, 2 or 4 in Image > Profondeur de champ.
+preset=progressive
+bounces=6
+samples=2
+dof=neural-pt
+dof_spp=2
+dof_cap=7
+dof_temporal=1
+dof_strict=1

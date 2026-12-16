@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RayXel • Profondeur de champ</title>
+<style>
+*{box-sizing:border-box}body{background:#101618;color:#f6f7f6;font:15px/1.5 system-ui,sans-serif;margin:0}
+main{width:min(960px,94%);margin:clamp(16px,5vh,58px) auto}
+header,nav,footer,.group{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small{font-size:12px;color:#a8e8d8;letter-spacing:.14em;font-weight:650}h1{font-size:clamp(25px,4vw,36px);letter-spacing:-.04em;margin:4px 0}
+p,footer{color:#c3d0d1}p{margin:0}nav{margin:21px 0 14px}footer{margin-top:13px;font-size:14px}
+button,select{font:inherit;background:#1f292e;color:inherit;padding:.48em .82em;border:1px solid #485257;border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{color:#111b20;background:#9be2ce;border-color:#9be2ce}
+button:hover,select:hover{border-color:white}.group{gap:7px}
+figure{margin:0;position:relative;aspect-ratio:16/9;isolation:isolate;overflow:hidden;border-radius:8px;--x:50%;background:#253134}
+img,input{position:absolute;width:100%;height:100%;inset:0;margin:0}#left{clip-path:inset(0 calc(100% - var(--x)) 0 0)}
+input{opacity:0;cursor:ew-resize;touch-action:pan-y}figure:focus-within{outline:2px solid #9be2ce;outline-offset:3px}
+#divider{position:absolute;top:0;bottom:0;left:var(--x);width:2px;transform:translateX(-1px);background:white;pointer-events:none}
+#divider::after{content:"‹  ›";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);white-space:pre;background:white;color:#101618;border-radius:50%;font:bold 20px/36px system-ui;width:36px;text-align:center;box-shadow:0 1px 9px #0005}
+@media(max-width:580px){button,select{font-size:13px;padding:7px}nav{margin-top:10px}header{gap:2px}}
+</style>
+<main><header><div><small>RAYXEL &nbsp; / &nbsp; BLENDER</small><h1>Profondeur de champ</h1></div>
+<p>55 mm &nbsp; · &nbsp; f/1,2 &nbsp; · &nbsp; 128 spp &nbsp; · &nbsp; OIDN</p></header>
+<nav><div class="group" aria-label="Mise au point"><button id="near" aria-pressed="true">Terracotta · avant</button><button id="far" aria-pressed="false">Jade · arrière</button></div>
+<div class="group"><select id="a" aria-label="Rendu de gauche"></select><span aria-hidden="true">/</span><select id="b" aria-label="Rendu de droite"></select></div></nav>
+<figure id="frame"><img id="right" alt=""><img id="left" alt=""><div id="divider"></div>
+<input id="split" type="range" min="0" max="100" step="0.1" value="50" aria-label="Position de la séparation"></figure>
+<footer><span>Déplace la séparation pour comparer. Observe les reflets dans le verre et les contours des sphères.</span><span>960 × 540</span></footer>
+</main>
+<script>
+const files = __RENDERS__
+const el = id => document.getElementById(id)
+const labels = ['Sans flou', 'Physical DOF', 'Realtime DOF']
+let focusIndex = 0
+function update() {
+  for (const [image,field] of [['left','a'],['right','b']]) {
+    const n = Number(el(field).value)
+    el(image).src = files[n === 0 ? 0 : n + 2 * focusIndex]
+    el(image).alt = labels[n] + (n === 0 ? '' : focusIndex ? ', mise au point sur la sphère jade' : ', mise au point sur la sphère terracotta')
+  }
+}
+for (const name of ['a','b']) {
+  labels.forEach((v,i) => el(name).add(new Option(v,i)))
+  el(name).value = name === 'a' ? 1 : 2
+  el(name).onchange = update
+}
+for (const id of ['near','far']) el(id).onclick = () => {
+  focusIndex = Number(id === 'far')
+  for (const name of ['near','far']) el(name).setAttribute('aria-pressed',String(name === id))
+  update()
+}
+el('split').oninput = e => el('frame').style.setProperty('--x',e.target.value+'%')
+update()
+</script></html>

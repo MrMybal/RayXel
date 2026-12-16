@@ -1,0 +1,5 @@
+# Normalise line endings: the same tree is built from Windows and from WSL/Linux.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary

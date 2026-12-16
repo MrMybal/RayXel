@@ -1,0 +1,48 @@
+# CyNPG CMake package configuration.
+#
+#   find_package(CyNPG 0.2 CONFIG REQUIRED [COMPONENTS core vk])
+#   target_link_libraries(app PRIVATE cynpg::core)   # CPU reference (vMF math, KL, CpuNpgSession)
+#   target_link_libraries(app PRIVATE cynpg::vk)     # Vulkan session (if CyNPG_vk_FOUND)
+#
+# Shaders that `import cynpg;` compile with CyNNL's helper and both public module directories:
+#   cynnl_add_slang_shader(NAME my_pass SOURCE my_pass.slang ENTRY main OUTPUT_DIR ...
+#                          INCLUDE_DIRS "${CYNPG_PUBLIC_SLANG_DIR}" DEPENDS ${CYNPG_PUBLIC_SLANG_DEPS})
+#
+# Variables: CYNPG_PUBLIC_SLANG_DIR, CYNPG_PUBLIC_SLANG_DEPS, CYNPG_SPIRV_DIR (the compiled
+# programs, for cynpg::vk::SpirvLibrary::loadDirectory), CYNPG_VULKAN_ENABLED.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+# Same CyNNL minor release as the one CyNPG was built against (0.x: SameMinorVersion).
+find_dependency(CyNNL @CYNPG_CYNNL_VERSION@ CONFIG)
+
+set(CYNPG_VULKAN_ENABLED @_cynpg_cfg_vulkan@)
+if(CYNPG_VULKAN_ENABLED AND NOT TARGET cynnl::vk)
+    set(CyNPG_FOUND FALSE)
+    set(CyNPG_NOT_FOUND_MESSAGE "CyNPG was built with Vulkan but the CyNNL package found has no cynnl::vk")
+    return()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/CyNPGTargets.cmake")
+
+set_and_check(CYNPG_PUBLIC_SLANG_DIR "@PACKAGE_CYNPG_INSTALL_SLANGDIR@")
+if(CYNPG_VULKAN_ENABLED)
+    set_and_check(CYNPG_SPIRV_DIR "@PACKAGE_CYNPG_INSTALL_SPIRVDIR@")
+endif()
+file(GLOB CYNPG_PUBLIC_SLANG_DEPS "${CYNPG_PUBLIC_SLANG_DIR}/*.slang")
+list(SORT CYNPG_PUBLIC_SLANG_DEPS)
+foreach(_cynpg_target IN ITEMS cynpg::core cynpg::vk)
+    if(TARGET ${_cynpg_target})
+        set_target_properties(${_cynpg_target} PROPERTIES CYNPG_PUBLIC_SLANG_DIR "${CYNPG_PUBLIC_SLANG_DIR}")
+    endif()
+endforeach()
+unset(_cynpg_target)
+
+set(CyNPG_core_FOUND TRUE)
+if(TARGET cynpg::vk)
+    set(CyNPG_vk_FOUND TRUE)
+else()
+    set(CyNPG_vk_FOUND FALSE)
+endif()
+check_required_components(CyNPG)

@@ -1,0 +1,9 @@
+# Interactive neural transport. Begin with one fresh candidate to limit GPU load.
+preset=realtime-pt
+bounces=5
+samples=48
+pt_candidates=1
+pt_mis=1
+nrc_bounce=3
+clamp_indirect=8
+modules=nrc,npg,nvc,ncc,bssrdf,upscale,steady

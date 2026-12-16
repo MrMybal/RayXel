@@ -1,0 +1,5 @@
+# Experimental. The five Wavefront modules plus the three post passes.
+preset=neural
+modules=nrc,npg,nvc,ncc,bssrdf,nkp,3dgne-model,nfi
+bounces=12
+samples=128

@@ -1,0 +1,745 @@
+import rayxel.common.Bindless;
+import rayxel.common.Sampling;
+import rayxel.common.SurfaceFrame;
+import rayxel.common.RayXelScene;
+import rayxel.material.SlabInterface;
+import rayxel.material.OpenPbrBsdf;
+import rayxel.material.MaterialSampling;
+import rayxel.wavefront.WavefrontCommon;
+import rayxel.wavefront.RandomWalk;
+import cynrc;
+import cynpg_math;
+import cynvc_common;
+import cyncc;
+import cybssrdf;
+
+[[vk::push_constant]]
+ConstantBuffer<WavefrontPushConstants> pc;
+
+// Diffuse and glossy lobes can both contribute to the sampled direction.
+// Preserve the per-channel BSDF ratio through all later vertices.
+void addEmitter(inout WavefrontPathState st, float3 energy) {
+    st.radiance += energy;
+    if (st.bounce == 0u) {
+        st.primaryEmission += energy;
+        return;
+    }
+    float3 diffuse = energy * st.aovExtra.xyz;
+    st.diffRadiance += diffuse;
+    st.specRadiance += energy - diffuse;
+    if ((st.flags & kNdlTransmitted) != 0u) {
+        st.padPath0 += energy.x; st.padPath1 += energy.y; st.padPath2 += energy.z;
+    }
+    if (st.bounce == 1u) {
+        st.directDiffuse += diffuse;
+        st.directSpecular += energy - diffuse;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csWavefrontShadeBackground(uint3 tid : SV_DispatchThreadID) {
+    WavefrontParams* p = pc.params;
+    uint idx = wavefrontQueueIndex(tid);
+    if (idx >= p.counters.missCount) {
+        return;
+    }
+
+    uint pathIdx = p.missQueue[idx];
+    WavefrontPathState st = p.pathStates[pathIdx];
+    WavefrontNeuralParams* np = p.neural;
+
+    AreaLightHit alh = intersectAreaLights(p.lights, p.lightCount, st.rayOrigin, st.rayDir, p.camera.forwardAndFar.w, true);
+    if (alh.hit) {
+        bool suppressCausticDup = (np != nullptr) && ((np.flags & kNeuralNcc) != 0u) &&
+                                  ((st.flags & kPathCausticChain) != 0u);
+        float misW = suppressCausticDup ? 0.0 :
+            (((st.bounce == 0u) || ((st.flags & kPathPrevDelta) != 0u))
+                ? 1.0
+                : (st.prevBsdfPdf > 0.0 ? powerHeuristic(st.prevBsdfPdf, alh.pdfSolidAngle / float(max(p.lightCount, 1u))) : 0.0));
+        float3 contrib = st.throughput * alh.radiance * misW;
+        if (st.bounce == 1u) st.primaryHitDist = alh.t;
+        addEmitter(st, contrib);
+        st.flags &= ~kPathAlive;
+        if (st.trainSlot != kInvalidTrainSlot && np != nullptr && np.trainHistory != nullptr) {
+            np.trainHistory[st.trainSlot].tailEnvRadiance = alh.radiance * misW;
+        }
+        if (st.bounce == 0u) {
+            st.aovAlbedo = float4(1.0, 1.0, 1.0, 1.0);
+            st.aovNormal = float4(-st.rayDir, alh.t);
+            st.aovMotion = float2(0.0);
+        }
+        p.pathStates[pathIdx] = st;
+        return;
+    }
+
+    float3 envRad = evalEnvironment(*p.environment, st.rayDir);
+    float3 envContrib = st.throughput * envRad;
+    if (st.bounce == 1u) st.primaryHitDist = p.camera.forwardAndFar.w;
+    addEmitter(st, envContrib);
+    st.flags &= ~kPathAlive;
+    if (st.trainSlot != kInvalidTrainSlot && np != nullptr && np.trainHistory != nullptr) {
+        np.trainHistory[st.trainSlot].tailEnvRadiance = envRad;
+    }
+
+    if (st.bounce == 0u) {
+        st.aovAlbedo = float4(0.0, 0.0, 0.0, 1.0);
+        st.aovNormal = float4(0.0, 0.0, 0.0, p.camera.forwardAndFar.w);
+        st.aovMotion = float2(0.0);
+    }
+
+    p.pathStates[pathIdx] = st;
+}
+
+float2 projectToPrevNdc(GpuCamera cam, float3 posInPrevCamSpace) {
+    float3 prevFwd = cam.prevForwardAndTanX.xyz;
+    float3 prevUp = cam.prevUpAndTanY.xyz;
+    float3 prevRight = normalize(cross(prevFwd, prevUp));
+    float z = dot(posInPrevCamSpace, prevFwd);
+    if (z <= 1e-4) return float2(0.0);
+    float x = dot(posInPrevCamSpace, prevRight) / max(z * cam.prevForwardAndTanX.w, 1e-5);
+    float y = dot(posInPrevCamSpace, prevUp) / max(z * cam.prevUpAndTanY.w, 1e-5);
+    return float2(x, y);
+}
+
+// Hemisphere-folded vMF mixture PDF (mirrors directions below the surface across N, so 100%
+// of reflected samples stay on the positive hemisphere with exact solid-angle density).
+float foldedGuidePdf(CynpgMixture m, float3 N, float3 wi) {
+    if (dot(N, wi) <= 0.0) return 0.0;
+    float3 mirrored = wi - 2.0 * dot(wi, N) * N;
+    return cynpgEvalVmfMixturePdf(m, wi) + cynpgEvalVmfMixturePdf(m, mirrored);
+}
+
+float3 sampleFoldedGuide(CynpgMixture m, float3 N, inout uint rngState, out float pdf) {
+    CynpgDirectionSample s = cynpgSampleVmfMixture(m, rngState);
+    float3 wi = s.direction;
+    if (dot(wi, N) < 0.0) {
+        wi = wi - 2.0 * dot(wi, N) * N;
+    }
+    wi = normalize(wi);
+    pdf = foldedGuidePdf(m, N, wi);
+    return wi;
+}
+
+// Cheap unoccluded luminance estimate for CyNVC WRS/RIS light candidate weighting
+float estimateLightUnoccludedWeight(GpuLight l, float3 p, float3 N) {
+    uint type = asuint(l.posAndType.w);
+    float3 col = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
+    float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+    if (lum <= 1e-6) return 0.0;
+    if (type == kLightDirectional) {
+        float cosTheta = max(dot(N, normalize(-l.dirAndRadius.xyz)), 0.0);
+        return lum * cosTheta;
+    }
+    float3 toL = l.posAndType.xyz - p;
+    float dist2 = max(dot(toL, toL), 1e-3);
+    float3 wi = toL * rsqrt(dist2);
+    float cosTheta = max(dot(N, wi), 0.05);
+    if (type == kLightAreaRect) {
+        float3 ln = normalize(l.dirAndRadius.xyz);
+        float cosL = dot(ln, -wi);
+        if (l.extra.z > 0.5) cosL = abs(cosL);
+        if (cosL <= 1e-5) return 0.0;
+        float area = max(l.tangentAndWidth.w * l.bitangentAndHeight.w, 1e-4);
+        return lum * area * cosL * cosTheta / dist2;
+    }
+    return lum * cosTheta / dist2;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csWavefrontShadeSurface(uint3 tid : SV_DispatchThreadID) {
+    WavefrontParams* p = pc.params;
+    uint idx = wavefrontQueueIndex(tid);
+    if (idx >= p.counters.surfaceHitCount) {
+        return;
+    }
+
+    WavefrontHit hit = p.hitQueue[idx];
+    uint pathIdx = hit.pathIndex;
+    WavefrontPathState st = p.pathStates[pathIdx];
+    WavefrontNeuralParams* np = p.neural;
+
+    AreaLightHit alh = intersectAreaLights(p.lights, p.lightCount, st.rayOrigin, st.rayDir, hit.tHit, true);
+    if (alh.hit) {
+        bool suppressCausticDup = (np != nullptr) && ((np.flags & kNeuralNcc) != 0u) &&
+                                  ((st.flags & kPathCausticChain) != 0u);
+        float misW = suppressCausticDup ? 0.0 :
+            (((st.bounce == 0u) || ((st.flags & kPathPrevDelta) != 0u))
+                ? 1.0
+                : (st.prevBsdfPdf > 0.0 ? powerHeuristic(st.prevBsdfPdf, alh.pdfSolidAngle / float(max(p.lightCount, 1u))) : 0.0));
+        float3 contrib = st.throughput * alh.radiance * misW;
+        if (st.bounce == 1u) st.primaryHitDist = alh.t;
+        addEmitter(st, contrib);
+        st.flags &= ~kPathAlive;
+        if (st.trainSlot != kInvalidTrainSlot && np != nullptr && np.trainHistory != nullptr) {
+            np.trainHistory[st.trainSlot].tailEnvRadiance = alh.radiance * misW;
+        }
+        if (st.bounce == 0u) {
+            st.aovAlbedo = float4(1.0, 1.0, 1.0, 1.0);
+            st.aovNormal = float4(-st.rayDir, alh.t);
+            st.aovMotion = float2(0.0);
+        }
+        p.pathStates[pathIdx] = st;
+        return;
+    }
+
+    RngState rng;
+    rng.state = st.rngState;
+
+    GpuInstance inst = p.instances[hit.instanceIndex];
+    GpuMesh mesh = p.meshes[inst.meshIndex];
+    uint i0 = mesh.indices[hit.primitiveIndex * 3u + 0u];
+    uint i1 = mesh.indices[hit.primitiveIndex * 3u + 1u];
+    uint i2 = mesh.indices[hit.primitiveIndex * 3u + 2u];
+
+    GpuVertex v0 = mesh.vertices[i0];
+    GpuVertex v1 = mesh.vertices[i1];
+    GpuVertex v2 = mesh.vertices[i2];
+
+    float3 bary = float3(1.0 - hit.bary.x - hit.bary.y, hit.bary.x, hit.bary.y);
+    float3 pLocal = v0.position * bary.x + v1.position * bary.y + v2.position * bary.z;
+    float3 nLocal = v0.normal * bary.x + v1.normal * bary.y + v2.normal * bary.z;
+    float4 tLocal = v0.tangent * bary.x + v1.tangent * bary.y + v2.tangent * bary.z;
+    float2 uv = float2(v0.u, v0.v) * bary.x + float2(v1.u, v1.v) * bary.y + float2(v2.u, v2.v) * bary.z;
+
+    float3 posCamRel = mulMat4Point(inst.modelMatrix, pLocal);
+    float3 posWorld = (np != nullptr) ? (posCamRel + np.cameraWorld) : posCamRel;
+
+    float3 p0w = mulMat4Point(inst.modelMatrix, v0.position);
+    float3 p1w = mulMat4Point(inst.modelMatrix, v1.position);
+    float3 p2w = mulMat4Point(inst.modelMatrix, v2.position);
+    float3 geomN = normalize(cross(p1w - p0w, p2w - p0w));
+    if (dot(geomN, -st.rayDir) < 0.0) {
+        geomN = -geomN;
+    }
+
+    float3 dpdu, dpdv;
+    bool uvValid = computeTriangleUvDerivatives(v0.position, v1.position, v2.position,
+                                                float2(v0.u, v0.v), float2(v1.u, v1.v),
+                                                float2(v2.u, v2.v), dpdu, dpdv);
+    float3 N, T, B;
+    bool hasTangent = (abs(tLocal.w) > 0.5) && (dot(tLocal.xyz, tLocal.xyz) > 1e-6);
+    buildWorldShadingFrame(inst.modelMatrix, inst.invModelMatrix, nLocal, tLocal.xyz,
+                           hasTangent, dpdu, dpdv, uvValid, N, T, B);
+
+    bool frontFace = (hit.frontFace != 0u);
+    bool probeBack = p.ndlRays != 0u && pathIdx >= p.ndlCount && dot(N, st.rayDir) > 0;
+    if (dot(N, geomN) < 0.0) {
+        flipShadingFrame(N, T, B);
+    }
+
+    uint matIdx = (mesh.triMaterials != nullptr) ? mesh.triMaterials[hit.primitiveIndex] : inst.materialIndex;
+    GpuMaterial rawMat = p.materials[matIdx];
+    float3 wo = -st.rayDir;
+
+    ResolvedSurfaceMaterial surf = resolveMaterialTextures(rawMat, uv, N, T, B, 0.0);
+    N = surf.normal;
+    T = surf.tangent;
+    B = surf.bitangent;
+    ensureShadingFrameFacesView(wo, N, T, B);
+
+    OpenPbrSlab slab;
+    slab.mat = surf.mat;
+
+    float3 baseCol = clamp(surf.mat.baseColorWeight.rgb * surf.mat.baseColorWeight.w, float3(0.0), float3(1.0));
+    float metallic = clamp(surf.mat.baseParams.x, 0.0, 1.0);
+    float roughness = clamp(surf.mat.baseParams.y, 0.0, 1.0);
+    float transW = clamp(surf.mat.diffuseAndSubsurface.y, 0.0, 1.0);
+    float coatW = clamp(surf.mat.thinFilmParams.z, 0.0, 1.0);
+    float3 diffuseAlbedo = baseCol * (1.0 - metallic) * (1.0 - transW);
+    float3 specularAlbedo = max(lerp(float3(0.04), baseCol, metallic), float3(0.04) * coatW + transW * baseCol);
+    // A segment ending at the inner side of a closed transmissive surface
+    // has traversed that medium. Apply extinction before any light is added.
+    if (!frontFace && transW > 0.0) {
+        st.throughput *= exp(-computeBeerLambertSigmaA(surf.mat) * hit.tHit);
+    }
+    float3 em = slab.emission();
+
+    if (st.bounce == 1u) {
+        st.primaryHitDist = hit.tHit;
+    }
+
+    // Primary AOVs & GpuPrimarySurface G-Buffer (bounce 0)
+    if (st.bounce == 0u) {
+        st.aovAlbedo = float4(baseCol, roughness);
+        st.aovNormal = float4(N, hit.tHit);
+        st.aovExtra = float4(0.0, 0.0, 0.0, asfloat(inst.objectId));
+
+        GpuCamera cam = *p.camera;
+        // Project the same hit at both times. Subpixel jitter is not motion.
+        float z = max(dot(posCamRel, cam.forwardAndFar.xyz), 1e-5);
+        float2 curUv = 0.5 + float2(dot(posCamRel, cam.rightAndTanHalfX.xyz) / cam.rightAndTanHalfX.w,
+                                    -dot(posCamRel, cam.upAndTanHalfY.xyz) / cam.upAndTanHalfY.w) * (0.5 / z);
+        float3 prevPosInPrevCam = mulMat4Point(inst.prevModelMatrix, pLocal);
+        float2 prevNdc = projectToPrevNdc(cam, prevPosInPrevCam);
+        float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+        st.aovMotion = p.hasMotion != 0u ? prevUv - curUv : float2(0.0);
+
+        float sssWeight0 = clamp(surf.mat.diffuseAndSubsurface.z, 0.0, 1.0);
+        uint matClass = (metallic > 0.5) ? 1u : ((sssWeight0 > 0.1) ? 2u : 0u);
+        st.primaryFlags = matClass | (probeBack ? kNdlBackface : 0u);
+
+        if (p.ndlCount == 0u && p.primarySurfaces != nullptr && (p.ptReplay == 0ull || p.sampleIndex == 0u)) {
+            GpuPrimarySurface ps;
+            ps.posAndDepth = float4(posCamRel, hit.tHit);
+            ps.normalAndMatId = float4(N, asfloat(matIdx));
+            ps.diffAlbedoAndRough = float4(diffuseAlbedo, roughness);
+            ps.specAlbedoAndMeta = float4(specularAlbedo, metallic);
+            ps.emissionAndObjId = float4(em, asfloat(inst.objectId));
+            uint psFlags = (frontFace ? 1u : 0u) | ((matClass & 0xFu) << 1u);
+            ps.geomNormalAndFlags = float4(geomN, asfloat(psFlags));
+            p.primarySurfaces[pathIdx] = ps;
+        }
+    }
+
+    // Emissive mesh contribution
+    if (any(em > float3(0.0))) {
+        addEmitter(st, st.throughput * em);
+    }
+
+    // -------------------------------------------------------------------------
+    // CyNCC Mode 1 Wavefront Caustic Cache Query (on first diffuse receiver E S* D)
+    // -------------------------------------------------------------------------
+    bool isSpecularCaster = (transW > 0.3) || (metallic > 0.8 && roughness < 0.06);
+    bool isDiffuseReceiver = (!isSpecularCaster) && (roughness >= 0.25) && any(diffuseAlbedo > float3(1e-4));
+    if (np != nullptr && ((np.flags & kNeuralNcc) != 0u) && np.cynccData != 0ull) {
+        if (isDiffuseReceiver) {
+            if ((st.flags & kPathSawDiffuse) == 0u) {
+                NccDeviceData nccData = cynccLoadDeviceData(np.cynccData);
+                if (cynccIsInsideAabb(posWorld, nccData.space)) {
+                    if (nccData.queries != 0ull && nccData.queryCount != 0ull) {
+                        uint qSlot = 0u;
+                        InterlockedAdd(((uint*)nccData.queryCount)[0], 1u, qSlot);
+                        if (qSlot < nccData.maxQueries) {
+                            NccQuery cq;
+                            cq.worldPos = posWorld;
+                            cq.pixelIndex = pathIdx;
+                            cq.surfaceNormal = N;
+                            cq.flags = CYNCC_QUERY_FLAG_VALID;
+                            cq.diffuseAlbedo = diffuseAlbedo;
+                            cq.pad0 = 0.0;
+                            cq.throughput = st.throughput;
+                            cq.pad1 = 0.0;
+                            ((NccQuery*)nccData.queries)[qSlot] = cq;
+                        }
+                    }
+                    // Explicit negative samples on diffuse hits keep background sharp (zero fog)
+                    if (((np.flags & kNeuralNccTrain) != 0u) && nccData.negatives != 0ull && nccData.negativeCount != 0ull) {
+                        uint nh = pcgHash(pathIdx ^ (np.frameSeed * 7919u) ^ (st.bounce * 313u));
+                        if ((nh & 7u) == 0u) {
+                            uint nSlot = 0u;
+                            InterlockedAdd(((uint*)nccData.negativeCount)[0], 1u, nSlot);
+                            if (nSlot < nccData.maxNegatives) {
+                                NccNegativeSample ns;
+                                ns.worldPos = posWorld;
+                                ns.flags = 1u;
+                                ns.surfaceNormal = N;
+                                ns.pad0 = 0.0;
+                                ((NccNegativeSample*)nccData.negatives)[nSlot] = ns;
+                            }
+                        }
+                    }
+                }
+                st.flags |= kPathSawDiffuse;
+            }
+        } else if (isSpecularCaster && ((st.flags & kPathSawDiffuse) != 0u)) {
+            st.flags |= kPathCausticChain;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // CyBSSRDF Neural Shape-Adaptive Subsurface Scattering (1 MLP + 1 probe)
+    // -------------------------------------------------------------------------
+    float sssW = clamp(surf.mat.diffuseAndSubsurface.z, 0.0, 1.0);
+    if ((p.flags & 2u) != 0u && permitsWalk(surf.mat, frontFace)) {
+        if (!scatterSubsurface(p.tlasIndex, p.instances, p.meshes, hit.instanceIndex,
+                               slab, rng, st.throughput, posCamRel, geomN, N, wo, T, B)) {
+            st.flags &= ~kPathAlive;
+            p.pathStates[pathIdx] = st;
+            return;
+        }
+        posWorld = (np != nullptr) ? posCamRel + np.cameraWorld : posCamRel;
+    } else if (sssW > 0.01 && np != nullptr && ((np.flags & kNeuralBssrdf) != 0u) && transW < 0.5) {
+        float sssRadius = max(surf.mat.diffuseAndSubsurface.w, 0.002);
+        float3 mfp = max(surf.mat.absorptionAndThinFilm.rgb, float3(0.05)) * sssRadius;
+        float maxProbeDist = max(sssRadius * 20.0, 0.4);
+
+        // 1 geometric probe inward along -N to measure exact local thickness & backface exit
+        RaytracingAccelerationStructure tlas =
+            gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
+        RayDesc probeRay;
+        probeRay.Origin = offsetRayOrigin(posCamRel, geomN, -1.0);
+        probeRay.Direction = -N;
+        probeRay.TMin = 1e-4;
+        probeRay.TMax = maxProbeDist;
+
+        RayQuery<RAY_FLAG_NONE> pq;
+        pq.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, probeRay);
+        while (pq.Proceed()) {
+            if (pq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                pq.CommitNonOpaqueTriangleHit();
+            }
+        }
+        bool hasBackHit = (pq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+        float localThickness = hasBackHit ? pq.CommittedRayT() : maxProbeDist;
+
+        CyBssrdfSurfaceQuery bq;
+        bq.optical.diffuseAlbedo = clamp(baseCol, float3(0.01), float3(0.99));
+        bq.optical.anisotropy = 0.6;
+        bq.optical.meanFreePath = mfp;
+        bq.optical.ior = max(surf.mat.baseParams.z, 1.1);
+        bq.geom.kappa1 = 0.0;
+        bq.geom.kappa2 = 0.0;
+        bq.geom.thickness = localThickness;
+        bq.geom.thicknessAvg = localThickness;
+        bq.viewLocal = float3(dot(wo, T), dot(wo, B), max(dot(wo, N), 0.05));
+
+        CyBssrdfDecodedParams decoded;
+        if (((np.flags & kNeuralBssrdfBurley) == 0u) && np.bssrdfData != 0ull) {
+            RayXelBssrdfDeviceData bd = *((RayXelBssrdfDeviceData*)np.bssrdfData);
+            CyBssrdfDecodeConstants dc;
+            dc.piMin = bd.piMin;
+            dc.sigmaMin = bd.sigmaMin;
+            dc.deltaMax = bd.deltaMax;
+            dc.energyCap = bd.energyCap;
+            decoded = cybssrdfEvalInline(bd.desc, 0u, bd.net, bq, dc);
+        } else {
+            decoded = cybssrdfEvalBurley(bq);
+        }
+
+        // Probabilistic selection between surface specular/diffuse and subsurface entry
+        if (rng.nextFloat() < sssW) {
+            float refMfp = cybssrdfReferenceMfp(bq.optical);
+            CyBssrdfPathTraceSample sss = cybssrdfSamplePathTrace(
+                decoded, refMfp, rng.nextFloat(), rng.nextFloat(), rng.nextFloat(), rng.nextFloat());
+            if (sss.sampleBacklit && hasBackHit) {
+                // Backlit translucency: jump to opposite exit face so NEE & bounce gather back-light!
+                float3 exitPos = probeRay.Origin + probeRay.Direction * localThickness;
+                posCamRel = exitPos;
+                posWorld = posCamRel + np.cameraWorld;
+                flipShadingFrame(N, T, B);
+                geomN = -geomN;
+                wo = N;
+                float3 transWeight = sss.backlitTransmittance / max(sss.backlitSelectProb, 0.05);
+                st.throughput *= min(transWeight, float3(4.0));
+                // Replace slab with matte exiting diffuse lobe (energy already carried in throughput)
+                surf.mat.baseColorWeight = float4(1.0, 1.0, 1.0, 1.0);
+                surf.mat.baseParams.x = 0.0;
+                surf.mat.baseParams.y = 0.9;
+                surf.mat.specularColorWeight.w = 0.0;
+                surf.mat.thinFilmParams.z = 0.0;
+                slab.mat = surf.mat;
+            } else {
+                // Front-side lateral diffusion: offset entry point along tangent plane and project onto surface
+                float3 shifted = posCamRel + T * sss.tangentOffsetWorld.x + B * sss.tangentOffsetWorld.y;
+                RayDesc projRay;
+                projRay.Origin = shifted + N * (refMfp * 2.0);
+                projRay.Direction = -N;
+                projRay.TMin = 1e-4;
+                projRay.TMax = refMfp * 4.0;
+                RayQuery<RAY_FLAG_NONE> jq;
+                jq.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, projRay);
+                while (jq.Proceed()) {
+                    if (jq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) jq.CommitNonOpaqueTriangleHit();
+                }
+                if (jq.CommittedStatus() == COMMITTED_TRIANGLE_HIT && jq.CommittedInstanceID() == hit.instanceIndex) {
+                    posCamRel = projRay.Origin + projRay.Direction * jq.CommittedRayT();
+                    posWorld = posCamRel + np.cameraWorld;
+                }
+                float3 frontWeight = sss.frontTransmittance / max(1.0 - sss.backlitSelectProb, 0.05);
+                st.throughput *= min(frontWeight, float3(4.0));
+                surf.mat.baseColorWeight = float4(1.0, 1.0, 1.0, 1.0);
+                surf.mat.baseParams.x = 0.0;
+                surf.mat.baseParams.y = 0.9;
+                surf.mat.specularColorWeight.w = 0.0;
+                surf.mat.thinFilmParams.z = 0.0;
+                slab.mat = surf.mat;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // CyNRC Mode 1 Wavefront Termination:
+    // Non-training, non-delta paths at bounce >= nrcCacheBounce queue an NrcQuery
+    // to be evaluated in batch on CyNNL's CoopVec/CoopMat path and terminate here!
+    // -------------------------------------------------------------------------
+    bool isSmoothTransmissive = (transW > 0.5 && roughness < 0.08);
+    if (np != nullptr && ((np.flags & kNeuralNrc) != 0u) && np.cynrcData != 0ull &&
+        st.trainSlot == kInvalidTrainSlot && st.bounce >= np.nrcCacheBounce && !isSmoothTransmissive) {
+        NrcDeviceData d = cynrcLoadDeviceData(np.cynrcData);
+        if (d.queries != 0ull && d.queryCount != 0ull) {
+            uint qSlot = 0u;
+            InterlockedAdd(((uint*)d.queryCount)[0], 1u, qSlot);
+            if (qSlot < d.maxQueries) {
+                NrcQuery nq;
+                nq.position = posWorld;
+                nq.roughness = roughness;
+                nq.viewDir = wo;
+                nq.pixelIndex = pathIdx;
+                nq.normal = N;
+                nq.flags = CYNRC_QUERY_FLAG_VALID;
+                nq.diffuseAlbedo = diffuseAlbedo;
+                nq.pad0 = 0.0;
+                nq.specularAlbedo = specularAlbedo;
+                nq.pad1 = 0.0;
+                nq.throughput = st.throughput;
+                nq.pad2 = 0.0;
+                ((NrcQuery*)d.queries)[qSlot] = nq;
+            }
+        }
+        st.flags &= ~kPathAlive;
+        st.rngState = rng.state;
+        p.pathStates[pathIdx] = st;
+        return;
+    }
+
+    // Initialize training vertex slot if this is a training path
+    uint trainVertIdx = st.bounce;
+    bool recordTrainVert = (st.trainSlot != kInvalidTrainSlot) && (trainVertIdx < kMaxTrainPathVerts) &&
+                           (np != nullptr) && (np.trainHistory != nullptr);
+    if (recordTrainVert) {
+        WavefrontTrainVertex tv;
+        tv.posWorld = posWorld;
+        tv.roughness = roughness;
+        tv.wo = wo;
+        tv.flags = kTrainVertValid;
+        tv.normal = N;
+        tv.wiPdf = 0.0;
+        tv.diffuseAlbedo = diffuseAlbedo;
+        tv.pad0 = 0.0;
+        tv.specularAlbedo = specularAlbedo;
+        tv.pad1 = 0.0;
+        tv.directRadiance = em;
+        tv.pad2 = 0.0;
+        tv.bounceThroughput = float3(0.0);
+        tv.pad3 = 0.0;
+        tv.wi = float3(0.0);
+        tv.pad4 = 0.0;
+        np.trainHistory[st.trainSlot].vertices[trainVertIdx] = tv;
+        np.trainHistory[st.trainSlot].vertexCount = trainVertIdx + 1u;
+    }
+
+    // -------------------------------------------------------------------------
+    bool useNpg = (np != nullptr) && ((np.flags & kNeuralNpg) != 0u) && (np.npgLobes != nullptr) &&
+                  (roughness >= np.npgMinRoughness) && (transW < 0.5) && (np.npgGuideFraction > 0.0);
+
+    CynpgMixture mix = {};
+    float alpha = 0.0;
+    if (useNpg) {
+        alpha = clamp(np.npgGuideFraction, 0.1, 0.85);
+        mix.count = min(np.npgLobeCount, CYNPG_MAX_LOBES);
+        uint lobeBase = idx * np.npgLobeCount;
+        for (uint k = 0u; k < mix.count; ++k) {
+            mix.lobes[k] = np.npgLobes[lobeBase + k];
+        }
+    }
+
+    bool twoWay = p.ptReplay == 0ull || (p.flags & 4u) != 0u;
+    // Next Event Estimation (Uniform or CyNVC-Guided Unbiased WRS/RIS + MIS)
+    // -------------------------------------------------------------------------
+    if (p.lightCount > 0u) {
+        uint chosenLight = 0u;
+        float lightSelectionWeight = float(p.lightCount); // 1 / P(pick light)
+        float lightPickPdf = 1.0 / float(p.lightCount);
+
+        bool useNvc = (np != nullptr) && ((np.flags & kNeuralNvc) != 0u) &&
+                      (np.nvcVisOut != nullptr) && (p.lightCount > 1u);
+        if (useNvc) {
+            uint clusterCount = max(np.nvcClusterCount, 1u);
+            uint visBase = idx * clusterCount;
+            uint candCount = min(p.lightCount, 8u);
+            CynvcReservoir r = cynvcEmptyReservoir();
+            float propPdf = 1.0 / float(p.lightCount);
+            for (uint c = 0u; c < candCount; ++c) {
+                uint lIdx = (candCount == p.lightCount)
+                    ? c
+                    : min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
+                float unocc = estimateLightUnoccludedWeight(p.lights[lIdx], posCamRel, N);
+                float predVis = np.nvcVisOut[visBase + (lIdx % clusterCount)];
+                float pGuided = cynvcGuidedTargetPdf(unocc, predVis, np.nvcMinVisibility);
+                cynvcWeightedReservoirUpdate(r, lIdx, pGuided, propPdf, rng.nextFloat());
+            }
+            if (r.weightSum > 0.0 && r.selectedTargetPdf > 0.0) {
+                chosenLight = r.lightIndex;
+                // Unbiased RIS weight: W = weightSum / (M * p_target(chosen))
+                lightSelectionWeight = r.weightSum / max(float(r.candidateCount) * r.selectedTargetPdf, 1e-8);
+                // The RIS correction above accounts for NVC. For neural replay
+                // use the same uniform reference in both MIS heuristics so the
+                // weights still sum to one on a later BSDF emitter hit.
+                if (p.ptReplay == 0ull) lightPickPdf = 1.0 / max(lightSelectionWeight, 1e-8);
+            } else {
+                chosenLight = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
+            }
+        } else {
+            chosenLight = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
+        }
+
+        GpuLight light = p.lights[chosenLight];
+        // sampleLight divides by 1/lightCount internally; rescale to our actual lightSelectionWeight
+        LightSample ls = sampleLight(light, posCamRel, rng.nextFloat2(), 1u, true);
+        if (ls.valid) {
+            float NdotL = dot(N, ls.wi);
+            bool transmit = (NdotL < 0.0);
+            if (NdotL > 1e-5 || (transmit && transW > 1e-4)) {
+                BsdfEval ev = slab.evalWithSide(wo, ls.wi, N, T, B, frontFace);
+                if (any(ev.f > float3(0.0))) {
+                    uint lType = asuint(light.posAndType.w);
+                    float misWeight = 1.0;
+                    // Only apply MIS when a BSDF continuation can actually reach the emitter.
+                    if (twoWay && (lType == kLightAreaRect || isSphereLight(light)) &&
+                        st.bounce + 1u < p.maxBounces && ev.pdf > 1e-7) {
+                        float continuationPdf = ev.pdf;
+                        if (useNpg && p.ptReplay != 0ull) {
+                            float guided = transmit ? 0.0 : foldedGuidePdf(mix, N, ls.wi);
+                            continuationPdf = lerp(ev.pdf, guided, alpha);
+                        }
+                        misWeight = powerHeuristic(ls.pdf * lightPickPdf, continuationPdf);
+                    }
+                    float3 localDirect = ev.f * abs(NdotL) * (ls.radiance * lightSelectionWeight) * misWeight;
+                    float3 localDiffDirect = ev.fDiffuse * abs(NdotL) * (ls.radiance * lightSelectionWeight) * misWeight;
+                    float3 contrib = st.throughput * localDirect;
+                    float3 diffContrib = (st.bounce == 0u)
+                        ? (st.throughput * localDiffDirect)
+                        : contrib * st.aovExtra.xyz;
+                    if (all(isfinite(contrib)) && max(contrib.x, max(contrib.y, contrib.z)) > 1e-7) {
+                        uint clusterId = (np != nullptr && np.nvcClusterCount > 0u)
+                            ? (chosenLight % np.nvcClusterCount)
+                            : 0u;
+                        bool recordNvc = (np != nullptr) && ((np.flags & kNeuralNvcTrain) != 0u);
+                        WavefrontShadowRay sr;
+                        sr.origin = offsetRayOrigin(posCamRel, geomN, transmit ? -1.0 : 1.0);
+                        sr.tMax = ls.dist;
+                        sr.dir = ls.wi;
+                        sr.pathIndex = pathIdx;
+                        sr.radiance = contrib;
+                        sr.trainSlot = recordTrainVert ? st.trainSlot : kInvalidTrainSlot;
+                        sr.localDirect = localDirect;
+                        sr.meta = (trainVertIdx & 0xFFu) | ((clusterId & 0xFFu) << 8u) | (recordNvc ? (1u << 16u) : 0u);
+                        // Snapshot the lobe at the originating vertex. The BSDF sample below
+                        // can advance the path before shadow visibility is evaluated.
+                        if ((p.flags & kNdlQuality) != 0u &&
+                            (st.bounce == 0u ? transmit : (st.flags & kNdlTransmitted) != 0u))
+                            sr.meta |= 1u << 17u;
+                        sr.worldPos = posWorld;
+                        sr.pad0 = 0.0;
+                        sr.diffuseRadiance = clamp(diffContrib, float3(0.0), contrib);
+                        sr.pad1 = 0.0;
+                        uint sSlot;
+                        InterlockedAdd(p.counters.shadowRayCount, 1u, sSlot);
+                        p.shadowQueue[sSlot] = sr;
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Continuation Bounce Sampling (OpenPBR BSDF or CyNPG vMF Defensive MIS)
+    // -------------------------------------------------------------------------
+    if (st.bounce + 1u >= p.maxBounces) {
+        st.flags &= ~kPathAlive;
+        st.rngState = rng.state;
+        p.pathStates[pathIdx] = st;
+        return;
+    }
+
+    BsdfSample bs = makeInvalidBsdfSample(N);
+    if (useNpg) {
+        bool fromGuide = (rng.nextFloat() < alpha);
+        if (fromGuide) {
+            float gPdf = 0.0;
+            float3 wi = sampleFoldedGuide(mix, N, rng.state, gPdf);
+            float NdotL = dot(N, wi);
+            if (NdotL > 1e-5 && gPdf > 1e-7) {
+                BsdfEval ev = slab.evalWithSide(wo, wi, N, T, B, frontFace);
+                float mixPdf = alpha * gPdf + (1.0 - alpha) * ev.pdf;
+                if (mixPdf > 1e-7 && any(ev.f > float3(0.0))) {
+                    bs.wi = wi;
+                    bs.pdf = mixPdf;
+                    bs.weight = ev.f * NdotL / mixPdf;
+                    bs.isTransmission = false;
+                    bs.isDelta = false;
+                }
+            }
+        } else {
+            float2 uBsdf = rng.nextFloat2();
+            float uLobe = rng.nextFloat();
+            bs = slab.sampleWithSide(wo, N, T, B, uBsdf, uLobe, frontFace);
+            if (bs.pdf > 1e-7) {
+                if (bs.isDelta) {
+                    bs.weight /= max(1.0 - alpha, 1e-5);
+                    bs.pdf *= (1.0 - alpha);
+                } else {
+                    float gPdf = bs.isTransmission ? 0.0 : foldedGuidePdf(mix, N, bs.wi);
+                    float mixPdf = alpha * gPdf + (1.0 - alpha) * bs.pdf;
+                    bs.weight *= (bs.pdf / max(mixPdf, 1e-7));
+                    bs.pdf = mixPdf;
+                }
+            }
+        }
+    } else {
+        float2 uBsdf = rng.nextFloat2();
+        float uLobe = rng.nextFloat();
+        bs = slab.sampleWithSide(wo, N, T, B, uBsdf, uLobe, frontFace);
+    }
+
+    if (bs.pdf <= 1e-7 || !all(isfinite(bs.weight)) ||
+        max(bs.weight.x, max(bs.weight.y, bs.weight.z)) <= 1e-7) {
+        st.flags &= ~kPathAlive;
+        st.rngState = rng.state;
+        p.pathStates[pathIdx] = st;
+        return;
+    }
+
+    float3 bounceWeight = bs.weight;
+    float3 nextThroughput = st.throughput * bounceWeight;
+
+    // Unbiased Russian Roulette starting at bounce 2
+    if (st.bounce >= 2u) {
+        float surv = clamp(max(nextThroughput.x, max(nextThroughput.y, nextThroughput.z)), 0.05, 0.95);
+        if (rng.nextFloat() > surv) {
+            st.flags &= ~kPathAlive;
+            st.rngState = rng.state;
+            p.pathStates[pathIdx] = st;
+            return;
+        }
+        bounceWeight /= surv;
+        nextThroughput /= surv;
+    }
+
+    float3 nextDir = normalize(bs.wi);
+
+    if (st.bounce == 0u) {
+        if (bs.isTransmission && (p.flags & kNdlQuality) != 0u) st.flags |= kNdlTransmitted;
+        if (!bs.isDelta && !bs.isTransmission) {
+            BsdfEval evSplit = slab.evalWithSide(wo, nextDir, N, T, B, frontFace);
+            st.aovExtra.xyz = saturate(evSplit.fDiffuse / max(evSplit.f, float3(1e-8)));
+        }
+    }
+
+    if (recordTrainVert) {
+        uint vFlags = kTrainVertValid | kTrainVertHasNext | (bs.isDelta ? kTrainVertDelta : 0u);
+        np.trainHistory[st.trainSlot].vertices[trainVertIdx].flags = vFlags;
+        np.trainHistory[st.trainSlot].vertices[trainVertIdx].wi = nextDir;
+        np.trainHistory[st.trainSlot].vertices[trainVertIdx].wiPdf = bs.pdf;
+        np.trainHistory[st.trainSlot].vertices[trainVertIdx].bounceThroughput = bounceWeight;
+    }
+
+    st.throughput = nextThroughput;
+    st.rayOrigin = offsetRayOrigin(posCamRel, geomN, bs.isTransmission ? -1.0 : 1.0);
+    st.rayDir = nextDir;
+    st.prevBsdfPdf = twoWay ? bs.pdf : 0.0;
+    st.bounce += 1u;
+    if (bs.isDelta) {
+        st.flags |= kPathPrevDelta;
+    } else {
+        st.flags &= ~kPathPrevDelta;
+    }
+    st.rngState = rng.state;
+    p.pathStates[pathIdx] = st;
+
+    uint nextSlot;
+    InterlockedAdd(p.counters.nextRayCount, 1u, nextSlot);
+    p.nextQueue[nextSlot] = pathIdx;
+}

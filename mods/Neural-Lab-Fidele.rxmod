@@ -1,0 +1,7 @@
+# Trace the early bounces. Use random-walk SSS and leave the HDR colors unenhanced.
+preset=neural
+bounces=12
+samples=128
+nrc_bounce=4
+clamp_indirect=6
+modules=nrc,npg,nvc,ncc,walk,nkp,nfi,oidn-idle

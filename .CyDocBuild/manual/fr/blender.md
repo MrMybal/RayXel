@@ -1,0 +1,27 @@
+---
+id: blender
+title: Blender
+description: Installer l’extension, prévisualiser la scène et rendre la caméra active.
+section: RayXel
+order: 4
+sourceRevision: 1
+---
+
+## Installer l’extension {#install}
+
+Utilisez Blender 4.3 ou ultérieur sous Windows x64. Après avoir [compilé le moteur](doc:overview#start), créez l’archive depuis la racine du projet avec Python 3.
+
+```powershell
+python scripts/package_plugins.py --blender
+```
+
+Dans **Édition → Préférences → Extensions**, utilisez **Installer depuis le disque** dans le menu en haut à droite. Sélectionnez `dist/RayXel-Blender-Win64.zip` sans le décompresser, activez l’extension puis choisissez **RayXel** dans les propriétés de rendu.
+
+## Rendre une vue caméra {#camera}
+
+1. Sélectionnez une caméra perspective sans décentrement, avec des pixels carrés et sans région de rendu. Commencez avec un Principled BSDF simple et une lumière.
+2. Passez en mode **Rendu** dans une vue perspective. Réduisez le pourcentage d’aperçu si la navigation ralentit. Chaque vue rendue dispose de sa propre session GPU.
+3. Réglez la profondeur de champ dans les propriétés de rendu de RayXel. Choisissez l’objet cible ou la distance sur la caméra active. Le sélecteur RayXel pilote l’effet indépendamment de la case native de Blender.
+4. Appuyez sur **F12** pour rendre la caméra active. Dans **Render Result**, choisissez **Image → Enregistrer sous**. Utilisez **Échap** pour interrompre le calcul.
+
+L’extension lit les maillages évalués, les instances, les matériaux par face et les entrées simples des shaders. Si une texture manque, reliez son image directement à Base Color. Les graphes de nœuds complexes peuvent produire un résultat différent.

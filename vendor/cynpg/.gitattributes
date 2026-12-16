@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.slang text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.png binary
+*.tgz binary

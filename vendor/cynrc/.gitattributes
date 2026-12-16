@@ -1,0 +1,19 @@
+* text=auto
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.slang text eol=lf
+*.cmake text eol=lf
+*.txt text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.tgz binary
+*.png binary
+*.webp binary

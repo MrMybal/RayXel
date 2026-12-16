@@ -1,0 +1,45 @@
+# Optional tracing. OFF returns before resolving or downloading any SDK.
+function(cyskalyr_deploy_trace_runtime target)
+    if(WIN32 AND CYSKALYR_TRACE)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:CyInsightLib::CyInsightLib> $<TARGET_FILE_DIR:${target}>)
+    endif()
+endfunction()
+
+if(NOT CYSKALYR_TRACE)
+    return()
+endif()
+if(NOT TARGET CyInsightLib::CyInsightLib)
+    find_package(CyInsightLib 0.1.1 CONFIG QUIET)
+endif()
+if(NOT TARGET CyInsightLib::CyInsightLib)
+    if(NOT CYSKALYR_TRACE_FETCH)
+        message(FATAL_ERROR "CYSKALYR_TRACE needs a shared CyInsightLib package or a parent-provided CyInsightLib::CyInsightLib target. Set CMAKE_PREFIX_PATH or enable CYSKALYR_TRACE_FETCH.")
+    endif()
+    include(FetchContent)
+    FetchContent_Declare(CyInsightLib
+        GIT_REPOSITORY https://github.com/MrMybal/CyInsightLib.git
+        GIT_TAG bc844721f2c1be0d037cc506be4f7d0d921329a4
+        GIT_SUBMODULES "")
+    # Scope the dependency's choices so they cannot change the application's libraries.
+    function(cyskalyr_provide_trace_runtime)
+        set(BUILD_SHARED_LIBS ON)
+        set(CYINSIGHTLIB_ENABLED ON)
+        set(CYINSIGHTLIB_BUILD_TESTS OFF)
+        set(CYINSIGHTLIB_BUILD_EXAMPLE OFF)
+        set(CYINSIGHTLIB_BUILD_BENCHMARK OFF)
+        set(CYINSIGHTLIB_INSTALL ${CYSKALYR_INSTALL})
+        FetchContent_MakeAvailable(CyInsightLib)
+    endfunction()
+    cyskalyr_provide_trace_runtime()
+endif()
+if(NOT TARGET CyInsightLib::Headers)
+    message(FATAL_ERROR "CyInsightLib must provide CyInsightLib::Headers; use the documented integration revision or a compatible package.")
+endif()
+get_target_property(_cyskalyr_trace_type CyInsightLib::CyInsightLib TYPE)
+if(NOT _cyskalyr_trace_type STREQUAL "SHARED_LIBRARY")
+    message(FATAL_ERROR "CySkalyr tracing requires one shared CyInsightLib runtime (BUILD_SHARED_LIBS=ON), shared with the application's other modules.")
+endif()
+target_link_libraries(cyskalyr PRIVATE CyInsightLib::CyInsightLib)
+message(STATUS "CySkalyr: CyInsightLib batch instrumentation enabled")

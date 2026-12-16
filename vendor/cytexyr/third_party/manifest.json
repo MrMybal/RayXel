@@ -1,0 +1,408 @@
+{
+  "schemaVersion": 1,
+  "policy": "All components are vendored; CMake configure never downloads anything. None of them is linked into CyTexyr::Runtime.",
+  "components": [
+    {
+      "name": "stb",
+      "version": "stb_image 2.32 / stb_image_write 1.18",
+      "license": "MIT OR Unlicense (public domain)",
+      "repository": "https://github.com/nothings/stb",
+      "revision": "9600522de53973336fa033a289858a4354cbb04c",
+      "noticePath": "third_party/licenses/stb.LICENSE.txt",
+      "copyrights": [
+        "Copyright (c) 2017 Sean Barrett"
+      ],
+      "scope": "CyTexyr::ImageIo only: PNG/JPG/TGA/BMP/Radiance HDR decoding and PNG/JPG/TGA/BMP/HDR encoding.",
+      "files": [
+        {
+          "upstreamPath": "LICENSE",
+          "archivePath": "third_party/stb/LICENSE",
+          "sha256": "eb36e45c704dd0b59730115523e089b051852625b4db0a6fe76c991900af20e7"
+        },
+        {
+          "upstreamPath": "stb_image.h",
+          "archivePath": "third_party/stb/stb_image.h",
+          "sha256": "deb4f18c9ca21b751a1323019031c94c0bf5ca1d2929ef5913cc56f00aab6e91"
+        },
+        {
+          "upstreamPath": "stb_image_write.h",
+          "archivePath": "third_party/stb/stb_image_write.h",
+          "sha256": "a8e7f77f0ccfdc9bac09a71268b131931ff81aafca82c393aeb6aaba10d9e7ca"
+        }
+      ],
+      "noticeSha256": "eb36e45c704dd0b59730115523e089b051852625b4db0a6fe76c991900af20e7"
+    },
+    {
+      "name": "tinyexr",
+      "version": "1.0.x (basis_universal 3rdparty copy with UBSAN shift fixes)",
+      "license": "BSD-3-Clause",
+      "repository": "https://github.com/BinomialLLC/basis_universal (encoder/3rdparty/tinyexr.h, upstream https://github.com/syoyo/tinyexr)",
+      "revision": "9bebe16726b3a61c8c213eeee3b7cffb462ef34e",
+      "noticePath": "third_party/licenses/tinyexr.LICENSE.txt",
+      "copyrights": [
+        "Copyright (c) 2014 - 2021, Syoyo Fujita and many contributors",
+        "Copyright (c) 2002, Industrial Light & Magic, a division of Lucas Digital Ltd. LLC"
+      ],
+      "scope": "CyTexyr::ImageIo only: OpenEXR scanline/tiled read and write (half/float, ZIP/PIZ/none).",
+      "files": [
+        {
+          "upstreamPath": "tinyexr.h",
+          "archivePath": "third_party/tinyexr/tinyexr.h",
+          "sha256": "9c7f087a54edd125fb36a2d90da6c6cb0182a98c673c0adf9bfdd04be9ef0141"
+        },
+        {
+          "upstreamPath": "exr_reader.hh",
+          "archivePath": "third_party/tinyexr/exr_reader.hh",
+          "sha256": "9e0bfef0487b9c3082165b2a637c75ef91d9fcc4aa55a5f32eb97f77db19f99b"
+        },
+        {
+          "upstreamPath": "streamreader.hh",
+          "archivePath": "third_party/tinyexr/streamreader.hh",
+          "sha256": "81f2d1502930ca9ca9957e7607c2a7924d3ef2fe4b08b1a4001245dc6d3fefb6"
+        }
+      ],
+      "noticeSha256": "446fd7baa96c5fb4e113f8358173e31b324b24bdf6bde7eb66777ddcb730b3ab"
+    },
+    {
+      "name": "miniz",
+      "version": "3.1.0",
+      "license": "MIT",
+      "repository": "https://github.com/richgel999/miniz",
+      "revision": "tag 3.1.0",
+      "noticePath": "third_party/licenses/miniz.LICENSE.txt",
+      "copyrights": [
+        "Copyright 2013-2014 RAD Game Tools and Valve Software",
+        "Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC"
+      ],
+      "scope": "CyTexyr::ImageIo only: deflate/inflate backend for tinyexr ZIP/ZIPS compression. ZIP archive APIs are disabled (MINIZ_NO_ARCHIVE_APIS).",
+      "files": [
+        {
+          "upstreamPath": "LICENSE",
+          "archivePath": "third_party/miniz/LICENSE",
+          "sha256": "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3"
+        },
+        {
+          "upstreamPath": "miniz.c",
+          "archivePath": "third_party/miniz/miniz.c",
+          "sha256": "f23204efee2bfaffb72a974d2e28c64c3c1d9787144b5c5890f129c465e467bd"
+        },
+        {
+          "upstreamPath": "miniz.h",
+          "archivePath": "third_party/miniz/miniz.h",
+          "sha256": "232abb0b807fd4962a8e61822459dd49baecb61d0e557f23497732978640f6a7"
+        },
+        {
+          "upstreamPath": "miniz_common.h",
+          "archivePath": "third_party/miniz/miniz_common.h",
+          "sha256": "6320fa10a5d21db9f78594d92745bc27593c1e6bed657104c22da0a9bd687b49"
+        },
+        {
+          "upstreamPath": "miniz_tdef.c",
+          "archivePath": "third_party/miniz/miniz_tdef.c",
+          "sha256": "30aa8bf68ebcd6d15f03e1db3c7e72d70a038d4a44e74e69193185ea9187ecd0"
+        },
+        {
+          "upstreamPath": "miniz_tdef.h",
+          "archivePath": "third_party/miniz/miniz_tdef.h",
+          "sha256": "d62da02953c3834dfcbde4db026c6d9345013ef9b0e53185131016a3a4e48c33"
+        },
+        {
+          "upstreamPath": "miniz_tinfl.c",
+          "archivePath": "third_party/miniz/miniz_tinfl.c",
+          "sha256": "ff9cc5426df23a78070b5b8fa2dcb7aea68faac466169a883b4ffb8727532350"
+        },
+        {
+          "upstreamPath": "miniz_tinfl.h",
+          "archivePath": "third_party/miniz/miniz_tinfl.h",
+          "sha256": "da4850920fdf09f8877d9affabe1ebba1852ce4b1ebbd121f2ba7a7ea8e57e5d"
+        },
+        {
+          "upstreamPath": "miniz_zip.h",
+          "archivePath": "third_party/miniz/miniz_zip.h",
+          "sha256": "b062a5def545445c73fd1d664e35a89165dfb0d996ab848f507244e819cfcf04"
+        }
+      ],
+      "noticeSha256": "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3",
+      "generatedFiles": [
+        {
+          "archivePath": "third_party/miniz/miniz_export.h",
+          "sha256": "050873296d1333d8b3f8199b4ffdbd48ea66af3065c31afe3fc137110096e4fb",
+          "note": "MINIZ_EXPORT static-library macro"
+        }
+      ]
+    },
+    {
+      "name": "bc7enc_rdo",
+      "version": "bc7enc_rdo (bc7enc.cpp + rgbcx.cpp)",
+      "license": "MIT OR Unlicense (public domain)",
+      "repository": "https://github.com/richgel999/bc7enc_rdo",
+      "revision": "b9438627eef73a1157e84201b6fa6eb2ffd6d9f0",
+      "noticePath": "third_party/licenses/bc7enc_rdo.LICENSE.txt",
+      "copyrights": [
+        "Copyright(c) 2020-2021 Richard Geldreich, Jr."
+      ],
+      "scope": "CyTexyr::Cook only: BC1/BC3/BC4/BC5 (rgbcx) and BC7 (bc7enc) block encoders. The Apache-2.0 bc7e.ispc and lodepng files are NOT vendored.",
+      "files": [
+        {
+          "upstreamPath": "LICENSE",
+          "archivePath": "third_party/bc7enc_rdo/LICENSE",
+          "sha256": "b3e843763e8d3bdeb0f469ecd4107fc32b5fa27ebee1af10d2066bc339292800"
+        },
+        {
+          "upstreamPath": "bc7enc.cpp",
+          "archivePath": "third_party/bc7enc_rdo/bc7enc.cpp",
+          "sha256": "b90444a091530a13c61fa6375583fcc9bc9ca47e474fd71f818876de68c1b581"
+        },
+        {
+          "upstreamPath": "bc7enc.h",
+          "archivePath": "third_party/bc7enc_rdo/bc7enc.h",
+          "sha256": "f40f4a956ed6a8845b7909e83831de09512424408b32ca29551bf49aee2fecf6"
+        },
+        {
+          "upstreamPath": "rgbcx.cpp",
+          "archivePath": "third_party/bc7enc_rdo/rgbcx.cpp",
+          "sha256": "059243ce8e8e3ec634bc1e3da3996115aaf36196a8d75a24d3dbb3c8bfe0ca98"
+        },
+        {
+          "upstreamPath": "rgbcx.h",
+          "archivePath": "third_party/bc7enc_rdo/rgbcx.h",
+          "sha256": "111bd4c0211eca172bec9d757e2e597a47c4e4731bb122c9e8761dca85711bba"
+        },
+        {
+          "upstreamPath": "rgbcx_table4.h",
+          "archivePath": "third_party/bc7enc_rdo/rgbcx_table4.h",
+          "sha256": "5051cf4ce17cb1f9d011ef788b7c8d174f2270532da0514c9f394830bab72f36"
+        },
+        {
+          "upstreamPath": "rgbcx_table4_small.h",
+          "archivePath": "third_party/bc7enc_rdo/rgbcx_table4_small.h",
+          "sha256": "d484802656fb7f2249674263bbb14399ab9ccb2a997ac0030e51b17a4bf8595f"
+        }
+      ],
+      "noticeSha256": "b3e843763e8d3bdeb0f469ecd4107fc32b5fa27ebee1af10d2066bc339292800"
+    },
+    {
+      "name": "bcdec",
+      "version": "0.985",
+      "license": "MIT OR Unlicense",
+      "repository": "https://github.com/iOrange/bcdec",
+      "revision": "80859ed3b7afb1c527a2a99d70c61457bea72d0c",
+      "noticePath": "third_party/licenses/bcdec.LICENSE.txt",
+      "copyrights": [
+        "Copyright (c) 2022 Sergii Kudlai"
+      ],
+      "scope": "CyTexyr::Cook only: reference BC1-BC7/BC6H block decoders used for previews, PSNR/RMSE validation and export of cooked textures.",
+      "files": [
+        {
+          "upstreamPath": "LICENSE",
+          "archivePath": "third_party/bcdec/LICENSE",
+          "sha256": "2414c782587f6e96661cb0d19d752432ddecfcc1a221b4cb12bc2253a54dc5ac"
+        },
+        {
+          "upstreamPath": "bcdec.h",
+          "archivePath": "third_party/bcdec/bcdec.h",
+          "sha256": "134520764d96f70a27db814173616c89ad85db95fbd3328417c7a8c77e7ca189"
+        }
+      ],
+      "noticeSha256": "2414c782587f6e96661cb0d19d752432ddecfcc1a221b4cb12bc2253a54dc5ac"
+    },
+    {
+      "name": "astc-encoder",
+      "version": "5.3.0",
+      "license": "Apache-2.0",
+      "repository": "https://github.com/ARM-software/astc-encoder (via KhronosGroup/KTX-Software external/astc-encoder)",
+      "revision": "KTX-Software 4d6fc70eaf62ad0558e63e8d97eb9766118327a6",
+      "noticePath": "third_party/licenses/astcenc.LICENSE.txt",
+      "noticeSha256": "494accc32e50eb523a0e384d0ae6d4b702db867a89d6971216760e92b240ee12",
+      "copyrights": [
+        "Copyright 2011-2025 Arm Limited",
+        "Copyright 2008 Jose Fonseca (astcenc_mathlib_softfloat.cpp)"
+      ],
+      "optional": true,
+      "cmakeOption": "CYTEXYR_ENABLE_ASTC (OFF by default)",
+      "scope": "CyTexyr::Cook only, opt-in: ASTC 4x4/5x5/6x6/8x8 LDR/HDR block encoding and decoding. Library sources only (no CLI, no wuffs).",
+      "files": [
+        {
+          "upstreamPath": "LICENSE.txt",
+          "archivePath": "third_party/astcenc/LICENSE.txt",
+          "sha256": "494accc32e50eb523a0e384d0ae6d4b702db867a89d6971216760e92b240ee12"
+        },
+        {
+          "upstreamPath": "Source/astcenc.h",
+          "archivePath": "third_party/astcenc/Source/astcenc.h",
+          "sha256": "e695f7d841fd523903af50075d5a55253071c4faaaccafa40c71212109ccb7a9"
+        },
+        {
+          "upstreamPath": "Source/astcenc_averages_and_directions.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_averages_and_directions.cpp",
+          "sha256": "4a586a88068f2e360e994ea6360088a87147bb91c59d09d6f0de3152d5f367ff"
+        },
+        {
+          "upstreamPath": "Source/astcenc_block_sizes.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_block_sizes.cpp",
+          "sha256": "8b5c141258e1f7a167faedb5aeb3355bc6a8e3f1202a3a43fdfd22c244520558"
+        },
+        {
+          "upstreamPath": "Source/astcenc_color_quantize.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_color_quantize.cpp",
+          "sha256": "eba701ab54ff208e0bc2e232b5fc67c38f6c971958b4c3090cf2680ec52a9f33"
+        },
+        {
+          "upstreamPath": "Source/astcenc_color_unquantize.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_color_unquantize.cpp",
+          "sha256": "d3ca49d581ed2c29cf45313521c10d161e2c1442f9d60f237fcc12aaed68f032"
+        },
+        {
+          "upstreamPath": "Source/astcenc_compress_symbolic.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_compress_symbolic.cpp",
+          "sha256": "00ff712aff53ca67236ad3488ccb0b9192a27c342d9e955b45ceb86fc5473d51"
+        },
+        {
+          "upstreamPath": "Source/astcenc_compute_variance.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_compute_variance.cpp",
+          "sha256": "bb8e5ec428284ba7b185020114fc59b4ba85ffad1bbb1198202a230636d03538"
+        },
+        {
+          "upstreamPath": "Source/astcenc_decompress_symbolic.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_decompress_symbolic.cpp",
+          "sha256": "94115a33859346ce74ad2e98990672e2f30edbd5c09615cecdca4b251080ab0b"
+        },
+        {
+          "upstreamPath": "Source/astcenc_diagnostic_trace.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_diagnostic_trace.cpp",
+          "sha256": "a540301c0fa7c520b288d45139455fb72ccb5e15c070f7be1103619a5a691552"
+        },
+        {
+          "upstreamPath": "Source/astcenc_diagnostic_trace.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_diagnostic_trace.h",
+          "sha256": "23fbc794086a8ac8f090523a544186cdf6c82575e3f6f78b361b4446a519a183"
+        },
+        {
+          "upstreamPath": "Source/astcenc_entry.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_entry.cpp",
+          "sha256": "8b79b310e89b2acf42edb08e72b17a1c1da8c354e445e2008418ff58d62bf263"
+        },
+        {
+          "upstreamPath": "Source/astcenc_find_best_partitioning.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_find_best_partitioning.cpp",
+          "sha256": "6094eabddfa9915ddf4e660880bb57d4ea669da75e676b3850ebdb6d76cc89e2"
+        },
+        {
+          "upstreamPath": "Source/astcenc_ideal_endpoints_and_weights.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_ideal_endpoints_and_weights.cpp",
+          "sha256": "7390e324194a25f5abc15535f50cf691e79f8ac6d778407ca4ec4120f2cde26b"
+        },
+        {
+          "upstreamPath": "Source/astcenc_image.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_image.cpp",
+          "sha256": "34e06ccbd37ce265e7aab91fd14c24a6c4bd807cfb4aff1f387799154d857010"
+        },
+        {
+          "upstreamPath": "Source/astcenc_integer_sequence.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_integer_sequence.cpp",
+          "sha256": "23127ed919d38e1d13c7d32d6c6d93315ac0cbb1d71b9ca236d5c245e291fe4b"
+        },
+        {
+          "upstreamPath": "Source/astcenc_internal.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_internal.h",
+          "sha256": "46f3d96f35fa642b8254fddebda7503bc5514a1fbed9258c730dd5016bd74011"
+        },
+        {
+          "upstreamPath": "Source/astcenc_internal_entry.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_internal_entry.h",
+          "sha256": "dbc4421c2b7fc9ef8eb7ea3a31dd34e583b637efa40acad6a6f71d8ea9a5609f"
+        },
+        {
+          "upstreamPath": "Source/astcenc_mathlib.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_mathlib.cpp",
+          "sha256": "9b207409e5026eb509c95ec31db70dd33183e5153ef9286e4ac18dc6eee39b6f"
+        },
+        {
+          "upstreamPath": "Source/astcenc_mathlib.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_mathlib.h",
+          "sha256": "dad4a510d8678167f3c059643f613efe8a3827526e3a23b70d8ef95df19ebbc7"
+        },
+        {
+          "upstreamPath": "Source/astcenc_mathlib_softfloat.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_mathlib_softfloat.cpp",
+          "sha256": "f854596cde2c2a061ca52c1f10aeb789de60d2945d0658d26989e3b574270551"
+        },
+        {
+          "upstreamPath": "Source/astcenc_partition_tables.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_partition_tables.cpp",
+          "sha256": "71926b39d3b002e19fa7e868c2dfdd6946e04856e83e2696519a3041c6761201"
+        },
+        {
+          "upstreamPath": "Source/astcenc_percentile_tables.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_percentile_tables.cpp",
+          "sha256": "f689127e0b83b6c45ef7fa8625481818f1bdd6892e1eb2981844e3d9cfa04af0"
+        },
+        {
+          "upstreamPath": "Source/astcenc_pick_best_endpoint_format.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_pick_best_endpoint_format.cpp",
+          "sha256": "0d6a837c73b4e05ec8b3df35facadb1370916b4e38c81c3411910237e31bf343"
+        },
+        {
+          "upstreamPath": "Source/astcenc_platform_isa_detection.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_platform_isa_detection.cpp",
+          "sha256": "c7bd870b7d1b32a1587ca2e4feccb9aff1c79890a589c94bab68a28b01624610"
+        },
+        {
+          "upstreamPath": "Source/astcenc_quantization.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_quantization.cpp",
+          "sha256": "266b513e5432f7e95ca44a3c36d4c51ab5ee0ffaeb9c1d8b1f1ed971f37aeb15"
+        },
+        {
+          "upstreamPath": "Source/astcenc_symbolic_physical.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_symbolic_physical.cpp",
+          "sha256": "73526b9721f5a0ecde2e2ae5ad496883057391b914d3f5b74d36b5131b934b49"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib.h",
+          "sha256": "c516ed2df4995950bf7e835e8894af004448fa343208f3ae55481fa6a05ee3e7"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib_avx2_8.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib_avx2_8.h",
+          "sha256": "43408670d0d36988513f0b7a1b19a093d0dd183ad44b172e6c7ad32003b700ad"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib_common_4.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib_common_4.h",
+          "sha256": "3716064454dc9ed922de985b0332f4c6668c99bee4448af5ab4e0ad1b775dace"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib_neon_4.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib_neon_4.h",
+          "sha256": "371df95a4b852944f315f261d0f2805a8adc6189665f24a7fc32bd08192baa60"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib_none_4.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib_none_4.h",
+          "sha256": "f6e178428543f2b8f98a398cadbb2edf0ab8111b2a3b673571843d661c07d7a7"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib_sse_4.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib_sse_4.h",
+          "sha256": "fb5b1291500edc0aec2aa0a02af7236cd35723688a16a9ae37406149e2701981"
+        },
+        {
+          "upstreamPath": "Source/astcenc_vecmathlib_sve_8.h",
+          "archivePath": "third_party/astcenc/Source/astcenc_vecmathlib_sve_8.h",
+          "sha256": "f45b36fca48cd27e396cf534a6e9bdb3637d09c2f1182dd81d945d275451675b"
+        },
+        {
+          "upstreamPath": "Source/astcenc_weight_align.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_weight_align.cpp",
+          "sha256": "2452e2c0288158664391d453242fba7d010bc1b6b5974b772de9308d20f32ed7"
+        },
+        {
+          "upstreamPath": "Source/astcenc_weight_quant_xfer_tables.cpp",
+          "archivePath": "third_party/astcenc/Source/astcenc_weight_quant_xfer_tables.cpp",
+          "sha256": "4799c8c99c540cd43a58cfab007a0654b88e6c4ec2d7b5b80cfd70fc188c4b9f"
+        }
+      ]
+    }
+  ]
+}

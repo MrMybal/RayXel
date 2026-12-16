@@ -1,0 +1,25 @@
+{
+  "project": "CySkalyr",
+  "policy": "Normal math builds use C++20, compiler intrinsics and the first-party CySokl foundation only; no downloads by default. Explicit CYSKALYR_TRACE builds may resolve the optional shared CyInsightLib runtime or fetch its pinned source.",
+  "first_party": [
+    "CySokl >= 0.3.1 (find_package, never vendored)"
+  ],
+  "dependencies": [],
+  "documentation": {
+    "generator": "CyDoc 0.2.0",
+    "package": ".CyDocBuild/vendor/cydoc-0.2.0.tgz",
+    "lockfile": ".CyDocBuild/package-lock.json",
+    "runtime": "Documentation/DocData/viewer.js",
+    "optional_media_modules": []
+  },
+  "optional_runtime": [
+    {
+      "name": "CyInsightLib",
+      "version": "0.1.1",
+      "revision": "bc844721f2c1be0d037cc506be4f7d0d921329a4",
+      "license": "MIT",
+      "source": "https://github.com/MrMybal/CyInsightLib",
+      "scope": "Optional CYSKALYR_TRACE instrumentation. All modules share one runtime and the application owns the session. OFF does not find or fetch it. ON can fetch the pinned source unless CYSKALYR_TRACE_FETCH=OFF."
+    }
+  ]
+}

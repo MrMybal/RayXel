@@ -1,0 +1,8 @@
+file(WRITE "${header}" "static std::span<const uint32_t> builtin(std::string_view name){\n")
+foreach(file IN LISTS files)
+    get_filename_component(key "${file}" NAME_WE)
+    file(READ "${file}" data HEX)
+    string(REGEX REPLACE "(..)(..)(..)(..)" "0x\\4\\3\\2\\1u,\n" words "${data}")
+    file(APPEND "${header}" "if(name==\"${key}\"){static constexpr uint32_t spv[]={\n${words}};return spv;}\n")
+endforeach()
+file(APPEND "${header}" "return {};}\n")

@@ -1,0 +1,15 @@
+# CyNDL 0.3.0 - Showcase, 8192 training paths per frame
+preset=cyndl
+bounces=6
+samples=256
+ndl_profile=split
+ndl_model=balanced
+ndl_points=8192
+ndl_spp=1
+ndl_steps=2
+ndl_scale=2
+ndl_log=1
+ndl_mixed=1
+ndl_temporal=1
+ndl_seed=42
+modules=walk

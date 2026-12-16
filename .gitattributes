@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.dll binary
+*.lib binary
+*.cnd binary
+*.cy3dgne binary
+*.cynkp binary
+*.cynfi binary
+*.png binary
+*.webp binary
+
+# Preserve upstream bytes, notices and checksum manifests.
+vendor/** -text !eol

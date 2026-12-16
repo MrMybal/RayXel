@@ -1,0 +1,4 @@
+# Progressive final with path guiding, visibility prediction and native OIDN.
+preset=balanced
+modules=npg,nvc,walk,oidn
+samples=128

@@ -1,0 +1,105 @@
+name: CyNRC CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-headless:
+    name: CPU Headless (${{ matrix.os }}, ${{ matrix.preset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+        preset: [ cpu-release, cpu-debug ]
+        include:
+          # AddressSanitizer + UndefinedBehaviorSanitizer (Debug), CyNNL included
+          - os: ubuntu-latest
+            preset: cpu-asan
+
+    steps:
+      - name: Checkout CyNRC
+        uses: actions/checkout@v4
+        with:
+          path: CyNRC
+
+      - name: Checkout sibling CyNNL
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/CyNNL
+          path: CyNNL
+          token: ${{ secrets.CYNNL_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure (CPU-only, zero Vulkan)
+        working-directory: CyNRC
+        run: cmake --preset ${{ matrix.preset }} -DCYNNL_DIR=../CyNNL
+
+      - name: Build cynrc_core & cynrc-tests-cpu
+        working-directory: CyNRC
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Run cynrc-tests-cpu
+        working-directory: CyNRC
+        env:
+          ASAN_OPTIONS: ${{ runner.os == 'Linux' && 'detect_leaks=1:abort_on_error=1' || '' }}
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  vulkan-slang-build:
+    name: Vulkan 1.3 + Slang Build & Tests (Ubuntu, lavapipe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout CyNRC
+        uses: actions/checkout@v4
+        with:
+          path: CyNRC
+
+      - name: Checkout sibling CyNNL
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/CyNNL
+          path: CyNNL
+          token: ${{ secrets.CYNNL_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Ninja & Mesa Lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan1
+
+      - name: Configure Vulkan + Slang
+        working-directory: CyNRC
+        run: cmake --preset vk-release -DCYNNL_DIR=../CyNNL
+
+      - name: Build Vulkan targets
+        working-directory: CyNRC
+        run: cmake --build --preset vk-release
+
+      - name: Run CPU tests from Vulkan build
+        working-directory: CyNRC
+        run: ctest --test-dir build/vk-release -R cynrc-tests-cpu --output-on-failure
+
+      # GPU tests on Mesa lavapipe (software Vulkan 1.3): CoopMat / CoopVec are absent there, so this
+      # covers the FP16 and descriptor-arena fallbacks.
+      - name: Run Vulkan tests (lavapipe)
+        working-directory: CyNRC
+        env:
+          CYNRC_VK_DEVICE: llvmpipe
+        run: ctest --test-dir build/vk-release -R cynrc-tests-vulkan --output-on-failure --timeout 3600

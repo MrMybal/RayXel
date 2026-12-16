@@ -1,0 +1,18 @@
+# Experimental Showcase comparison. Independent of the CyNDL-Reflets mod.
+preset=cyndl
+bounces=6
+samples=256
+ndl_profile=game
+ndl_grid=1
+ndl_gtao=0
+ndl_ssgi=0
+ndl_model=balanced
+ndl_points=4096
+ndl_spp=1
+ndl_steps=2
+ndl_scale=2
+ndl_log=1
+ndl_mixed=1
+ndl_temporal=1
+ndl_seed=42
+modules=walk

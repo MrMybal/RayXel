@@ -1,0 +1,24 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(@CYTEXYR_TRACE@)
+    find_dependency(CyInsightLib 0.1.1 EXACT CONFIG)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/CyTexyrTargets.cmake")
+
+set_and_check(CyTexyr_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set_and_check(CyTexyr_SHARED_HEADERS_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@/cytexyr/shared")
+set_and_check(CyTexyr_SHADERS_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/CyTexyr/shaders")
+set(CyTexyr_ASTC_ENABLED @CYTEXYR_ENABLE_ASTC@)
+set(CyTexyr_TRACE_ENABLED @CYTEXYR_TRACE@)
+
+foreach(component IN LISTS CyTexyr_FIND_COMPONENTS)
+    if(TARGET CyTexyr::${component})
+        set(CyTexyr_${component}_FOUND TRUE)
+    else()
+        set(CyTexyr_${component}_FOUND FALSE)
+    endif()
+endforeach()
+
+check_required_components(CyTexyr)

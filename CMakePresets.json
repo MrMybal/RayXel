@@ -1,0 +1,83 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "win64-clang-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER": "lld-link",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "RAYXEL_BUILD_CLI": "ON",
+        "RAYXEL_BUILD_SANDBOX": "ON",
+        "RAYXEL_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win64-clang-release",
+      "displayName": "Windows x64 Clang-CL + Ninja (Release)",
+      "inherits": "win64-clang-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RAYXEL_ENABLE_VALIDATION": "ON"
+      }
+    },
+    {
+      "name": "win64-clang-debug",
+      "displayName": "Windows x64 Clang-CL + Ninja (Debug)",
+      "inherits": "win64-clang-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "RAYXEL_ENABLE_VALIDATION": "ON"
+      }
+    },
+    {
+      "name": "win64-msvc-release",
+      "displayName": "Windows x64 MSVC VS2022 (Release)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "RAYXEL_BUILD_CLI": "ON",
+        "RAYXEL_BUILD_SANDBOX": "ON",
+        "RAYXEL_BUILD_TESTS": "ON",
+        "RAYXEL_ENABLE_VALIDATION": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win64-clang-release",
+      "configurePreset": "win64-clang-release"
+    },
+    {
+      "name": "win64-clang-debug",
+      "configurePreset": "win64-clang-debug"
+    },
+    {
+      "name": "win64-msvc-release",
+      "configurePreset": "win64-msvc-release",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win64-clang-release",
+      "configurePreset": "win64-clang-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "win64-clang-debug",
+      "configurePreset": "win64-clang-debug",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

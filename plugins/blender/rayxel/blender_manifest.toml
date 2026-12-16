@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+id = "rayxel"
+version = "0.3.0"
+name = "RayXel"
+tagline = "Render scenes with RayXel path tracing, ReSTIR and CyNDL"
+maintainer = "RayXel"
+type = "add-on"
+tags = ["Render"]
+blender_version_min = "4.3.0"
+platforms = ["windows-x64"]
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Write temporary scene data for the local RayXel rendering process"

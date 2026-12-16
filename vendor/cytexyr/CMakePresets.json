@@ -1,0 +1,120 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-x64",
+      "cacheVariables": {
+        "CYTEXYR_ENABLE_SIMD": "ON",
+        "CYTEXYR_BUILD_TESTS": "OFF",
+        "CYTEXYR_BUILD_CLI": "ON",
+        "CYTEXYR_BUILD_MEASUREMENTS": "OFF"
+      }
+    },
+    {
+      "name": "windows-x64-tests",
+      "inherits": "windows-x64",
+      "binaryDir": "${sourceDir}/build/windows-x64-tests",
+      "cacheVariables": {
+        "CYTEXYR_BUILD_TESTS": "ON",
+        "CYTEXYR_BUILD_MEASUREMENTS": "ON",
+        "CYTEXYR_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-astc",
+      "inherits": "windows-x64-tests",
+      "binaryDir": "${sourceDir}/build/windows-x64-astc",
+      "cacheVariables": {
+        "CYTEXYR_ENABLE_ASTC": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-scalar",
+      "inherits": "windows-x64",
+      "binaryDir": "${sourceDir}/build/windows-x64-scalar",
+      "cacheVariables": {
+        "CYTEXYR_ENABLE_SIMD": "OFF",
+        "CYTEXYR_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "portable",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/portable",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CYTEXYR_ENABLE_SIMD": "ON",
+        "CYTEXYR_BUILD_TESTS": "OFF",
+        "CYTEXYR_BUILD_CLI": "ON"
+      }
+    },
+    {
+      "name": "portable-tests",
+      "inherits": "portable",
+      "binaryDir": "${sourceDir}/build/portable-tests",
+      "cacheVariables": {
+        "CYTEXYR_BUILD_TESTS": "ON",
+        "CYTEXYR_BUILD_MEASUREMENTS": "ON",
+        "CYTEXYR_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "portable-asan",
+      "inherits": "portable-tests",
+      "binaryDir": "${sourceDir}/build/portable-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CYTEXYR_SANITIZE_ADDRESS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-x64", "configurePreset": "windows-x64", "configuration": "Release" },
+    { "name": "windows-x64-tests", "configurePreset": "windows-x64-tests", "configuration": "Release" },
+    { "name": "windows-x64-tests-debug", "configurePreset": "windows-x64-tests", "configuration": "Debug" },
+    { "name": "windows-x64-astc", "configurePreset": "windows-x64-astc", "configuration": "Release" },
+    { "name": "windows-x64-scalar", "configurePreset": "windows-x64-scalar", "configuration": "Release" },
+    { "name": "portable", "configurePreset": "portable" },
+    { "name": "portable-tests", "configurePreset": "portable-tests" },
+    { "name": "portable-asan", "configurePreset": "portable-asan" }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-x64-tests",
+      "configurePreset": "windows-x64-tests",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-x64-tests-debug",
+      "configurePreset": "windows-x64-tests",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-x64-astc",
+      "configurePreset": "windows-x64-astc",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "windows-x64-scalar",
+      "configurePreset": "windows-x64-scalar",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "portable-tests",
+      "configurePreset": "portable-tests",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

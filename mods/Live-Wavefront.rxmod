@@ -1,0 +1,6 @@
+# One path per input pixel, CyNKP reconstructs the output.
+preset=neural
+pipeline=wavefront
+modules=upscale,steady
+bounces=4
+samples=48
