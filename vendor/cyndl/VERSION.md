@@ -19,6 +19,7 @@ These changes keep the version number, the snapshot format and the training data
 - The quality session finds a moving object again in the last frame if the host supplies the new `QualityFrame::displacement`, also an argument of `recordSelect`. It is optional: without it, an object that moves by more than about two pixels per frame still loses its history. Fixed surfaces seen at a low angle now keep theirs, 100 % instead of 9 % on a floor from 15 to 40 m, with nothing to change in the host.
 - A quality session takes 172 bytes per pixel at Half instead of 328, besides its networks, and 240 at Full. That is 341 MiB instead of 649 at 1080p, and the resolve pass takes 1.0 ms instead of 2.0 on an RTX 3090. The history holds half floats, and the inference buffers follow the number of predictions: they are allocated by the first `recordLighting` and can grow later. `deviceBytes` follows them.
 - A surface or a sample that is not finite costs the quality session one frame. It could leave a lasting spot in the history before. `hdr` and `radiance` still show it in that frame, `reconstructed` does not.
+- `save` reports a snapshot that could not replace the file of that name. It returned as if it had succeeded, with the old file still in place.
 
 ## Limits
 

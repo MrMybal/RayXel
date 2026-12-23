@@ -231,6 +231,19 @@ int main() try {
     }
     check(rejected, "truncated header");
     std::filesystem::remove("roundtrip.cyndl");
+    // A folder has the name of the snapshot, so the rename fails. The save must say so, although
+    // the removal of the partial file that follows succeeds.
+    std::filesystem::create_directories("occupied.cyndl/kept");
+    rejected = false;
+    try {
+        loaded.save("occupied.cyndl");
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "failed save reported");
+    check(!std::filesystem::exists("occupied.cyndl.part"), "partial file removed");
+    check(std::filesystem::is_directory("occupied.cyndl/kept"), "existing target intact");
+    std::filesystem::remove_all("occupied.cyndl");
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -21,8 +21,11 @@ inline bool writeAtomic(const std::filesystem::path& path, std::span<const uint8
         else
             ec = std::make_error_code(std::errc::io_error);
     }
-    if (ec)
-        std::filesystem::remove(part, ec);
-    return !ec;
+    if (!ec)
+        return true;
+    // An error of its own: a removal that succeeds must not clear the one of the failed write.
+    std::error_code ignored;
+    std::filesystem::remove(part, ignored);
+    return false;
 }
 } // namespace cyndl::detail
