@@ -5,7 +5,7 @@ description: Move the focal plane and compare physical and neural blur.
 section: RayXel
 parent: overview
 order: 2
-revision: 1
+revision: 2
 ---
 
 ## Choose the subject {#target}
@@ -21,9 +21,9 @@ Open the Focus scene with **Page Down**. In **Image → Profondeur de champ**, c
 - **Off** keeps the scene sharp at every distance. Use it as a reference.
 - **Physical** samples the aperture during tracing. The raw pass already contains the blur. Increase samples per pixel (spp) if the edges sparkle.
 - **Realtime** applies depth-based blur to Combined. Check fine silhouettes against the sharp raw pass.
-- **CyNDOF RT** processes the reconstructed image. Load **Mods → CyNDOF-RT** for ReSTIR PT with CyNKP 2×. This mode also works with CyNDL.
-- **CyNDOF PT** uses Wavefront at native resolution. Loading **Mods → CyNDOF-PT** starts at 2 spp and turns off CyNKP, CyNFI, Cy3DGNE and OIDN. Selecting ReSTIR or CyNDL returns the effect to RT.
+- **CyNDOF RT** processes the reconstructed image. Load **Préréglages → CyNDOF-RT** for ReSTIR PT with CyNKP 2×. This mode also works with CyNDL.
+- **CyNDOF PT** uses Wavefront at native resolution. Loading **Préréglages → CyNDOF-PT** starts at 2 spp and turns off CyNKP, CyNFI, Cy3DGNE and OIDN. Selecting ReSTIR or CyNDL returns the effect to RT.
 
 ## Inspect the result {#inspect}
 
-Use **Diagnostic CyNDOF → A/B** to compare the reference on the left and reconstruction on the right. In **Optique CyNDOF**, try 1, 2 or 4 lens samples at Full HD. The limit is 2 at QHD and 1 at 4K. CyNDOF is experimental. Watch for noise in the sharp region and halos around glass.
+Use **CyNDOF / diagnostic → Avant / après** to compare the reference on the left and reconstruction on the right. In **CyNDOF / optique**, try 1, 2 or 4 lens samples at Full HD. The limit is 2 at QHD and 1 at 4K. CyNDOF is experimental. Watch for noise in the sharp region and halos around glass.

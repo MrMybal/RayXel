@@ -3,6 +3,48 @@
 #include "images.hpp"
 using namespace lab;
 using B = cynnl::ExecutionBackend;
+// Poles of one pixel in front of the sky, away from every low-resolution point:
+// each of their pixels needs a prediction of its own.
+void poles(Lab& lab, VkNdlSession& session, const CpuNdlSession& model, LightCond light,
+           InferPath inlined, float tolerance) {
+    const auto scene = read<GBuffer>(lab.g);
+    Vector<GBuffer> g(lab.n);
+    for (uint i = 0; i < lab.n; i += i % lab.size.width == 48 ? 1 : 8)
+        g[i] = scene[lab.n / 2];
+    check(lab.g.uploadHost(g.data(), lab.g.size()));
+    const auto full = model.renderLighting(lab.size, g, light);
+    for (auto scale : {Resolution::Half, Resolution::Quarter})
+        for (auto path : {InferPath::Batch, inlined}) {
+            const auto cpu = model.renderLighting(lab.size, g, light, {scale});
+            const auto gpu = lab.render(session, light, scale, path);
+            for (uint i = 0; i < lab.n; ++i) {
+                const auto want = full.pixels[i].litHDR;
+                const auto d = gpu[i].litHDR - want, e = cpu.pixels[i].litHDR - want;
+                ensure(dot(d, d) < tolerance * tolerance && dot(e, e) < 1e-10f,
+                       "Thin object against the sky");
+            }
+        }
+    if (session.network().activeInferBackend() == B::GpuFp16) {
+        // Room for eight of these pixels only: the others stay black. The last
+        // column holds low-resolution points, which light it.
+        const uint room = 8;
+        auto o = lab.options(model.config());
+        o.inferBackend = B::GpuFp16;
+        o.maxInferBatchSize = reduced(lab.size, Resolution::Quarter).count() + room;
+        VkNdlSession tight(lab.ctx, o);
+        lab.device.upload(tight, model);
+        const auto gpu = lab.render(tight, light, Resolution::Quarter);
+        uint lit = 0;
+        for (uint i = 0; i < lab.n; ++i) {
+            const auto d = gpu[i].litHDR - full.pixels[i].litHDR, black = gpu[i].litHDR - g[i].emissive;
+            const bool right = dot(d, d) < tolerance * tolerance;
+            ensure(right || dot(black, black) == 0, "Thin pixel beyond the capacity");
+            lit += g[i].depth > 0 && i % lab.size.width != 48 && right;
+        }
+        ensure(lit == room, "Thin pixels within the capacity");
+    }
+    check(lab.g.uploadHost(scene.data(), lab.g.size()));
+}
 void parity(Headless& device) {
     Lab lab(device, {49, 27});
     auto caps = lab.ctx.capabilities();
@@ -46,6 +88,11 @@ void parity(Headless& device) {
                 ensure(e < .01, "Inline BDA parity");
             }
         }
+        poles(lab, session, model, l,
+              !o.inlineBda ? InferPath::Batch
+              : backend == B::GpuFp16 ? InferPath::InlineFp16
+                                      : InferPath::InlineCoopVec,
+              backend == B::GpuDp4a ? .1f : .02f);
         if (backend == B::GpuFp16) {
             auto reference = lab.reference(session, l);
             Image zeros(lab.n);

@@ -36,6 +36,7 @@ Status validateEnhancementLossConfig(const EnhancementLossConfig& c) noexcept {
 namespace {
 
 using detail::computeAoBias;
+using detail::exposed;
 using detail::safeSigmoid;
 
 // Per-pixel importance weight (boosts SSS zones and contact-shadow cavities)
@@ -45,7 +46,8 @@ using detail::safeSigmoid;
     std::span<const Float4> teacherHDR,
     size_t idx,
     const EnhancementLossConfig& cfg) noexcept {
-    if (gbuf.baseColorHDR[idx].w <= 0.0f) {
+    const Float4 base = exposed(gbuf.baseColorHDR[idx], gbuf.exposureScale);
+    if (base.w <= 0.0f) {
         return 0.0f;
     }
     float w = 1.0f;
@@ -53,8 +55,9 @@ using detail::safeSigmoid;
         w += cfg.sssBoostWeight;
     }
     const float cav0 = pyr.level0[idx].z;
-    const float baseLum = rgbLuma(gbuf.baseColorHDR[idx].x, gbuf.baseColorHDR[idx].y, gbuf.baseColorHDR[idx].z);
-    const float gtLum = rgbLuma(teacherHDR[idx].x, teacherHDR[idx].y, teacherHDR[idx].z);
+    const Float4 gt = exposed(teacherHDR[idx], gbuf.exposureScale);
+    const float baseLum = rgbLuma(base.x, base.y, base.z);
+    const float gtLum = rgbLuma(gt.x, gt.y, gt.z);
     if (cav0 > 0.05f || (baseLum > 0.05f && gtLum < baseLum * 0.80f)) {
         w += cfg.contactBoostWeight;
     }
@@ -65,21 +68,27 @@ using detail::safeSigmoid;
     return std::max(rgbLuma(gt.x, gt.y, gt.z), 0.0f) + cfg.relEpsilon;
 }
 
+// Predicted colour at the brightness of the models (the whole loss works on colours * exposureScale)
 [[nodiscard]] inline Float4 evalPredColor(
     const GbufferView& gbuf,
     std::span<const float> predRawZ,
     size_t idx,
     const ResidualBounds& bounds,
     ResidualPacket* outRes = nullptr) noexcept {
+    const Float4 base = exposed(gbuf.baseColorHDR[idx], gbuf.exposureScale);
     const ResidualPacket res = decodeBoundedResiduals(
         predRawZ.data() + idx * kResidualDim,
         gbuf.materialClassId[idx],
-        gbuf.baseColorHDR[idx].w,
+        base.w,
         bounds);
     if (outRes) {
         *outRes = res;
     }
-    return composeEnhancedPixel(gbuf.baseColorHDR[idx], gbuf.albedoRoughness[idx], res, 1.0f, 1.0f);
+    if (base.w <= 0.0f) {
+        return base;
+    }
+    return detail::composeUnclamped(base, detail::sanitizeAlbedoRoughness(gbuf.albedoRoughness[idx]), res,
+                                    1.0f, 1.0f, 1.0f);
 }
 
 [[nodiscard]] inline double charbVal(double r, double eps) noexcept {
@@ -124,9 +133,9 @@ PseudoTargetResult evaluateEnhancementLossCpu(
                 continue;
             }
 
-            const float denom = computeRelDenom(teacherHDR[i], lossCfg);
+            const Float4 gt = exposed(teacherHDR[i], gbuf.exposureScale);
+            const float denom = computeRelDenom(gt, lossCfg);
             const Float4& p = predImg[i];
-            const Float4& gt = teacherHDR[i];
 
             // 1. HDR Relative Charbonnier color loss
             const double r0 = (static_cast<double>(p.x) - gt.x) / denom;
@@ -141,9 +150,9 @@ PseudoTargetResult evaluateEnhancementLossCpu(
             if (lossCfg.gradWeight > 0.0f) {
                 if (x + 1u < w) {
                     const size_t ir = i + 1u;
-                    if (gbuf.baseColorHDR[ir].w > 0.0f) {
+                    if (predImg[ir].w > 0.0f) {
                         const Float4& pr = predImg[ir];
-                        const Float4& gtr = teacherHDR[ir];
+                        const Float4 gtr = exposed(teacherHDR[ir], gbuf.exposureScale);
                         const double dx0 = ((static_cast<double>(pr.x) - p.x) - (static_cast<double>(gtr.x) - gt.x)) / denom;
                         const double dx1 = ((static_cast<double>(pr.y) - p.y) - (static_cast<double>(gtr.y) - gt.y)) / denom;
                         const double dx2 = ((static_cast<double>(pr.z) - p.z) - (static_cast<double>(gtr.z) - gt.z)) / denom;
@@ -155,9 +164,9 @@ PseudoTargetResult evaluateEnhancementLossCpu(
                 }
                 if (y + 1u < h) {
                     const size_t id = i + w;
-                    if (gbuf.baseColorHDR[id].w > 0.0f) {
+                    if (predImg[id].w > 0.0f) {
                         const Float4& pd = predImg[id];
-                        const Float4& gtd = teacherHDR[id];
+                        const Float4 gtd = exposed(teacherHDR[id], gbuf.exposureScale);
                         const double dy0 = ((static_cast<double>(pd.x) - p.x) - (static_cast<double>(gtd.x) - gt.x)) / denom;
                         const double dy1 = ((static_cast<double>(pd.y) - p.y) - (static_cast<double>(gtd.y) - gt.y)) / denom;
                         const double dy2 = ((static_cast<double>(pd.z) - p.z) - (static_cast<double>(gtd.z) - gt.z)) / denom;
@@ -258,7 +267,7 @@ PseudoTargetResult computeEnhancementPseudoTargetsCpu(
                 }
 
                 const Float4& p = predImg[i];
-                const Float4& gt = teacherHDR[i];
+                const Float4 gt = exposed(teacherHDR[i], gbuf.exposureScale);
                 const float denom = computeRelDenom(gt, lossCfg);
 
                 // 1. Color loss + derivative w.r.t. I_hat(x, y)
@@ -281,9 +290,9 @@ PseudoTargetResult computeEnhancementPseudoTargetsCpu(
                     };
 
                     // Outgoing right edge: (x, y) -> (x+1, y) [sign -1 on I(x,y), denom = denom(x,y)]
-                    if (x + 1u < w && gbuf.baseColorHDR[i + 1u].w > 0.0f) {
+                    if (x + 1u < w && predImg[i + 1u].w > 0.0f) {
                         const Float4& pr = predImg[i + 1u];
-                        const Float4& gtr = teacherHDR[i + 1u];
+                        const Float4 gtr = exposed(teacherHDR[i + 1u], gbuf.exposureScale);
                         for (int c = 0; c < 3; ++c) {
                             const double u = ((pCh(pr, c) - pCh(p, c)) - (pCh(gtr, c) - pCh(gt, c))) / denom;
                             rGrd += gw * charbVal(u, lossCfg.gradEpsilon);
@@ -291,9 +300,9 @@ PseudoTargetResult computeEnhancementPseudoTargetsCpu(
                         }
                     }
                     // Incoming left edge: (x-1, y) -> (x, y) [sign +1 on I(x,y), denom = denom(x-1,y)]
-                    if (x > 0u && gbuf.baseColorHDR[i - 1u].w > 0.0f) {
+                    if (x > 0u && predImg[i - 1u].w > 0.0f) {
                         const Float4& pl = predImg[i - 1u];
-                        const Float4& gtl = teacherHDR[i - 1u];
+                        const Float4 gtl = exposed(teacherHDR[i - 1u], gbuf.exposureScale);
                         const float denomL = computeRelDenom(gtl, lossCfg);
                         for (int c = 0; c < 3; ++c) {
                             const double u = ((pCh(p, c) - pCh(pl, c)) - (pCh(gt, c) - pCh(gtl, c))) / denomL;
@@ -301,9 +310,9 @@ PseudoTargetResult computeEnhancementPseudoTargetsCpu(
                         }
                     }
                     // Outgoing bottom edge: (x, y) -> (x, y+1) [sign -1 on I(x,y), denom = denom(x,y)]
-                    if (y + 1u < h && gbuf.baseColorHDR[i + w].w > 0.0f) {
+                    if (y + 1u < h && predImg[i + w].w > 0.0f) {
                         const Float4& pd = predImg[i + w];
-                        const Float4& gtd = teacherHDR[i + w];
+                        const Float4 gtd = exposed(teacherHDR[i + w], gbuf.exposureScale);
                         for (int c = 0; c < 3; ++c) {
                             const double u = ((pCh(pd, c) - pCh(p, c)) - (pCh(gtd, c) - pCh(gt, c))) / denom;
                             rGrd += gw * charbVal(u, lossCfg.gradEpsilon);
@@ -311,9 +320,9 @@ PseudoTargetResult computeEnhancementPseudoTargetsCpu(
                         }
                     }
                     // Incoming top edge: (x, y-1) -> (x, y) [sign +1 on I(x,y), denom = denom(x,y-1)]
-                    if (y > 0u && gbuf.baseColorHDR[i - w].w > 0.0f) {
+                    if (y > 0u && predImg[i - w].w > 0.0f) {
                         const Float4& pu = predImg[i - w];
-                        const Float4& gtu = teacherHDR[i - w];
+                        const Float4 gtu = exposed(teacherHDR[i - w], gbuf.exposureScale);
                         const float denomU = computeRelDenom(gtu, lossCfg);
                         for (int c = 0; c < 3; ++c) {
                             const double u = ((pCh(p, c) - pCh(pu, c)) - (pCh(gt, c) - pCh(gtu, c))) / denomU;
@@ -323,8 +332,8 @@ PseudoTargetResult computeEnhancementPseudoTargetsCpu(
                 }
 
                 // 3. Chain rule through bounded residual composition + soft regularization
-                const Float4& base = gbuf.baseColorHDR[i];
-                const Float4& alb = gbuf.albedoRoughness[i];
+                const Float4 base = exposed(gbuf.baseColorHDR[i], gbuf.exposureScale);
+                const Float4 alb = detail::sanitizeAlbedoRoughness(gbuf.albedoRoughness[i]);
                 const ResidualPacket& rp = resImg[i];
                 const float sssScale = isSssMaterial(gbuf.materialClassId[i]) ? bounds.maxSssDelta : 0.0f;
 
@@ -452,8 +461,8 @@ namespace {
     std::vector<PixEval> ev(n);
     for (size_t idx = 0; idx < n; ++idx) {
         const double* z = predRawZ.data() + idx * kResidualDim;
-        const Float4& base = gbuf.baseColorHDR[idx];
-        const Float4& alb = gbuf.albedoRoughness[idx];
+        const Float4 base = exposed(gbuf.baseColorHDR[idx], gbuf.exposureScale);
+        const Float4 alb = detail::sanitizeAlbedoRoughness(gbuf.albedoRoughness[idx]);
         PixEval pe{};
         if (base.w <= 0.0f) {
             pe.i[0] = base.x; pe.i[1] = base.y; pe.i[2] = base.z;
@@ -482,8 +491,9 @@ namespace {
             const double pixW = computePixelWeight(gbuf, pyr, teacherHDR, i, lossCfg);
             if (pixW <= 0.0) continue;
 
-            const double denom = computeRelDenom(teacherHDR[i], lossCfg);
-            const double gt[3] = {teacherHDR[i].x, teacherHDR[i].y, teacherHDR[i].z};
+            const Float4 gtC = exposed(teacherHDR[i], gbuf.exposureScale);
+            const double denom = computeRelDenom(gtC, lossCfg);
+            const double gt[3] = {gtC.x, gtC.y, gtC.z};
             for (int c = 0; c < 3; ++c) {
                 const double r = (ev[i].i[c] - gt[c]) / denom;
                 sumTotal += (pixW / 3.0) * charbVal(r, lossCfg.charbEpsilon);
@@ -492,14 +502,16 @@ namespace {
             if (lossCfg.gradWeight > 0.0f) {
                 const double gw = double(lossCfg.gradWeight) / 3.0;
                 if (x + 1u < w && gbuf.baseColorHDR[i + 1u].w > 0.0f) {
-                    const double gtr[3] = {teacherHDR[i + 1u].x, teacherHDR[i + 1u].y, teacherHDR[i + 1u].z};
+                    const Float4 r = exposed(teacherHDR[i + 1u], gbuf.exposureScale);
+                    const double gtr[3] = {r.x, r.y, r.z};
                     for (int c = 0; c < 3; ++c) {
                         const double u = ((ev[i + 1u].i[c] - ev[i].i[c]) - (gtr[c] - gt[c])) / denom;
                         sumTotal += gw * charbVal(u, lossCfg.gradEpsilon);
                     }
                 }
                 if (y + 1u < h && gbuf.baseColorHDR[i + w].w > 0.0f) {
-                    const double gtd[3] = {teacherHDR[i + w].x, teacherHDR[i + w].y, teacherHDR[i + w].z};
+                    const Float4 d = exposed(teacherHDR[i + w], gbuf.exposureScale);
+                    const double gtd[3] = {d.x, d.y, d.z};
                     for (int c = 0; c < 3; ++c) {
                         const double u = ((ev[i + w].i[c] - ev[i].i[c]) - (gtd[c] - gt[c])) / denom;
                         sumTotal += gw * charbVal(u, lossCfg.gradEpsilon);

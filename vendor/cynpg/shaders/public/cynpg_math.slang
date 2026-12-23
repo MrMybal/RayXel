@@ -97,10 +97,21 @@ public CynpgDirectionSample cynpgSampleGuidedMis<T : ICynpgBsdf>(CynpgMixture mi
     float guidePdf=guide?s.pdf:cynpgEvalVmfMixturePdf(mixture,s.direction),bsdfPdf=guide?bsdf.pdf(s.direction):s.pdf;
     s.pdf=(1-alpha)*bsdfPdf+alpha*guidePdf;s.fromGuide=guide;return s;
 }
-public float cynpgTrainingWeight(float3 li,float p,float maxWeight) {
+// Importance weight of an observation, luminance/pdf, in the unit of the radiance (at most 1e30);
+// 0 for an invalid one.
+public float cynpgImportanceWeight(float3 li,float p) {
     if(!all(isfinite(li))||!isfinite(p)||p<=0) return 0;
-    return clamp(max(0.0,dot(li,float3(.2126,.7152,.0722)))/max(p,1e-12),0.0,maxWeight);
+    return min(max(0.0,dot(li,float3(.2126,.7152,.0722)))/max(p,1e-12),1e30);
 }
+// Same, 0 also for a direction that is not a unit vector.
+public float cynpgImportanceWeight(CynpgTrainingSample s) {
+    if(!all(isfinite(s.direction))||abs(dot(s.direction,s.direction)-1)>1e-3) return 0;
+    return cynpgImportanceWeight(s.incidentRadiance,s.generatingPdf);
+}
+// Weight of an observation in the KL loss: its importance weight relative to `mean` (the running mean
+// of the weights; 1 keeps the unit of the radiance), then capped. 0 when nothing has been lit yet.
+public float cynpgNormalizedWeight(float importance,float maxWeight,float mean) {return mean>0?min(importance/mean,maxWeight):0;}
+public float cynpgTrainingWeight(float3 li,float p,float maxWeight,float mean=1.0) {return cynpgNormalizedWeight(cynpgImportanceWeight(li,p),maxWeight,mean);}
 public float cynpgComputeKlGradient(float raw[48],uint count,float3 wi,float weight,float epsilon,float kmax,out float gradient[48]) {
     CynpgMixture m=cynpgDecodeVmf(raw,count,kmax);float terms[8],cs[8];float mz=-3.402823e38,zmax=-3.402823e38;
     for(uint j=0;j<48;++j) gradient[j]=0;

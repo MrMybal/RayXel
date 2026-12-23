@@ -135,6 +135,8 @@ private:
     std::vector<Vec4>  prevGtSpecularKaris_;
 
     // Reusable per-frame buffers (no per-frame allocation once warmed up)
+    std::vector<float> depthIn_;            // sanitized G-buffer (input resolution)
+    std::vector<Vec4>  normalRoughIn_;
     std::vector<Vec2>  dilatedMv_;
     std::vector<float> closestDepth_;
     FeaturePyramid     pyrPrimary_{};

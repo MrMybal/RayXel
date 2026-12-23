@@ -9,6 +9,7 @@
 #include "cynnl/vk/network.hpp"
 #include "cynvc/core/config.hpp"
 #include "cynvc/core/cpu_session.hpp"
+#include "cynvc/core/light_tracker.hpp"
 #include "cynvc/vk/shader_source.hpp"
 
 #include <cstdint>
@@ -28,11 +29,12 @@ struct VkNvcSessionCreateInfo {
     bool enableDeviceAddressBuffers = true; // Enables CynnlInlineAddresses BDA when device supports BDA + int64
     uint32_t maxFramesInFlight = 0;         // Forwarded to CyNNL VkNetwork & DescriptorArena
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
-    // Optional external SPIR-V source for CyNVC's compute programs (required when CYNVC_EMBED_SPIRV=OFF).
+    // Source of CyNVC's compute programs, asked before the shaderSource of the context and the embedded
+    // SPIR-V. With CYNVC_EMBED_SPIRV=OFF, one of the two sources is required.
     const IShaderBinarySource* shaderSource = nullptr;
 };
 
-// Non-owning Vulkan 1.3/1.4 online Neural Visibility Cache session built on CyNNL 0.4.0.
+// Non-owning Vulkan 1.3/1.4 online Neural Visibility Cache session built on CyNNL.
 // Supports:
 //   1. Wavefront batched / indirect visibility queries (CoopMat / CoopVec / DP4a / FP16)
 //   2. Zero-copy inline shader evaluation via `import cynvc;` (BDA CynnlInlineAddresses & bound CynnlInlineBuffers)
@@ -52,6 +54,8 @@ public:
                                        const VkNvcSessionCreateInfo& info);
 
     // Per-frame descriptor arena management & sync scope (mirrors CyNNL 0.4.0).
+    // The scope only describes the host's work: every record* call also waits for the compute and
+    // transfer work of the previous ones, so consecutive calls need no host barrier.
     void beginFrame(uint32_t frameSlot) noexcept;
     void setSyncScope(const cynnl::vk::SyncScope& scope) noexcept;
     [[nodiscard]] cynnl::vk::SyncScope syncScope() const noexcept;
@@ -68,7 +72,8 @@ public:
                        bool useEmaWeights = true,
                        bool allClusters = false);
 
-    // indirectCountBuf: uint32_t[1] on GPU (clamped to maxQueries).
+    // indirectCountBuf: uint32_t[1] on GPU (clamped to maxQueries). Every pass is dispatched for that
+    // count: maxQueries can be the worst case of a frame at no cost.
     Status recordQueryIndirect(VkCommandBuffer cmd,
                                cynnl::vk::BufferSlice queriesBuf,
                                cynnl::vk::BufferSlice visOutBuf,
@@ -93,7 +98,7 @@ public:
                        cynnl::vk::BufferSlice samplesBuf,
                        uint32_t sampleCount);
 
-    // indirectCountBuf: uint32_t[1] on GPU (clamped to maxSamples).
+    // indirectCountBuf: uint32_t[1] on GPU (clamped to maxSamples), dispatched for that count.
     Status recordTrainIndirect(VkCommandBuffer cmd,
                                cynnl::vk::BufferSlice samplesBuf,
                                cynnl::vk::BufferSlice indirectCountBuf,
@@ -113,6 +118,49 @@ public:
     // Loss readback (4-byte float mean BCE loss of last recordTrain* call).
     Status recordBceLossReadback(VkCommandBuffer cmd, cynnl::vk::BufferSlice dst4Bytes) const;
     Result<float> readLastBceLoss(VkQueue queue, VkCommandPool cmdPool) const;
+
+    // -----------------------------------------------------------------------
+    // Dynamic Lights (NvcConfig::maxTrackedLights > 0)
+    // -----------------------------------------------------------------------
+    // The network keeps predicting the old light until it has learned the new one. Call
+    // notifyLightChanged() when a light moved, appeared or took over an id, or when something in
+    // front of it changed: its visibility floor is raised, then falls back to minVisibility over the
+    // next changedLightSteps training steps. In LightCluster mode the id is the cluster.
+    // recordQuery* apply the floors by themselves (NvcQuery::flags names the light in LightPos mode).
+    Status notifyLightChanged(uint32_t lightId);
+    Status notifyLightRemoved(uint32_t lightId);
+    [[nodiscard]] const LightChangeTracker& lightTracker() const noexcept;
+    // For host shaders that read lightStateBuffer() (cynvcLightVisibilityFloor, cynvcLightBoost):
+    // record it once per frame before them, and at least once before the first read. It uploads the
+    // changes made since the last call and makes them visible to every later shader stage; the
+    // command buffer has to be submitted. The entry scope (setSyncScope) must cover the stages that
+    // read the buffer in the previous frame.
+    Status recordLightUpdates(VkCommandBuffer cmd);
+    [[nodiscard]] cynnl::vk::BufferSlice lightStateBuffer() const noexcept; // empty without tracking
+
+    // -----------------------------------------------------------------------
+    // Large and Moving Worlds
+    // -----------------------------------------------------------------------
+    // Every position given to the session is relative to its origin, {0, 0, 0} until it is set: a float
+    // only has steps of 8 mm at 100 km. Keep the origin within a kilometre or so of the box, for example
+    // at the camera. The box and what was learned stay where they are in the world; the queries and
+    // samples of the record* calls that follow must be relative to the new origin. See fromWorld().
+    Status setOrigin(const Vec3d& origin);
+    [[nodiscard]] Vec3d origin() const noexcept;
+    // Moves the world box: `worldMin` is its new corner in world coordinates, its size stays that of the
+    // config. What was learned in the part the box still covers is kept, whatever the step: it can
+    // follow the camera every frame. The part that enters the box starts with the answers of the part
+    // that left it, and has to be trained; after a jump as long as the box, that is all of it.
+    // Weights go with the config, not with the place of the box (see CpuNvcSession::moveWorldBox): the
+    // weight transfers do not move the box of either session.
+    Status moveWorldBox(const Vec3d& worldMin);
+    [[nodiscard]] Vec3d worldBoxMin() const noexcept;
+    // Both take effect in the command buffer, with the next record* call: the calls recorded before
+    // keep the previous values, frames in flight included. For host shaders that read paramsBuffer():
+    // record this once per frame before them. It uploads the changes made since the last call and makes
+    // them visible to every later shader stage; the command buffer has to be submitted. The entry scope
+    // (setSyncScope) must cover the stages that read the buffer in the previous frame.
+    Status recordWorldUpdates(VkCommandBuffer cmd);
 
     // -----------------------------------------------------------------------
     // Inline Slang Integration (`import cynvc;` / `import cynvc_coopvec;`)

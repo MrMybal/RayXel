@@ -44,9 +44,19 @@ template <Real T> struct TSphere {
     constexpr explicit TSphere(const TSphere<U>& other) noexcept
         : center(TVec3<T>(other.center)), radius(static_cast<T>(other.radius)) {}
 
-    /// The sphere through the corners of a non-empty box.
+    /// The sphere through the corners of a non-empty box: contains() is true for every point of it.
     [[nodiscard]] static constexpr TSphere fromAabb(const TAabb<T>& box) noexcept {
-        return {box.center(), length(box.extents())};
+        TSphere sphere{box.center(), length(box.extents())};
+        // Rounding may leave a corner a few ulps outside: see fromPoints.
+        const TVec3<T> corner = (max)(box.upper - sphere.center, sphere.center - box.lower);
+        const T farthestSquared = lengthSquared(corner);
+        if (farthestSquared > sphere.radius * sphere.radius) {
+            sphere.radius = sqrt(farthestSquared);
+            if (farthestSquared > sphere.radius * sphere.radius) {
+                sphere.radius = nextUp(sphere.radius); // sqrt rounded down
+            }
+        }
+        return sphere;
     }
     /// A sphere containing `count` points (Ritter's algorithm: within about 5 % of the smallest).
     [[nodiscard]] static constexpr TSphere fromPoints(const TVec3<T>* points, usize count) noexcept {

@@ -1,7 +1,18 @@
 #pragma once
 
 // Implementation-only: public headers and third-party sources are not instrumented.
-#if defined(CYTEXYR_TRACE) && CYTEXYR_TRACE
+// The CMake build always defines CYTEXYR_TRACE (0 or 1, from the CYTEXYR_TRACE option). A host
+// that compiles these sources with its own build and says nothing follows CyInsightLib: the trace
+// is then on or off for the whole build.
+#ifndef CYTEXYR_TRACE
+#if defined(CYINSIGHTLIB_ENABLED)
+#define CYTEXYR_TRACE CYINSIGHTLIB_ENABLED
+#else
+#define CYTEXYR_TRACE 0
+#endif
+#endif
+
+#if CYTEXYR_TRACE
 #include <CyInsightLib/Macros.hpp>
 #if !CYINSIGHTLIB_ENABLED
 #error "CYTEXYR_TRACE requires an enabled CyInsightLib runtime"

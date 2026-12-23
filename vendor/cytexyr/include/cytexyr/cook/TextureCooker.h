@@ -44,7 +44,9 @@ struct TexCookSettings {
 
 /// Cooked texture: GPU-ready subresources plus the optional SVT tile set.
 struct CookedTexture {
-    Image image;         ///< Every layer / mip in the final format.
+    /// Every layer / mip in the final format, those stored as SVT tiles included (their blocks are
+    /// copied from the tiles, not encoded a second time).
+    Image image;
     CytexSvtPayload svt; ///< Empty unless svtTileSize != 0.
 };
 
@@ -57,7 +59,7 @@ struct CookedTexture {
                                               bool astcAvailable = isAstcEncoderAvailable()) noexcept;
 
 /// Full pipeline: convert to linear float -> optional downscale -> mips (linear) -> transfer
-/// encode -> block encode (-> SVT bake). Deterministic for any job system.
+/// encode (-> SVT bake) -> block encode. Deterministic for any job system.
 [[nodiscard]] Status cookTexture(const Image& source, const TexCookSettings& settings, CookedTexture& out);
 
 /// Cooks and serializes to `.cytex`.

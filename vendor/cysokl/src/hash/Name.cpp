@@ -111,13 +111,15 @@ u64 hashFolded(std::string_view text) noexcept {
 
 [[noreturn]] CY_COLD void outOfMemory() noexcept { CY_PANIC("cysokl::Name: out of memory"); }
 
+// The table only grows and lives as long as the process: its blocks are taken with processAlloc(),
+// so that a host that counts its memory does not take them for memory that failed to come back.
 /// Append-only bump allocator for entries (accessed under the owning exact shard lock).
 class EntryArena {
 public:
     EntryHeader* allocate(usize length, std::atomic<usize>& reservedBytes) noexcept {
         const usize bytes = alignUp(sizeof(EntryHeader) + length + 1, alignof(EntryHeader));
         if (bytes >= kLargeEntry) {
-            void* mem = alignedAlloc(bytes, alignof(EntryHeader));
+            void* mem = processAlloc(bytes, alignof(EntryHeader));
             if (mem == nullptr) {
                 outOfMemory();
             }
@@ -125,7 +127,7 @@ public:
             return static_cast<EntryHeader*>(mem);
         }
         if (page_ == nullptr || offset_ + bytes > kPageSize) {
-            page_ = static_cast<unsigned char*>(alignedAlloc(kPageSize, 64));
+            page_ = static_cast<unsigned char*>(processAlloc(kPageSize, 64));
             if (page_ == nullptr) {
                 outOfMemory();
             }
@@ -201,7 +203,7 @@ public:
 private:
     static Table* allocateTable(u32 capacity, std::atomic<usize>& reservedBytes) noexcept {
         const usize bytes = sizeof(Table) + sizeof(std::atomic<u64>) * capacity;
-        void* mem = alignedAlloc(bytes, 64);
+        void* mem = processAlloc(bytes, 64);
         if (mem == nullptr) {
             outOfMemory();
         }
@@ -369,7 +371,7 @@ private:
         std::atomic<EntrySlot*>& blockPtr = blocks_[id >> kBlockBits];
         EntrySlot* block = blockPtr.load(std::memory_order_acquire);
         if (block == nullptr) {
-            void* mem = alignedAlloc(sizeof(EntrySlot) * kBlockSize, 64);
+            void* mem = processAlloc(sizeof(EntrySlot) * kBlockSize, 64);
             if (mem == nullptr) {
                 outOfMemory();
             }

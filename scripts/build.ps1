@@ -30,7 +30,7 @@ if (-not $env:INCLUDE -or -not $env:LIB) {
     if ($vsPath) {
         $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
         if (Test-Path $vcvars) {
-            $lines = cmd /c "`"$vcvars`" >nul && set"
+            $lines = cmd /c "`"$vcvars`" >nul 2>nul && set"
             foreach ($line in $lines) {
                 if ($line -match '^([^=]+)=(.*)$') {
                     $k = $Matches[1]; $v = $Matches[2]

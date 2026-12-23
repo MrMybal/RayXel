@@ -17,8 +17,6 @@ public CoopVec<half, 16> cybssrdfPackFeaturesCoopVec(CyBssrdfSurfaceQuery q) {
     float invDRef = 1.0 / dRef;
     float k1d = clamp(q.geom.kappa1 * dRef, -10.0, 10.0);
     float k2d = clamp(q.geom.kappa2 * dRef, -10.0, 10.0);
-    float thick = max(0.0, q.geom.thickness);
-    float thickAvg = max(0.0, q.geom.thicknessAvg);
     float3 v = normalize(q.viewLocal);
 
     CoopVec<half, 16> x;
@@ -33,8 +31,8 @@ public CoopVec<half, 16> cybssrdfPackFeaturesCoopVec(CyBssrdfSurfaceQuery q) {
     x[8]  = half(tanh(k1d));
     x[9]  = half(tanh(k2d));
     x[10] = half(tanh(0.5 * (k1d + k2d)));
-    x[11] = half(thick / (thick + dRef));
-    x[12] = half(thickAvg / (thickAvg + dRef));
+    x[11] = half(cybssrdfThicknessFeature(q.geom.thickness, dRef));
+    x[12] = half(cybssrdfThicknessFeature(q.geom.thicknessAvg, dRef));
     x[13] = half(clamp(v.z, 0.0, 1.0));
     x[14] = half(clamp(v.x, -1.0, 1.0));
     x[15] = half(clamp(v.y, -1.0, 1.0));

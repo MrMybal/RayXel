@@ -11,8 +11,11 @@ namespace {
 Status invalid(const char* s) {
     return Status::error(StatusCode::InvalidArgument, s);
 }
+struct DispatchPC {
+    uint32_t capacity, maxGroupsX, pad0, pad1;
+};
 struct QueryPC {
-    uint32_t capacity, indirect, inputDim, outputDim, lobeCount, training;
+    uint32_t count, indirect, inputDim, outputDim, lobeCount, training;
     float kmax;
     uint32_t pad;
     Vec3 lower;
@@ -21,10 +24,19 @@ struct QueryPC {
     float pad2;
 };
 struct KlPC {
-    uint32_t capacity, outputDim, lobeCount, pad0;
+    uint32_t capacity, outputDim, lobeCount, normalizeWeights;
     float clip, maxWeight, kmax, epsilon;
 };
-static_assert(sizeof(QueryPC) == 64 && sizeof(KlPC) == 32);
+struct WeightPC {
+    uint32_t count, indirect;
+    float decay;
+    uint32_t pad;
+};
+static_assert(sizeof(DispatchPC) == 16 && sizeof(QueryPC) == 64 && sizeof(KlPC) == 32 &&
+              sizeof(WeightPC) == 16);
+// Layout of countQuery / countTrain (indirect_dispatch.slang): the active rows, then the
+// VkDispatchIndirectCommand of the 64-thread passes over them.
+constexpr VkDeviceSize kDispatchOffset = 16;
 uint64_t groups64(uint32_t n) {
     return (uint64_t(n) + 63) / 64;
 }
@@ -35,22 +47,32 @@ struct VkNpgSession::Impl : HostAllocated {
     VkContext ctx;
     NpgConfig config;
     VkNetwork net;
-    ComputePass prepare, unpack, kl;
+    ComputePass dispatch, prepare, unpack, weightSums, weightMean, kl;
     GpuBuffer queryFeatures, predictions, trainFeatures, gradients, countQuery, countTrain, dummy;
+    GpuBuffer partialSums, meanState; // weights.slang (normalizeTrainingWeight only)
     GpuBuffer guides; // InlineGuide EMA at 0, master at 256 (deviceAddressBuffers only)
     InlineEvalDescBuffer descEma, descMaster;
     uint32_t framesInFlight = 0;
+    bool batchedQueries = true; // false: no queryFeatures, predictions, countQuery nor unpack
     bool initialized = false;
     Status upload(VkCommandBuffer cmd, const CpuNetwork& cpu, const StagingRange& staging) {
         if (!cmd)
             return invalid("upload requires a command buffer");
         if (auto s = net.recordUploadFromCpu(cmd, cpu, staging); !s)
             return s;
+        clearWeightMean(cmd);
         // The host's passes reading the network (inline) follow in the same queue: make the upload
         // (transfers and CyNNL's derivation passes) visible to compute.
         ctx.barrierAllComputeTransfer(cmd);
         initialized = true;
         return {};
+    }
+    // The running mean of the training weights starts again with the network it was measured for.
+    void clearWeightMean(VkCommandBuffer cmd) const {
+        if (!config.normalizeTrainingWeight)
+            return;
+        ctx.barrierAllComputeTransfer(cmd);
+        ctx.table().vkCmdFillBuffer(cmd, meanState.handle(), 0, VK_WHOLE_SIZE, 0);
     }
     Status reset(VkCommandBuffer cmd, const StagingRange& staging, uint64_t seed) {
         NpgConfig c = config;
@@ -86,8 +108,31 @@ struct VkNpgSession::Impl : HostAllocated {
                 config.bounds.upper,
                 0};
     }
+    // GPU count: writes the active rows and the dispatch command of `state` (countQuery or
+    // countTrain), visible to every later pass. One thread, whatever the capacity.
+    Status buildDispatch(VkCommandBuffer cmd, BufferSlice count, const GpuBuffer& state,
+                         uint32_t capacity) {
+        const DispatchPC p{capacity, effectiveMaxGroupCountX(ctx.limits()), 0, 0};
+        const std::array<BufferSlice, 2> b{count, state.slice()};
+        if (auto s = dispatch.record(cmd, b, &p, 1); !s)
+            return s;
+        ctx.barrierComputeToIndirectAndCompute(cmd);
+        return {};
+    }
+    // One of CyNPG's 64-thread passes over the active rows: exactly the GPU count's groups after
+    // buildDispatch (indirect), n rows otherwise.
+    Status rows(ComputePass& pass, VkCommandBuffer cmd, std::span<const BufferSlice> buffers,
+                const void* push, const GpuBuffer& state, uint32_t n, bool indirect) {
+        return indirect ? pass.recordIndirect(
+                              ctx, cmd, buffers, push,
+                              state.slice(kDispatchOffset, sizeof(VkDispatchIndirectCommand)))
+                        : pass.record(cmd, buffers, push, groups64(n));
+    }
     Status query(VkCommandBuffer cmd, BufferSlice in, BufferSlice out, BufferSlice count,
                  uint32_t n, bool indirect) {
+        if (!batchedQueries)
+            return invalid("the session was created without batched queries "
+                           "(VkNpgCreateInfo::batchedQueries)");
         if (auto s = ready(cmd); !s)
             return s;
         if (n > config.maxInferBatchSize)
@@ -106,14 +151,13 @@ struct VkNpgSession::Impl : HostAllocated {
         if (auto s = net.validateInfer(queryFeatures.slice(), predictions.slice(), n); !s)
             return s;
         auto p = pc(n, indirect, false);
-        const std::array<BufferSlice, 6> b{in,
-                                           queryFeatures.slice(),
-                                           indirect ? count : dummy.slice(),
-                                           countQuery.slice(),
-                                           predictions.slice(),
-                                           out};
+        const std::array<BufferSlice, 5> b{in, queryFeatures.slice(), countQuery.slice(),
+                                           predictions.slice(), out};
         ctx.barrierComputeToCompute(cmd);
-        if (auto s = prepare.record(cmd, b, &p, groups64(n)); !s)
+        if (indirect)
+            if (auto s = buildDispatch(cmd, count, countQuery, n); !s)
+                return s;
+        if (auto s = rows(prepare, cmd, b, &p, countQuery, n, indirect); !s)
             return s;
         // record* start with their own entry barrier (CyNNL 0.3+): no host barrier needed here.
         if (auto s =
@@ -124,7 +168,7 @@ struct VkNpgSession::Impl : HostAllocated {
             !s)
             return s;
         ctx.barrierComputeToCompute(cmd);
-        if (auto s = unpack.record(cmd, b, &p, groups64(n)); !s)
+        if (auto s = rows(unpack, cmd, b, &p, countQuery, n, indirect); !s)
             return s;
         ctx.barrierComputeToCompute(cmd);
         return {};
@@ -148,15 +192,24 @@ struct VkNpgSession::Impl : HostAllocated {
         if (net.weightsFrozen())
             return {}; // nothing recorded: weights, EMA, moments and train state stay as they are
         auto p = pc(n, indirect, true);
-        const std::array<BufferSlice, 6> b{samples,
-                                           trainFeatures.slice(),
-                                           indirect ? count : dummy.slice(),
-                                           countTrain.slice(),
-                                           dummy.slice(),
-                                           dummy.slice()};
+        const std::array<BufferSlice, 5> b{samples, trainFeatures.slice(), countTrain.slice(),
+                                           dummy.slice(), dummy.slice()};
         ctx.barrierComputeToCompute(cmd);
-        if (auto s = prepare.record(cmd, b, &p, groups64(n)); !s)
+        if (indirect)
+            if (auto s = buildDispatch(cmd, count, countTrain, n); !s)
+                return s;
+        if (auto s = rows(prepare, cmd, b, &p, countTrain, n, indirect); !s)
             return s;
+        if (config.normalizeTrainingWeight) {
+            const WeightPC wp{n, uint32_t(indirect), config.trainingWeightDecay, 0};
+            const std::array<BufferSlice, 4> wb{samples, countTrain.slice(), partialSums.slice(),
+                                                meanState.slice()};
+            if (auto s = rows(weightSums, cmd, wb, &wp, countTrain, n, indirect); !s)
+                return s;
+            ctx.barrierComputeToCompute(cmd);
+            if (auto s = weightMean.record(cmd, wb, &wp, 1); !s)
+                return s;
+        }
         // Split training (CyNNL 0.3+): forward in training precision -> KL dL/dOutput -> backward,
         // Adam and EMA. The GPU count drives every pass; a count of 0 skips the optimizer step.
         if (auto s = net.recordTrainForwardIndirect(cmd, trainFeatures.slice(), BufferSlice{},
@@ -167,14 +220,15 @@ struct VkNpgSession::Impl : HostAllocated {
         KlPC kp{n,
                 net.outputDim(),
                 config.lobeCount(),
-                0,
+                uint32_t(config.normalizeTrainingWeight),
                 config.gradientClip,
                 config.maxTrainingWeight,
                 config.kappaMax,
                 1e-12f};
-        const std::array<BufferSlice, 4> kb{net.trainOutputsBuffer(), samples, gradients.slice(),
-                                            countTrain.slice()};
-        if (auto s = kl.record(cmd, kb, &kp, groups64(n)); !s)
+        const std::array<BufferSlice, 5> kb{
+            net.trainOutputsBuffer(), samples, gradients.slice(), countTrain.slice(),
+            config.normalizeTrainingWeight ? meanState.slice() : dummy.slice()};
+        if (auto s = rows(kl, cmd, kb, &kp, countTrain, n, indirect); !s)
             return s;
         // The KL pass already applies the batch mean (1/count): gradScale = 1.
         if (auto s = net.recordTrainBackwardIndirect(cmd, trainFeatures.slice(), gradients.slice(),
@@ -197,15 +251,17 @@ Result<VkNpgSession> VkNpgSession::create(const VkContext& ctx, const VkNpgCreat
     const auto& c = info.config;
     const auto& limits = ctx.limits();
     const uint64_t range = limits.maxStorageBufferRange;
-    if (uint64_t(c.maxInferBatchSize) * c.lobeCount() * sizeof(VmfLobe) > range ||
-        uint64_t(c.maxInferBatchSize) * c.outputDim() * 4 > range ||
-        uint64_t(c.maxInferBatchSize) * sizeof(GuideQuery) > range)
+    if (info.batchedQueries &&
+        (uint64_t(c.maxInferBatchSize) * c.lobeCount() * sizeof(VmfLobe) > range ||
+         uint64_t(c.maxInferBatchSize) * c.outputDim() * 4 > range ||
+         uint64_t(c.maxInferBatchSize) * sizeof(GuideQuery) > range))
         return invalid("batch capacity exceeds maxStorageBufferRange; split queries into smaller "
                        "batches");
     auto p = std::make_unique<Impl>();
     p->ctx = ctx;
     p->config = c;
     p->framesInFlight = info.maxFramesInFlight;
+    p->batchedQueries = info.batchedQueries;
     VkNetworkCreateInfo ni;
     auto nc = makeNetworkConfig(c);
     if (!nc)
@@ -235,34 +291,55 @@ Result<VkNpgSession> VkNpgSession::create(const VkContext& ctx, const VkNpgCreat
         out = std::move(r).value();
         return {};
     };
-    if (auto s = pass(p->prepare, "cynpg_prepare_queries", 6, sizeof(QueryPC)); !s)
+    if (auto s = pass(p->dispatch, "cynpg_indirect_dispatch", 2, sizeof(DispatchPC)); !s)
         return s;
-    if (auto s = pass(p->unpack, "cynpg_unpack_lobes", 6, sizeof(QueryPC)); !s)
+    if (auto s = pass(p->prepare, "cynpg_prepare_queries", 5, sizeof(QueryPC)); !s)
         return s;
-    if (auto s = pass(p->kl, "cynpg_kl_gradients", 4, sizeof(KlPC)); !s)
+    if (info.batchedQueries)
+        if (auto s = pass(p->unpack, "cynpg_unpack_lobes", 5, sizeof(QueryPC)); !s)
+            return s;
+    if (c.normalizeTrainingWeight) {
+        if (auto s = pass(p->weightSums, "cynpg_weight_sums", 4, sizeof(WeightPC)); !s)
+            return s;
+        if (auto s = pass(p->weightMean, "cynpg_weight_mean", 4, sizeof(WeightPC)); !s)
+            return s;
+    }
+    if (auto s = pass(p->kl, "cynpg_kl_gradients", 5, sizeof(KlPC)); !s)
         return s;
-    auto alloc = [&](GpuBuffer& b, uint64_t bytes) -> Status {
+    auto alloc = [&](GpuBuffer& b, uint64_t bytes, VkBufferUsageFlags extra = 0) -> Status {
         auto r = GpuBuffer::create(ctx, std::max<uint64_t>(bytes, 64),
                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra,
                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (!r)
             return r.status();
         b = std::move(r).value();
         return {};
     };
-    if (auto s = alloc(p->queryFeatures, uint64_t(c.maxInferBatchSize) * p->net.inputDim() * 4); !s)
-        return s;
-    if (auto s = alloc(p->predictions, uint64_t(c.maxInferBatchSize) * c.outputDim() * 4); !s)
-        return s;
+    if (info.batchedQueries) {
+        const uint64_t queries = c.maxInferBatchSize;
+        if (auto s = alloc(p->queryFeatures, queries * p->net.inputDim() * 4); !s)
+            return s;
+        if (auto s = alloc(p->predictions, queries * c.outputDim() * 4); !s)
+            return s;
+        if (auto s = alloc(p->countQuery, 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT); !s)
+            return s;
+    }
     if (auto s = alloc(p->trainFeatures, uint64_t(c.maxTrainBatchSize) * p->net.inputDim() * 4); !s)
         return s;
     if (auto s = alloc(p->gradients, uint64_t(c.maxTrainBatchSize) * c.outputDim() * 4); !s)
         return s;
-    for (auto* b : {&p->countQuery, &p->countTrain, &p->dummy})
-        if (auto s = alloc(*b, 64); !s)
+    if (c.normalizeTrainingWeight) {
+        if (auto s = alloc(p->partialSums, groups64(c.maxTrainBatchSize) * 4); !s)
             return s;
+        if (auto s = alloc(p->meanState, 16); !s)
+            return s;
+    }
+    if (auto s = alloc(p->countTrain, 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT); !s)
+        return s;
+    if (auto s = alloc(p->dummy, 64); !s)
+        return s;
     auto ema = InlineEvalDescBuffer::create(ctx, p->net, true);
     if (!ema)
         return ema.status();
@@ -315,6 +392,13 @@ Status VkNpgSession::initialize(VkQueue q, VkCommandPool pool) {
     if (!cpu)
         return cpu.status();
     if (auto s = impl_->net.uploadFromCpu(q, pool, cpu.value()); !s)
+        return s;
+    if (auto s = submitOneShot(impl_->ctx, q, pool,
+                               [&](VkCommandBuffer cmd) {
+                                   impl_->clearWeightMean(cmd);
+                                   impl_->ctx.barrierTransferToCompute(cmd);
+                               });
+        !s)
         return s;
     impl_->initialized = true;
     return {};
@@ -397,7 +481,8 @@ void VkNpgSession::beginFrame(uint32_t slot) noexcept {
     if (!impl_ || !impl_->framesInFlight)
         return;
     impl_->net.beginFrame(slot);
-    for (auto* p : {&impl_->prepare, &impl_->unpack, &impl_->kl})
+    for (auto* p : {&impl_->dispatch, &impl_->prepare, &impl_->unpack, &impl_->weightSums,
+                    &impl_->weightMean, &impl_->kl})
         p->beginFrame(slot);
 }
 InlineBindings VkNpgSession::inlineBindings(bool ema) const {
@@ -459,6 +544,9 @@ const NpgConfig& VkNpgSession::config() const {
 }
 BufferSlice VkNpgSession::outputGradientsBuffer() const {
     return impl_ ? impl_->gradients.slice() : BufferSlice{};
+}
+BufferSlice VkNpgSession::weightMeanBuffer() const {
+    return impl_ && impl_->meanState.valid() ? impl_->meanState.slice(0, 16) : BufferSlice{};
 }
 BufferSlice VkNpgSession::trainOutputsBuffer() const {
     return impl_ ? impl_->net.trainOutputsBuffer() : BufferSlice{};

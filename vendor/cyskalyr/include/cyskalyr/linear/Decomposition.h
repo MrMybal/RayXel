@@ -64,17 +64,18 @@ template <Real T> [[nodiscard]] constexpr TVec3<T> unitOrZero(const TVec3<T>& v,
 template <Real T>
 [[nodiscard]] constexpr TDecomposition<T> decomposeColumns(TVec3<T> c0, const TVec3<T>& c1, const TVec3<T>& c2,
                                                            const TVec3<T>& translation) noexcept {
-    // A mirror cannot be a rotation: it goes into the sign of the X scale.
-    const bool mirrored = T(0) > dot(c0, cross(c1, c2));
-    if (mirrored) {
-        c0 = -c0;
-    }
     const T length0 = length(c0);
     const T length1 = length(c1);
     const T length2 = length(c2);
-    const TVec3<T> u0 = unitOrZero(c0, length0);
+    TVec3<T> u0 = unitOrZero(c0, length0);
     const TVec3<T> u1 = unitOrZero(c1, length1);
     const TVec3<T> u2 = unitOrZero(c2, length2);
+    // A mirror cannot be a rotation: it goes into the sign of the X scale. Looked for on the unit
+    // axes: the determinant of the matrix is a product of three lengths, which may leave the range.
+    const bool mirrored = T(0) > dot(u0, cross(u1, u2));
+    if (mirrored) {
+        u0 = -u0;
+    }
     const T shear = (max)((max)(abs(dot(u0, u1)), abs(dot(u0, u2))), abs(dot(u1, u2)));
 
     // Below this sine, two unit vectors are treated as parallel.

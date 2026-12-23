@@ -13,6 +13,43 @@ public static const uint CYNKP_OUTPUT_DIM  = CYNKP_KPN_OUTPUT_DIM;
 public static const uint CYNKP_KERNEL_TAPS = CYNKP_KPN_KERNEL_TAPS;
 
 // ---------------------------------------------------------------------------
+// Invalid inputs (twins of the sanitize* functions of cynkp/core/math.hpp). The tests are made on
+// the bits: without SignedZeroInfNanPreserve a driver may assume that no value is NaN or Inf, and
+// max(NaN, 0) is not defined.
+// ---------------------------------------------------------------------------
+public bool cynkpIsFinite(float x)  { return (asuint(x) & 0x7f800000u) != 0x7f800000u; }
+public bool cynkpIsFinite(float2 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+public bool cynkpIsFinite(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+
+// [0, maxValue]; NaN and negative values = 0, +Inf = maxValue
+float cynkpSanitizePositive(float x, float maxValue) {
+    uint b = asuint(x);
+    if (b > 0x7f800000u) return 0.0; // NaN, or sign bit set
+    return (b > asuint(maxValue)) ? maxValue : x;
+}
+
+public float3 cynkpSanitizeRadiance(float3 c) {
+    return float3(cynkpSanitizePositive(c.x, CYNKP_MAX_RADIANCE),
+                  cynkpSanitizePositive(c.y, CYNKP_MAX_RADIANCE),
+                  cynkpSanitizePositive(c.z, CYNKP_MAX_RADIANCE));
+}
+
+public float cynkpSanitizeHitDistance(float d) { return cynkpSanitizePositive(d, CYNKP_MAX_DISTANCE); }
+
+public float cynkpSanitizeDepth(float d) {
+    if (asuint(d) == 0xff800000u) return -CYNKP_MAX_DISTANCE; // -Inf
+    return cynkpIsFinite(d) ? clamp(d, -CYNKP_MAX_DISTANCE, CYNKP_MAX_DISTANCE) : CYNKP_MAX_DISTANCE;
+}
+
+public float2 cynkpSanitizeMotion(float2 mv) { return cynkpIsFinite(mv) ? mv : float2(CYNKP_NO_MOTION_UV); }
+
+public float cynkpSanitizeReactive(float r) { return cynkpIsFinite(r) ? r : 1.0; }
+
+public float4 cynkpSanitizeNormalRough(float4 nr) {
+    return float4(cynkpIsFinite(nr.xyz) ? nr.xyz : float3(0.0, 0.0, 1.0), cynkpIsFinite(nr.w) ? nr.w : 1.0);
+}
+
+// ---------------------------------------------------------------------------
 // Color space & reversible Karis HDR tonemapping (exact parity with CPU)
 // ---------------------------------------------------------------------------
 public float cynkpLuminance(float3 rgb) {
@@ -20,7 +57,7 @@ public float cynkpLuminance(float3 rgb) {
 }
 
 public float3 cynkpKarisTonemap(float3 hdr) {
-    float3 c = max(hdr, float3(0.0, 0.0, 0.0));
+    float3 c = cynkpSanitizeRadiance(hdr); // +Inf would give Inf / Inf = NaN
     float l = max(0.0, cynkpLuminance(c));
     return c / (1.0 + l);
 }
@@ -230,6 +267,19 @@ public struct CynkpCameraParams {
     public float4 prevVpRow3;
 };
 
+// Same as cynkp::expectedPrevDepth: linear depth, seen from the previous camera, of the world point
+// that the current camera sees at `curUv` and `depth`
+public float cynkpExpectedPrevDepth(float2 curUv, float depth, CynkpCameraParams cam) {
+    float tanHalf = tan(0.5 * cam.posFov.w);
+    float ndcX = curUv.x * 2.0 - 1.0;
+    float ndcY = 1.0 - curUv.y * 2.0;
+    float3 ray = cam.fwdAspect.xyz +
+                 cam.rightNear.xyz * (ndcX * tanHalf * cam.fwdAspect.w) +
+                 cam.upFar.xyz * (ndcY * tanHalf);
+    float w = dot(cam.prevVpRow3, float4(cam.posFov.xyz + ray * depth, 1.0));
+    return (w > 1e-5 && cynkpIsFinite(w)) ? w : depth;
+}
+
 public float2 cynkpComputeVirtualSpecularMv(
     float2 curUv,
     float2 surfaceMv,
@@ -262,12 +312,15 @@ public float2 cynkpComputeVirtualSpecularMv(
     float clipX = dot(cam.prevVpRow0, vw);
     float clipY = dot(cam.prevVpRow1, vw);
     float clipW = dot(cam.prevVpRow3, vw);
-    if (clipW <= 1e-5) {
+    if (!(clipW > 1e-5)) {
         return surfaceMv;
     }
     float invW = 1.0 / clipW;
     float2 prevVirtualUv = float2(clipX * invW * 0.5 + 0.5, clipY * invW * 0.5 + 0.5);
     float2 virtualMv = prevVirtualUv - curUv;
+    if (!cynkpIsFinite(virtualMv)) {
+        return surfaceMv;
+    }
 
     float rough2 = clamp(roughness * roughness, 0.0, 1.0);
     float parallaxWeight = (1.0 - rough2) * clamp(ndotv * 1.5 + 0.25, 0.0, 1.0);

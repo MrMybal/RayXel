@@ -27,14 +27,13 @@ void csWavefrontIntersect(uint3 tid : SV_DispatchThreadID) {
     RayDesc ray;
     ray.Origin = st.rayOrigin;
     ray.Direction = st.rayDir;
-    bool probe = p.ndlRays != 0u && pathIdx >= p.ndlCount;
-    ray.TMin = (st.bounce == 0u && !probe) ? p.camera.originAndNear.w : 1e-4;
+    ray.TMin = st.rayTMin;
     ray.TMax = p.camera.forwardAndFar.w;
 
     RaytracingAccelerationStructure tlas =
         gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, tlasRay(ray, p.camera.originAndNear.xyz));
 
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {

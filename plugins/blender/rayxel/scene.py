@@ -135,8 +135,11 @@ def base_map(stream, mat, images):
         rgba = rgba.reshape(h,w,4)
         stride = max(1, math.ceil(max(w,h) / 2048))
         rgb = np.clip(rgba[::stride,::stride],0,1)
-        rgb[:,:,:3] = np.where(rgb[:,:,:3] <= .0031308, rgb[:,:,:3]*12.92,
-                              1.055*np.power(rgb[:,:,:3],1/2.4)-.055)
+        # Blender gives the pixels of 8-bit images as stored: already encoded, unless they hold linear data.
+        space = image.colorspace_settings
+        if image.is_float or space.is_data or space.name.startswith('Linear'):
+            rgb[:,:,:3] = np.where(rgb[:,:,:3] <= .0031308, rgb[:,:,:3]*12.92,
+                                  1.055*np.power(rgb[:,:,:3],1/2.4)-.055)
         stream.write(struct.pack('<IIII', 5, rgb.shape[1], rgb.shape[0], 1))
         stream.write(np.rint(rgb*255).astype('uint8').tobytes())
         images[key] = len(images)
@@ -202,7 +205,8 @@ def export(path, depsgraph):
             det = m.to_3x3().determinant()
             if abs(det) < 1e-18:
                 continue
-            key = (obj.as_pointer(), det < 0)
+            # The depsgraph reuses the address of obj from one instance to the next.
+            key = (obj.original.as_pointer(), obj.data.as_pointer(), det < 0)
             if key not in cache:
                 cache[key] = parts(stream, obj, next_mesh, det < 0)
                 next_mesh += len(cache[key])

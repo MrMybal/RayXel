@@ -9,6 +9,7 @@
 #include "cynnl/vk/headless_host.hpp"
 #include "cynnl/vk/network.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <vector>
@@ -148,12 +149,17 @@ Result<BakeResult> bakeGpu(const BakeConfig& cfg) {
     float initialLoss = 0.0f;
     BssrdfLossBreakdown lastBreakdown{};
 
-    // Chunk command submissions (e.g. 16 steps per command buffer) to keep GPU saturated!
-    const uint32_t chunkSteps = (cfg.logInterval > 0u) ? std::min(cfg.logInterval, 16u) : 16u;
+    // Several steps per command buffer keep the GPU busy. Their number follows the measured time: a fixed
+    // one would let a slow GPU, or a costly configuration, exceed the driver's time limit (2 s on Windows).
+    const uint32_t maxChunkSteps = (cfg.logInterval > 0u) ? std::min(cfg.logInterval, 16u) : 16u;
+    constexpr double kTargetSubmitSeconds = 0.25;
+    uint32_t chunkSteps = 1u; // step 0 also runs alone to capture the exact initialLoss
     uint32_t step = 0u;
     while (step < cfg.steps) {
-        // Always measure step 0 separately to capture exact initialLoss
-        const uint32_t runCount = (step == 0u) ? 1u : std::min(chunkSteps, cfg.steps - step);
+        // Submissions stop at log intervals so that every report is printed
+        const uint32_t toLog = (cfg.logInterval > 0u) ? cfg.logInterval - step % cfg.logInterval : cfg.steps;
+        const uint32_t runCount = std::min({chunkSteps, toLog, cfg.steps - step});
+        const auto tSubmit = std::chrono::steady_clock::now();
         Status recSt = Status::success();
         auto subSt = host.submitAndWait([&](VkCommandBuffer cmd) {
             for (uint32_t k = 0u; k < runCount; ++k) {
@@ -188,6 +194,10 @@ Result<BakeResult> bakeGpu(const BakeConfig& cfg) {
         });
         if (!subSt.ok()) return subSt;
         if (!recSt.ok()) return recSt;
+
+        const double submitSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tSubmit).count();
+        const double affordable = kTargetSubmitSeconds * runCount / std::max(submitSeconds, 1e-6);
+        chunkSteps = static_cast<uint32_t>(std::clamp(affordable, 1.0, static_cast<double>(maxChunkSteps)));
 
         step += runCount;
         if (step == 1u) {

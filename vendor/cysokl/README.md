@@ -11,7 +11,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.3.1</strong></a><br><sub>Source distribution</sub></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.5.0</strong></a><br><sub>Source distribution</sub></p>
     </td>
   </tr>
 </table>
@@ -23,8 +23,8 @@ portable types, CPU/SIMD detection, containers, identifiers, allocators and diag
 for games, plugins and tools. It has **zero mandatory third-party C++ dependencies**, builds
 as a static library by default, and supports shared linkage for process-wide state.
 
-> **0.3.0** adds growable strings, text parsing, paths and files, threads, mutexes and
-> clocks. Rebuild consumers when changing a 0.x minor version. Read the
+> **0.5.0** changes the layout of `HashMap` and `HashSet` entries.
+> Rebuild all modules that exchange these containers together. Read the
 > [version notes and compatibility limits](VERSION.md).
 
 ## Use CySokl
@@ -67,7 +67,7 @@ DLL/plugin boundaries. The [integration guide](docs/ConsumerHandoff.md) explains
 Build from source with CMake 3.24+, a C++20 compiler and a build tool such as Ninja.
 Python 3 is optional for the helper scripts. Windows needs Visual Studio C++ tools;
 Linux uses GCC or Clang. Presets also exist for AppleClang and Android NDK.
-The recorded 0.3.1 validation covers Windows x64, Linux x64 and Android arm64 (executed on a
+The recorded 0.5.0 validation covers Windows x64, Linux x64 and Android arm64 (executed on a
 Meta Quest 3); macOS and Windows ARM64 execution remain unvalidated.
 
 ```sh
@@ -83,7 +83,7 @@ The default C++ build downloads nothing.
 From your consumer project:
 
 ```cmake
-find_package(CySokl 0.3 CONFIG REQUIRED)
+find_package(CySokl 0.5 CONFIG REQUIRED)
 target_link_libraries(MyTarget PRIVATE CySokl::CySokl)
 ```
 

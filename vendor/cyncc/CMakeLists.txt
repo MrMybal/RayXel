@@ -71,6 +71,7 @@ add_library(cyncc_core STATIC
     src/core/optics.cpp
     src/core/density_estimator.cpp
     src/core/cpu_session.cpp
+    src/core/cache_file.cpp
     src/core/caustic_scene.cpp
 )
 add_library(cyncc::core ALIAS cyncc_core)
@@ -110,7 +111,9 @@ if(CYNCC_BUILD_TESTS)
         tests/cpu/main.cpp
         tests/cpu/test_optics.cpp
         tests/cpu/test_density_negative.cpp
+        tests/cpu/test_density_grid.cpp
         tests/cpu/test_caustic_cpu.cpp
+        tests/cpu/test_config_and_files.cpp
     )
     target_link_libraries(cyncc-tests-cpu PRIVATE cyncc::core doctest::doctest)
     cyncc_configure_target(cyncc-tests-cpu)

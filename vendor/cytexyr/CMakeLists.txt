@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CyTexyr VERSION 0.1.1 LANGUAGES C CXX)
+project(CyTexyr VERSION 0.1.2 LANGUAGES C CXX)
 
 if(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64EC" OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64EC")
     message(FATAL_ERROR "ARM64EC needs a separate CyTexyr ABI/dispatch implementation")
@@ -243,6 +243,13 @@ if(CYTEXYR_BUILD_TESTS)
     target_compile_definitions(cytexyr_trace_disabled PRIVATE CYTEXYR_TRACE=0)
     cytexyr_apply_strict_warnings(cytexyr_trace_disabled)
     add_test(NAME cytexyr_trace_disabled COMMAND cytexyr_trace_disabled)
+    # Without CYTEXYR_TRACE, the trace follows CYINSIGHTLIB_ENABLED (how a host build compiles us).
+    add_executable(cytexyr_trace_follows_insight tests/TraceDisabled.cpp)
+    target_compile_features(cytexyr_trace_follows_insight PRIVATE cxx_std_20)
+    target_include_directories(cytexyr_trace_follows_insight PRIVATE src)
+    target_compile_definitions(cytexyr_trace_follows_insight PRIVATE CYINSIGHTLIB_ENABLED=0)
+    cytexyr_apply_strict_warnings(cytexyr_trace_follows_insight)
+    add_test(NAME cytexyr_trace_follows_insight COMMAND cytexyr_trace_follows_insight)
 
     function(cytexyr_add_test test_name test_source)
         add_executable(${test_name} ${test_source})
@@ -259,6 +266,15 @@ if(CYTEXYR_BUILD_TESTS)
     cytexyr_add_test(cytexyr_mipmap_toksvig_regression tests/MipmapAndToksvigRegression.cpp)
     cytexyr_add_test(cytexyr_block_encode_quality_regression tests/BlockEncodeQualityRegression.cpp)
     cytexyr_add_test(cytexyr_streaming_svt_regression tests/StreamingAndSvtRegression.cpp)
+    # The SIMD backends must not share a kernel instance: read their objects' symbol tables.
+    if(CMAKE_NM)
+        add_test(NAME cytexyr_simd_linkage
+            COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM}
+                    "-DOBJECTS=$<JOIN:$<TARGET_OBJECTS:CyTexyrRuntime>,|>"
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/SimdLinkage.cmake)
+    else()
+        message(STATUS "CyTexyr: no nm tool (CMAKE_NM), cytexyr_simd_linkage is not built")
+    endif()
     if(CYTEXYR_TRACE)
         cytexyr_add_test(cytexyr_trace_integration tests/TraceIntegration.cpp)
         target_link_libraries(cytexyr_trace_integration PRIVATE CyInsightLib::CyInsightLib CyInsightLib::Trace)

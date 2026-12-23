@@ -12,6 +12,7 @@ struct CompositePC {
     uint height;
     float structureIntensity;
     float toneIntensity;
+    float exposureScale; // host radiance -> brightness of the models
 };
 
 [[vk::push_constant]]
@@ -19,7 +20,7 @@ ConstantBuffer<CompositePC> pc;
 
 [[vk::binding(0, 0)]] StructuredBuffer<float4>                gBaseColorHDR;
 [[vk::binding(1, 0)]] StructuredBuffer<float4>                gAlbedoRoughness;
-[[vk::binding(2, 0)]] StructuredBuffer<Cy3dgneResidualPacket> gStabilizedResiduals;
+[[vk::binding(2, 0)]] StructuredBuffer<Cy3dgnePackedResidual> gStabilizedResiduals;
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4>              gOutputHDR;
 
 [shader("compute")]
@@ -33,7 +34,8 @@ public void mainCompositeEnhanced(uint3 tid : SV_DispatchThreadID) {
     gOutputHDR[idx] = cy3dgneComposeEnhancedPixel(
         gBaseColorHDR[idx],
         gAlbedoRoughness[idx],
-        gStabilizedResiduals[idx],
+        cy3dgneUnpackResidual(gStabilizedResiduals[idx]),
         pc.structureIntensity,
-        pc.toneIntensity);
+        pc.toneIntensity,
+        pc.exposureScale);
 }

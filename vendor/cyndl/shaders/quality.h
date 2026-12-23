@@ -3,6 +3,9 @@
 #ifdef __cplusplus
 using std::exp2;
 using std::log2;
+inline uint asuint(float v) {
+    return std::bit_cast<uint>(v);
+}
 #else
 struct QualitySurface {
     GBuffer g;
@@ -27,6 +30,50 @@ struct ReflectionGuide {
     float hitDistance, confidence;
 };
 #endif
+// Whether two points of a surface are the same seen from here, d apart. A pixel
+// of a floor seen at a low angle covers metres of it along the view, so within
+// the plane that direction does not count.
+bool qSamePlace(float3 d, float3 normal, float3 view, float tolerance) {
+    float3 side = d - view * dot(d, view);
+    return abs(dot(d, normal)) < tolerance && dot(side, side) < tolerance * tolerance;
+}
+// Storage of the history. A half float is rounded to the nearest here: a GPU may
+// round its own conversion down, and what accumulates would darken.
+uint qHalf(float v) {
+    v = min(max(v, 0.f), 65504.f);
+    return v < 6.1035156e-5f ? uint(v * 16777216.f + .5f) : ((asuint(v) + 0x1000u) >> 13) - 0x1c000u;
+}
+uint qHalves(float a, float b) {
+    return qHalf(a) | (qHalf(b) << 16);
+}
+// The half float to keep of v, that blends `now` into `last`. The last steps of a
+// blend are smaller than the rounding, and would leave it short of its target.
+uint qSettled(float v, float last, float now) {
+    uint h = qHalf(v), from = qHalf(last), to = qHalf(now);
+    if (h != from || from == to)
+        return h;
+    return to > from ? h + 1u : h - 1u;
+}
+// A unit vector unfolded from an octahedron. Never has all its bits set.
+uint qPackUnit(float3 v) {
+    float s = 1.f / (abs(v.x) + abs(v.y) + abs(v.z));
+    float x = v.x * s, y = v.y * s;
+    if (v.z < 0.f) {
+        float a = (1.f - abs(y)) * (x >= 0.f ? 1.f : -1.f);
+        y = (1.f - abs(x)) * (y >= 0.f ? 1.f : -1.f);
+        x = a;
+    }
+    return uint(x * 32767.f + 32767.5f) | (uint(y * 32767.f + 32767.5f) << 16);
+}
+float3 qUnpackUnit(uint v) {
+    float x = (float(v & 65535u) - 32767.f) / 32767.f, y = (float(v >> 16) - 32767.f) / 32767.f;
+    float z = 1.f - abs(x) - abs(y), t = max(-z, 0.f);
+    return normalize(float3(x >= 0.f ? x - t : x + t, y >= 0.f ? y - t : y + t, z));
+}
+// Material and instance. The numbers of a scene are small, and stay distinct.
+uint qSurfaceIds(uint material, uint instance) {
+    return ((material ^ (material >> 16)) & 65535u) | ((instance ^ (instance >> 16)) << 16);
+}
 float3 qFresnel(QualitySurface s) {
     float a = 1.f - saturate(dot(s.g.normal, s.g.view));
     return s.f0 + (rgb(1.f) - s.f0) * (a * a * a * a * a);
@@ -88,13 +135,15 @@ Radiance qLabels(QualitySurface a, Radiance light, bool logged) {
     if (a.g.depth<=0) r.diffuse=r.specular=r.transmitted=rgb(-1.f);
     return r;
 }
-float qGradient(float pred,float target,bool logged) {
+float qGradient(float pred,float target,bool logged,bool raw) {
     if (target<0.f) return 0.f;
-    if (!logged) return 2.f*(pred-target)/(pred*pred+.08f);
     // d/dz [z*ln2 + (1+y)*2^-z], where z=log2(1+p). With noisy labels
     // the optimum is the arithmetic mean of y rather than its geometric mean.
     // Limit only the gradient ratio for rare outliers, never the saved HDR.
-    return .69314718f*(1.f-exp2(min(6.f,target-pred)));
+    float g = logged ? .69314718f*(1.f-exp2(min(6.f,target-pred))) : 2.f*(pred-target)/(pred*pred+.08f);
+    // The network multiplies by the Softplus slope 1-exp(-pred). Cancel it down
+    // to a black floor, so a prediction that fell too low can still come back.
+    return raw ? g/max(1e-4f,1.f-exp(-pred)) : g;
 }
 Radiance qModulate(QualitySurface s, Radiance a) {
     Radiance r = {s.kd * a.diffuse, qDivisor(qFresnel(s)) * a.specular, s.kt * a.transmitted};

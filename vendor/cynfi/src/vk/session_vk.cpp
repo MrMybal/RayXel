@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace cynfi::vk {
@@ -49,23 +50,28 @@ struct HybridFusePC {
     uint32_t pad0;
 };
 struct FbGatePC { uint32_t width, height, enableGate, pad0; };
-struct FbErrPC { uint32_t width, height; };
+struct FbErrPC { uint32_t width, height; float safeFlowPx; uint32_t pad0; };
 struct ClearPC { uint32_t pixelCount; };
 struct WarpSplatPC {
     uint32_t width, height, hasDepth, isExtrap, isStream1, hasPrevMv;
     float fraction;
     uint32_t pad0;
 };
-struct GatherPC { uint32_t width, height; };
+struct GatherPC {
+    uint32_t width, height, hasDepth, isExtrap, hasPrevMv;
+    float fraction, depthOcclusionEps;
+    uint32_t pad0;
+};
 // neural_blend_common.slang BlendPC (Analytical / FP16 / DP4a / CoopVec)
 struct BlendPC {
     uint32_t width, height, isExtrap, networkId;
-    float tOrDt, depthOcclusionEps, extrapMaxSafeFlowPx;
-    uint32_t pad0;
+    float tOrDt, depthOcclusionEps;
+    uint32_t maxUnsafePixels, pad0;
 };
 struct BlendCoopMatPC {
     uint32_t width, height, isExtrap, numLayers, hiddenWidth;
-    float tOrDt, depthOcclusionEps, extrapMaxSafeFlowPx;
+    float tOrDt, depthOcclusionEps;
+    uint32_t maxUnsafePixels;
     float leakyAlpha, softplusBeta, safeExpMaxLog;
     uint32_t pad0;
 };
@@ -73,30 +79,32 @@ struct UiCompositePC { uint32_t width, height, premultiplied, pad0; };
 struct TrainNfiPC {
     uint32_t width, height, isExtrap;
     float tOrDt, depthOcclusionEps, charbonnierEps, spatialGradWeight, disoccBoost, shadowReflBoost;
-    uint32_t pad0;
+    float exposureScale; // <= 0: the scale the last recordPrepareFlow measured
 };
 struct SceneCutGpuStruct {
     float meanLuma0, meanLuma1, meanLumaDiff, rawLumaSad, warpedLumaSad, mvDivergence, maxFlowMagPx;
     uint32_t isSceneCut;
+    float exposureScale;
+    uint32_t unsafeFlowPixels;
 };
 // Push-constant blocks mirror the shader structs field by field (std430-like scalar packing,
 // all members are 4-byte): a size mismatch means a field was added on one side only.
-static_assert(sizeof(SceneCutGpuStruct) == 32);
+static_assert(sizeof(SceneCutGpuStruct) == 40);                  // cynfi.slang CynfiSceneCutGpuResult
 static_assert(sizeof(Down4PC) == 16 && sizeof(Down2PC) == 16);   // luma_pyramid.slang
 static_assert(sizeof(SceneCutPC) == 48);                         // luma_pyramid.slang
 static_assert(sizeof(RefineLevelPC) == 48);                      // hybrid_flow.slang
 static_assert(sizeof(HybridFusePC) == 40);                       // hybrid_flow.slang
-static_assert(sizeof(FbGatePC) == 16 && sizeof(FbErrPC) == 8);   // hybrid_flow.slang
-static_assert(sizeof(ClearPC) == 4 && sizeof(GatherPC) == 8);    // warp_z.slang
+static_assert(sizeof(FbGatePC) == 16 && sizeof(FbErrPC) == 16);  // hybrid_flow.slang
+static_assert(sizeof(ClearPC) == 4 && sizeof(GatherPC) == 32);   // warp_z.slang
 static_assert(sizeof(WarpSplatPC) == 32);                        // warp_z.slang
 static_assert(sizeof(BlendPC) == 32);                            // neural_blend_common.slang
 static_assert(sizeof(BlendCoopMatPC) == 48);                     // neural_blend_coopmat.slang
 static_assert(sizeof(UiCompositePC) == 16);                      // ui_composite.slang
-static_assert(sizeof(TrainNfiPC) == 40);
-constexpr uint32_t kTrainCtxFloats = 44u; // nfi_train_kernels.slang kCtxFloats                         // nfi_train_kernels.slang
+static_assert(sizeof(TrainNfiPC) == 40);                         // nfi_train_kernels.slang
+constexpr uint32_t kTrainCtxFloats = 44u; // nfi_train_kernels.slang kCtxFloats
 
-// Largest number of storage buffers one CyNFI kernel binds (DP4a blend: 7 frame + 1 desc + 7 network).
-constexpr uint32_t kMaxKernelBuffers = 15u;
+// Largest number of storage buffers one CyNFI kernel binds (warp gather: 13 inputs + 3 outputs).
+constexpr uint32_t kMaxKernelBuffers = 16u;
 
 Result<ComputeKernel> makeKernel(const VkContext& ctx,
                                  std::span<const uint32_t> spv,
@@ -191,6 +199,9 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
     const IShaderBinarySource* shaderSource = nullptr;
     bool deterministicTraining = false;
     bool weightsFrozen = false;
+    bool exposureMeasured = false; // a recordPrepareFlow wrote sceneCutBuf
+    uint64_t pyrId0 = 0, pyrId1 = 0; // VkFrameInputs::frameId0/1 of luma0_* / luma1_*, 0 = unknown
+    uint32_t pyramidBuilds = 0;
 
     // SPIR-V of one of CyNFI's programs: the host's source first, then the embedded copy.
     std::span<const uint32_t> program(const char* name) const {
@@ -206,7 +217,7 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
     // Kernels (bindings via push descriptors when enabled, otherwise the DescriptorArena)
     ComputeKernel kLumaDown4, kLumaDown2, kSceneCut;
     ComputeKernel kFlowRefine, kFlowFuse, kFlowFbGate, kFlowFbErr;
-    ComputeKernel kWarpClear, kWarpSplat, kWarpSplatIndex, kWarpResolve, kWarpGather;
+    ComputeKernel kWarpClear, kWarpSplat, kWarpSplatIndex, kWarpGather;
     ComputeKernel kBlendAnalytical, kUiComposite;
     ComputeKernel kTrainExtract, kTrainRecon, kTrainGrad;
 
@@ -215,23 +226,31 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
 
     // Intermediate VRAM buffers
     GpuBuffer dummyBuf;
-    GpuBuffer luma0_4, luma0_8, luma0_16;
+    GpuBuffer luma0_4, luma0_8, luma0_16; // I0 and I1 of the pair: swapped when the old I1 is the new I0
     GpuBuffer luma1_4, luma1_8, luma1_16;
     GpuBuffer sceneCutBuf;
 
     GpuBuffer f01_16, f01_8, f01_4;
     GpuBuffer f10_16, f10_8, f10_4;
-    GpuBuffer rawFlow01, rawFlow10;
     GpuBuffer flow01, flow10;
     GpuBuffer photoW0, photoW1;
     GpuBuffer fbErr0, fbErr1;
 
-    GpuBuffer zKey0, zKey1;
     GpuBuffer winIdx0, winIdx1; // unique splat winner (source pixel index) per target pixel
-    GpuBuffer win0, win1;
-    GpuBuffer winPw0, winPw1;
     GpuBuffer warp0, warp1;
     GpuBuffer warpAux;
+    // The warped colours are the largest working buffers and are only live from the gather to the blend.
+    // Before that they lend their memory to the flow recordPrepareFlow hands to its consistency gate
+    // (rawFlow), then to the splat keys (zKey), dead once the winners are known. The winners cannot
+    // move in too: the gather reads them while it writes the colours (interleaved with the colours, they
+    // make the splat atomics 1.5x slower).
+    BufferSlice rawFlow01() const noexcept { return pixelSlice(warp0, sizeof(Float2)); }
+    BufferSlice rawFlow10() const noexcept { return pixelSlice(warp1, sizeof(Float2)); }
+    BufferSlice zKey0() const noexcept { return pixelSlice(warp0, sizeof(uint32_t)); }
+    BufferSlice zKey1() const noexcept { return pixelSlice(warp1, sizeof(uint32_t)); }
+    BufferSlice pixelSlice(const GpuBuffer& b, VkDeviceSize elemBytes) const noexcept {
+        return b.slice(0, static_cast<VkDeviceSize>(width) * height * elemBytes);
+    }
 
     // Training scratch buffers (allocated only when enableTraining == true).
     // The logits live in VkNetwork::trainOutputsBuffer() (split training API).
@@ -240,6 +259,16 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
     GpuBuffer trainCtxBuf;   // 44 floats per pixel, see nfi_train_kernels.slang storeContext
     GpuBuffer trainOutGradBuf;
     GpuBuffer trainLossU32Buf;
+
+    // A recording that fails is discarded by the host, and its pyramids with it: forget their IDs
+    // unless the function reaches its end.
+    struct FrameIdGuard {
+        Impl& impl;
+        bool recorded = false;
+        ~FrameIdGuard() {
+            if (!recorded) impl.pyrId0 = impl.pyrId1 = 0u;
+        }
+    };
 
     NetSlot& slot(bool isExtrap) noexcept { return isExtrap ? extrap : interp; }
     const NetSlot& slot(bool isExtrap) const noexcept { return isExtrap ? extrap : interp; }
@@ -250,12 +279,15 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
 
     // A caller slice must cover width*height elements and respect the storage-buffer offset
     // alignment (a short slice would be read/written out of bounds by the kernels).
-    Status checkSlice(BufferSlice s, VkDeviceSize elemBytes, bool required, const char* what) const {
+    // elements: number of elements the buffer must hold, 0 = one per session pixel.
+    Status checkSlice(BufferSlice s, VkDeviceSize elemBytes, bool required, const char* what,
+                      uint64_t elements = 0) const {
         if (!s.valid()) {
             if (!required) return Status::success();
             return Status::error(StatusCode::InvalidArgument, std::string(what) + " is required");
         }
-        const VkDeviceSize need = static_cast<VkDeviceSize>(width) * height * elemBytes;
+        if (elements == 0u) elements = static_cast<uint64_t>(width) * height;
+        const VkDeviceSize need = elements * elemBytes;
         if (s.size < need) {
             return Status::error(StatusCode::InvalidArgument,
                                  std::string(what) + " is smaller than width * height elements");
@@ -356,7 +388,9 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
 
         // A program the host did not provide (CYNFI_EMBED_SPIRV=OFF) disables its path.
         s.dp4aEligible = s.compat.dp4a.supported && !program("blend_inline_dp4a").empty();
-        s.coopVecEligible = s.compat.coopVec.supported && !program("blend_inline_coopvec").empty();
+        // The CoopVec kernel calls the MLP directly (32 inputs, no encoder): identity encoding only.
+        s.coopVecEligible = s.compat.coopVec.supported && !program("blend_inline_coopvec").empty() &&
+                            s.net->config().encoding.type == cynnl::EncodingType::Identity;
         // CyNFI's own subgroup CoopMat kernel: 16x16x16 FP16 accumulator, groupshared sized for width <= 64.
         if (program("blend_inline_coopmat").empty()) {
             s.coopMatReason = "the CoopMat blend program is not available (CYNFI_EMBED_SPIRV=OFF)";
@@ -384,8 +418,7 @@ struct VkNfiSession::Impl : cynnl::HostAllocated {
             if (k.ok()) s.blendDp4a = std::move(k.value());
             else s.dp4aEligible = false;
         } else if (b == Backend::GpuCoopVec && s.coopVecEligible && !s.blendCoopVec.valid()) {
-            // Always specialized: CyNNL's CoopVec evaluator has 16 width variants.
-            const std::array<uint32_t, 2> specCoopVec{hw, kNfiOutputDim};
+            const std::array<uint32_t, 1> specCoopVec{hw};
             auto k = makeKernel(ctx, program("blend_inline_coopvec"), "blend_inline_coopvec", "mainBlendInlineCoopVec", 14,
                                 sizeof(BlendPC), specCoopVec);
             if (k.ok()) s.blendCoopVec = std::move(k.value());
@@ -536,9 +569,10 @@ Result<VkNfiSession> VkNfiSession::create(const VkContext& ctx, const VkNfiSessi
                              std::string("VkNfiSession: CPU backend ") + backendName(info.backend) + " is not a GPU backend");
     }
     const auto& caps = ctx.capabilities();
-    // Training loss and the extrapolation guardrail (mainFlowFbErr) reduce with subgroup arithmetic.
-    if (!caps.supportsSubgroupArithmetic) {
-        return Status::error(StatusCode::Unsupported, "VkNfiSession needs subgroup arithmetic in compute shaders");
+    // The training loss reduces with subgroup arithmetic.
+    if (info.enableTraining && !caps.supportsSubgroupArithmetic) {
+        return Status::error(StatusCode::Unsupported,
+                             "VkNfiSession: training needs subgroup arithmetic in compute shaders");
     }
 
     std::unique_ptr<Impl> impl(new Impl()); // Impl's operator new: CyNNL's host allocator
@@ -581,22 +615,21 @@ Result<VkNfiSession> VkNfiSession::create(const VkContext& ctx, const VkNfiSessi
     if (auto st = mk(impl->kLumaDown4, "luma_down4", "mainLumaDown4", 2, sizeof(Down4PC)); chk(st)) return st;
     if (auto st = mk(impl->kLumaDown2, "luma_down2", "mainLumaDown2", 2, sizeof(Down2PC)); chk(st)) return st;
     if (auto st = mk(impl->kSceneCut, "scene_cut_stats", "mainSceneCutStats", 5, sizeof(SceneCutPC)); chk(st)) return st;
-    if (auto st = mk(impl->kFlowRefine, "flow_refine_level", "mainRefineFlowLevel", 5, sizeof(RefineLevelPC)); chk(st)) return st;
-    if (auto st = mk(impl->kFlowFuse, "flow_hybrid_fuse", "mainHybridFlowFuse", 8, sizeof(HybridFusePC)); chk(st)) return st;
+    if (auto st = mk(impl->kFlowRefine, "flow_refine_level", "mainRefineFlowLevel", 6, sizeof(RefineLevelPC)); chk(st)) return st;
+    if (auto st = mk(impl->kFlowFuse, "flow_hybrid_fuse", "mainHybridFlowFuse", 9, sizeof(HybridFusePC)); chk(st)) return st;
     if (auto st = mk(impl->kFlowFbGate, "flow_fb_gate", "mainFlowFbGate", 8, sizeof(FbGatePC)); chk(st)) return st;
     if (auto st = mk(impl->kFlowFbErr, "flow_fb_err", "mainFlowFbErr", 5, sizeof(FbErrPC)); chk(st)) return st;
     if (auto st = mk(impl->kWarpClear, "warp_clear", "mainWarpClear", 4, sizeof(ClearPC)); chk(st)) return st;
-    if (auto st = mk(impl->kWarpSplat, "warp_splat_key", "mainWarpSplatKey", 10, sizeof(WarpSplatPC)); chk(st)) return st;
-    if (auto st = mk(impl->kWarpSplatIndex, "warp_splat_index", "mainWarpSplatIndex", 10, sizeof(WarpSplatPC)); chk(st)) return st;
-    if (auto st = mk(impl->kWarpResolve, "warp_resolve_win", "mainWarpResolveWin", 10, sizeof(WarpSplatPC)); chk(st)) return st;
-    if (auto st = mk(impl->kWarpGather, "warp_gather", "mainWarpGather", 11, sizeof(GatherPC)); chk(st)) return st;
+    if (auto st = mk(impl->kWarpSplat, "warp_splat_key", "mainWarpSplatKey", 7, sizeof(WarpSplatPC)); chk(st)) return st;
+    if (auto st = mk(impl->kWarpSplatIndex, "warp_splat_index", "mainWarpSplatIndex", 7, sizeof(WarpSplatPC)); chk(st)) return st;
+    if (auto st = mk(impl->kWarpGather, "warp_gather", "mainWarpGather", 16, sizeof(GatherPC)); chk(st)) return st;
     if (auto st = mk(impl->kBlendAnalytical, "blend_analytical", "mainBlendAnalytical", 7, sizeof(BlendPC)); chk(st)) return st;
     if (auto st = mk(impl->kUiComposite, "ui_composite", "mainCompositeUi", 2, sizeof(UiCompositePC)); chk(st)) return st;
 
     if (impl->enableTraining) {
-        if (auto st = mk(impl->kTrainExtract, "train_extract_features", "mainExtractTrainFeatures", 10, sizeof(TrainNfiPC)); chk(st)) return st;
-        if (auto st = mk(impl->kTrainRecon, "train_reconstruct", "mainReconstructFromLogits", 10, sizeof(TrainNfiPC)); chk(st)) return st;
-        if (auto st = mk(impl->kTrainGrad, "train_output_grad", "mainComputeNfiOutputGrad", 10, sizeof(TrainNfiPC)); chk(st)) return st;
+        if (auto st = mk(impl->kTrainExtract, "train_extract_features", "mainExtractTrainFeatures", 11, sizeof(TrainNfiPC)); chk(st)) return st;
+        if (auto st = mk(impl->kTrainRecon, "train_reconstruct", "mainReconstructFromLogits", 11, sizeof(TrainNfiPC)); chk(st)) return st;
+        if (auto st = mk(impl->kTrainGrad, "train_output_grad", "mainComputeNfiOutputGrad", 11, sizeof(TrainNfiPC)); chk(st)) return st;
     }
 
     // Allocate device-local working buffers
@@ -634,8 +667,6 @@ Result<VkNfiSession> VkNfiSession::create(const VkContext& ctx, const VkNfiSessi
     if (auto st = allocDev(impl->f10_8, N8 * sizeof(Float2)); chk(st)) return st;
     if (auto st = allocDev(impl->f10_4, N4 * sizeof(Float2)); chk(st)) return st;
 
-    if (auto st = allocDev(impl->rawFlow01, N * sizeof(Float2)); chk(st)) return st;
-    if (auto st = allocDev(impl->rawFlow10, N * sizeof(Float2)); chk(st)) return st;
     if (auto st = allocDev(impl->flow01, N * sizeof(Float2)); chk(st)) return st;
     if (auto st = allocDev(impl->flow10, N * sizeof(Float2)); chk(st)) return st;
     if (auto st = allocDev(impl->photoW0, N * sizeof(float)); chk(st)) return st;
@@ -643,14 +674,8 @@ Result<VkNfiSession> VkNfiSession::create(const VkContext& ctx, const VkNfiSessi
     if (auto st = allocDev(impl->fbErr0, N * sizeof(float)); chk(st)) return st;
     if (auto st = allocDev(impl->fbErr1, N * sizeof(float)); chk(st)) return st;
 
-    if (auto st = allocDev(impl->zKey0, N * sizeof(uint32_t)); chk(st)) return st;
-    if (auto st = allocDev(impl->zKey1, N * sizeof(uint32_t)); chk(st)) return st;
     if (auto st = allocDev(impl->winIdx0, N * sizeof(uint32_t)); chk(st)) return st;
     if (auto st = allocDev(impl->winIdx1, N * sizeof(uint32_t)); chk(st)) return st;
-    if (auto st = allocDev(impl->win0, N * sizeof(Float4)); chk(st)) return st;
-    if (auto st = allocDev(impl->win1, N * sizeof(Float4)); chk(st)) return st;
-    if (auto st = allocDev(impl->winPw0, N * sizeof(float)); chk(st)) return st;
-    if (auto st = allocDev(impl->winPw1, N * sizeof(float)); chk(st)) return st;
     if (auto st = allocDev(impl->warp0, N * sizeof(Float4)); chk(st)) return st;
     if (auto st = allocDev(impl->warp1, N * sizeof(Float4)); chk(st)) return st;
     if (auto st = allocDev(impl->warpAux, N * sizeof(WarpAuxPixel)); chk(st)) return st;
@@ -694,7 +719,9 @@ Status VkNfiSession::recordUploadNetwork(VkCommandBuffer cmd, NfiNetworkSlot slo
 
 Status VkNfiSession::recordDownloadNetwork(VkCommandBuffer cmd, NfiNetworkSlot slot, BufferSlice staging) const {
     const auto& s = impl_->slot(isExtrapSlot(slot));
-    if (!s.net.has_value()) return Status::error(StatusCode::InvalidArgument, "recordDownloadNetwork: no GPU network in this slot");
+    if (!s.net.has_value() || !s.hasWeights) {
+        return Status::error(StatusCode::InvalidArgument, "recordDownloadNetwork: upload a network to this slot first");
+    }
     return s.net->recordDownloadToCpu(cmd, staging);
 }
 
@@ -834,6 +861,7 @@ Status VkNfiSession::recordPrepareFlow(VkCommandBuffer cmd,
     auto& I = *impl_;
     const auto& ctx = I.ctx;
     const uint32_t W = I.width, H = I.height;
+    Impl::FrameIdGuard ids{I};
     if (auto st = I.checkFrameInputs(inputs); !st.ok()) {
         return Status::error(st.code, "recordPrepareFlow: " + st.message);
     }
@@ -850,15 +878,45 @@ Status VkNfiSession::recordPrepareFlow(VkCommandBuffer cmd,
         return I.run(I.kLumaDown2, cmd, bufs, Down2PC{sw, sh, dw, dh}, divUp(dw, 16u), divUp(dh, 16u));
     };
 
-    if (auto st = down4(inputs.color0, I.luma0_4.slice()); !st.ok()) return st;
-    if (auto st = down4(inputs.color1, I.luma1_4.slice()); !st.ok()) return st;
-    ctx.barrierComputeToCompute(cmd);
-    if (auto st = down2(I.luma0_4.slice(), I.luma0_8.slice(), I.w4, I.h4, I.w8, I.h8); !st.ok()) return st;
-    if (auto st = down2(I.luma1_4.slice(), I.luma1_8.slice(), I.w4, I.h4, I.w8, I.h8); !st.ok()) return st;
-    ctx.barrierComputeToCompute(cmd);
-    if (auto st = down2(I.luma0_8.slice(), I.luma0_16.slice(), I.w8, I.h8, I.w16, I.h16); !st.ok()) return st;
-    if (auto st = down2(I.luma1_8.slice(), I.luma1_16.slice(), I.w8, I.h8, I.w16, I.h16); !st.ok()) return st;
-    ctx.barrierComputeToCompute(cmd);
+    // Streaming reuse, same rule as CpuNfiSession: a pyramid is kept when the host gives the same
+    // non-zero frame ID (I1 of the previous pair becomes I0 of this one). The barrier that ends every
+    // recording orders these writes after the previous frames' reads.
+    const uint64_t id0 = inputs.frameId0;
+    const uint64_t id1 = inputs.frameId1;
+    if (id0 != 0u && id0 == I.pyrId1 && id0 != I.pyrId0) {
+        std::swap(I.luma0_4, I.luma1_4);
+        std::swap(I.luma0_8, I.luma1_8);
+        std::swap(I.luma0_16, I.luma1_16);
+        std::swap(I.pyrId0, I.pyrId1);
+    }
+    const bool build0 = (id0 == 0u || id0 != I.pyrId0);
+    const bool build1 = (id1 == 0u || id1 != I.pyrId1 || id1 == id0);
+    if (build0 || build1) {
+        if (build0) {
+            if (auto st = down4(inputs.color0, I.luma0_4.slice()); !st.ok()) return st;
+        }
+        if (build1) {
+            if (auto st = down4(inputs.color1, I.luma1_4.slice()); !st.ok()) return st;
+        }
+        ctx.barrierComputeToCompute(cmd);
+        if (build0) {
+            if (auto st = down2(I.luma0_4.slice(), I.luma0_8.slice(), I.w4, I.h4, I.w8, I.h8); !st.ok()) return st;
+        }
+        if (build1) {
+            if (auto st = down2(I.luma1_4.slice(), I.luma1_8.slice(), I.w4, I.h4, I.w8, I.h8); !st.ok()) return st;
+        }
+        ctx.barrierComputeToCompute(cmd);
+        if (build0) {
+            if (auto st = down2(I.luma0_8.slice(), I.luma0_16.slice(), I.w8, I.h8, I.w16, I.h16); !st.ok()) return st;
+        }
+        if (build1) {
+            if (auto st = down2(I.luma1_8.slice(), I.luma1_16.slice(), I.w8, I.h8, I.w16, I.h16); !st.ok()) return st;
+        }
+        ctx.barrierComputeToCompute(cmd);
+        I.pyramidBuilds += (build0 ? 1u : 0u) + (build1 ? 1u : 0u);
+    }
+    I.pyrId0 = id0;
+    I.pyrId1 = (id1 != id0) ? id1 : 0u;
 
     // 1B: SceneCutDetector (single 64-thread reduction workgroup)
     {
@@ -876,19 +934,22 @@ Status VkNfiSession::recordPrepareFlow(VkCommandBuffer cmd,
             sc.mvDivergenceThresh, sc.mvConsistencyEpsPx, sc.maxSafeMvPx
         };
         if (auto st = I.run(I.kSceneCut, cmd, bufs, pc, 1u, 1u); !st.ok()) return st;
+        I.exposureMeasured = true;
     }
+    ctx.barrierComputeToCompute(cmd); // the flow kernels read exposureScale
 
     // 2A: Coarse-to-Fine Photometric Optical Flow (1/16 -> 1/8 -> 1/4)
     const bool hasMv01 = inputs.mv0To1.valid();
     const bool hasMv10 = inputs.mv1To0.valid();
     const auto& ofCfg = I.cfg.opticalFlow;
-    const bool runPhoto = ofCfg.enablePhotometricRefinement || (!hasMv01 || !hasMv10);
+    const bool refineMv = refinesEngineMotionVectors(ofCfg, hasMv01, hasMv10);
+    const bool runPhoto = refineMv || !hasMv01 || !hasMv10;
 
     if (runPhoto) {
         auto refine = [&](BufferSlice srcL, BufferSlice dstL, uint32_t w, uint32_t h,
                           BufferSlice prevF, uint32_t pw, uint32_t ph, bool hasPrev,
                           BufferSlice geomMv, bool hasGeom, float levelScale, BufferSlice outF) {
-            const std::array<BufferSlice, 5> bufs = {srcL, dstL, prevF, geomMv, outF};
+            const std::array<BufferSlice, 6> bufs = {srcL, dstL, prevF, geomMv, outF, I.sceneCutBuf.slice()};
             const RefineLevelPC pc{
                 w, h, pw, ph, W, H,
                 hasPrev ? 1u : 0u, hasGeom ? 1u : 0u,
@@ -921,33 +982,33 @@ Status VkNfiSession::recordPrepareFlow(VkCommandBuffer cmd,
     const bool hasDepth = inputs.depth0.valid() && inputs.depth1.valid();
     auto fuse = [&](BufferSlice colSrc, BufferSlice colDst, BufferSlice zSrc, BufferSlice zDst,
                     BufferSlice geomMv, bool hasGeom, BufferSlice pyr4, BufferSlice outF, BufferSlice outPw) {
-        const std::array<BufferSlice, 8> bufs = {
+        const std::array<BufferSlice, 9> bufs = {
             colSrc, colDst, I.safeSlice(zSrc), I.safeSlice(zDst),
-            I.safeSlice(geomMv), pyr4, outF, outPw
+            I.safeSlice(geomMv), pyr4, outF, outPw, I.sceneCutBuf.slice()
         };
         const HybridFusePC pc{
             W, H, I.w4, I.h4,
             hasGeom ? 1u : 0u, hasDepth ? 1u : 0u,
-            ofCfg.enablePhotometricRefinement ? 1u : 0u,
+            refineMv ? 1u : 0u,
             ofCfg.photoMargin, ofCfg.maxFlowPx, 0u
         };
         return I.run(I.kFlowFuse, cmd, bufs, pc, divUp(W, 16u), divUp(H, 16u));
     };
     if (auto st = fuse(inputs.color0, inputs.color1, inputs.depth0, inputs.depth1,
-                       inputs.mv0To1, hasMv01, I.f01_4.slice(), I.rawFlow01.slice(), I.photoW0.slice()); !st.ok()) return st;
+                       inputs.mv0To1, hasMv01, I.f01_4.slice(), I.rawFlow01(), I.photoW0.slice()); !st.ok()) return st;
     if (auto st = fuse(inputs.color1, inputs.color0, inputs.depth1, inputs.depth0,
-                       inputs.mv1To0, hasMv10, I.f10_4.slice(), I.rawFlow10.slice(), I.photoW1.slice()); !st.ok()) return st;
+                       inputs.mv1To0, hasMv10, I.f10_4.slice(), I.rawFlow10(), I.photoW1.slice()); !st.ok()) return st;
     ctx.barrierComputeToCompute(cmd);
 
     // 2C: Bidirectional Consistency Gate
     {
         const std::array<BufferSlice, 8> bufs = {
-            I.rawFlow01.slice(), I.rawFlow10.slice(),
+            I.rawFlow01(), I.rawFlow10(),
             I.safeSlice(inputs.mv0To1), I.safeSlice(inputs.mv1To0),
             I.photoW0.slice(), I.photoW1.slice(),
             I.flow01.slice(), I.flow10.slice()
         };
-        const FbGatePC pc{W, H, (hasMv01 && hasMv10 && ofCfg.enablePhotometricRefinement) ? 1u : 0u, 0u};
+        const FbGatePC pc{W, H, (hasMv01 && hasMv10 && refineMv) ? 1u : 0u, 0u};
         if (auto st = I.run(I.kFlowFbGate, cmd, bufs, pc, divUp(W, 16u), divUp(H, 16u)); !st.ok()) return st;
     }
     ctx.barrierComputeToCompute(cmd);
@@ -956,13 +1017,15 @@ Status VkNfiSession::recordPrepareFlow(VkCommandBuffer cmd,
     {
         const std::array<BufferSlice, 5> bufs = {
             I.flow01.slice(), I.flow10.slice(), I.fbErr0.slice(), I.fbErr1.slice(),
-            I.sceneCutBuf.slice() // maxFlowMagPx = max(engine MV, hybrid flow): extrapolation guardrail
+            I.sceneCutBuf.slice() // unsafeFlowPixels (extrapolation guardrail) and maxFlowMagPx
         };
-        if (auto st = I.run(I.kFlowFbErr, cmd, bufs, FbErrPC{W, H}, divUp(W, 16u), divUp(H, 16u)); !st.ok()) return st;
+        const FbErrPC pc{W, H, extrapSafeFlowPx(I.cfg.warp, W), 0u};
+        if (auto st = I.run(I.kFlowFbErr, cmd, bufs, pc, divUp(W, 16u), divUp(H, 16u)); !st.ok()) return st;
     }
     ctx.barrierComputeToCompute(cmd);
 
     if (ts && ts->profiler) ts->profiler->writeTimestamp(cmd, ts->baseQuery + 1u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    ids.recorded = true;
     return Status::success();
 }
 
@@ -977,6 +1040,7 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
     auto& I = *impl_;
     const auto& ctx = I.ctx;
     const uint32_t W = I.width, H = I.height, N = W * H;
+    Impl::FrameIdGuard ids{I}; // the discarded command buffer may hold this pair's recordPrepareFlow
     if (auto st = I.checkFrameInputs(inputs); !st.ok()) {
         return Status::error(st.code, "recordSynthesizeFrame: " + st.message);
     }
@@ -995,7 +1059,7 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
 
     // 3A: Clear Z keys (1D dispatch folded above maxComputeWorkGroupCount[0])
     {
-        const std::array<BufferSlice, 4> bufs = {I.zKey0.slice(), I.zKey1.slice(), I.winIdx0.slice(), I.winIdx1.slice()};
+        const std::array<BufferSlice, 4> bufs = {I.zKey0(), I.zKey1(), I.winIdx0.slice(), I.winIdx1.slice()};
         if (auto st = I.runLinear(I.kWarpClear, cmd, bufs, ClearPC{N}, divUp(N, 256u)); !st.ok()) return st;
     }
     ctx.barrierComputeToCompute(cmd);
@@ -1007,15 +1071,12 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
     auto warpPass = [&](ComputeKernel& k, uint32_t streamIdx) {
         const bool s1 = (streamIdx != 0u);
         const BufferSlice depthSlice = s1 ? inputs.depth1 : inputs.depth0;
-        const std::array<BufferSlice, 10> bufs = {
+        const std::array<BufferSlice, 7> bufs = {
             I.flow01.slice(), I.flow10.slice(),
             I.safeSlice(inputs.mvPrev1To0), I.safeSlice(hasDepth ? depthSlice : BufferSlice{}),
             s1 ? I.fbErr1.slice() : I.fbErr0.slice(),
-            s1 ? I.photoW1.slice() : I.photoW0.slice(),
-            s1 ? I.zKey1.slice() : I.zKey0.slice(),
-            s1 ? I.winIdx1.slice() : I.winIdx0.slice(),
-            s1 ? I.win1.slice() : I.win0.slice(),
-            s1 ? I.winPw1.slice() : I.winPw0.slice()
+            s1 ? I.zKey1() : I.zKey0(),
+            s1 ? I.winIdx1.slice() : I.winIdx0.slice()
         };
         const WarpSplatPC pc{W, H, hasDepth ? 1u : 0u, isExtrap, streamIdx, hasPrevMv ? 1u : 0u, frac, 0u};
         return I.run(k, cmd, bufs, pc, divUp(W, 16u), divUp(H, 16u));
@@ -1029,22 +1090,22 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
     if (auto st = warpPass(I.kWarpSplatIndex, 0u); !st.ok()) return st;
     if (auto st = warpPass(I.kWarpSplatIndex, 1u); !st.ok()) return st;
     ctx.barrierComputeToCompute(cmd);
-    // 3D: per target pixel, fetch the winner's displacement / depth / FB error
-    if (auto st = warpPass(I.kWarpResolve, 0u); !st.ok()) return st;
-    if (auto st = warpPass(I.kWarpResolve, 1u); !st.ok()) return st;
-    ctx.barrierComputeToCompute(cmd);
-
-    // 3D: Clean bilinear backward gather + pack WarpAuxPixel
+    // 3D: per target pixel, the winner's displacement / depth / FB error, bilinear gather, WarpAuxPixel
+    // and the analytical visibility the blend reads from warp0.w / warp1.w
     {
-        const std::array<BufferSlice, 11> bufs = {
+        const std::array<BufferSlice, 16> bufs = {
             inputs.color0, inputs.color1,
             I.winIdx0.slice(), I.winIdx1.slice(),
-            I.win0.slice(), I.win1.slice(),
-            I.winPw0.slice(), I.winPw1.slice(),
+            I.flow01.slice(), I.flow10.slice(), I.safeSlice(inputs.mvPrev1To0),
+            I.safeSlice(hasDepth ? inputs.depth0 : BufferSlice{}), I.safeSlice(hasDepth ? inputs.depth1 : BufferSlice{}),
+            I.fbErr0.slice(), I.fbErr1.slice(),
+            I.photoW0.slice(), I.photoW1.slice(),
             I.warp0.slice(), I.warp1.slice(),
             I.warpAux.slice()
         };
-        if (auto st = I.run(I.kWarpGather, cmd, bufs, GatherPC{W, H}, divUp(W, 16u), divUp(H, 16u)); !st.ok()) return st;
+        const GatherPC pc{W, H, hasDepth ? 1u : 0u, isExtrap, hasPrevMv ? 1u : 0u, frac,
+                          I.cfg.warp.depthOcclusionEps, 0u};
+        if (auto st = I.run(I.kWarpGather, cmd, bufs, pc, divUp(W, 16u), divUp(H, 16u)); !st.ok()) return st;
     }
     ctx.barrierComputeToCompute(cmd);
     if (ts && ts->profiler) ts->profiler->writeTimestamp(cmd, ts->baseQuery + 3u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -1054,7 +1115,7 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
 
     Impl::NetSlot& s = I.slot(isExtrap != 0u);
     const Backend backend = I.prepareBackend(s);
-    const BlendPC bpc{W, H, isExtrap, 0u, frac, I.cfg.warp.depthOcclusionEps, I.cfg.warp.extrapMaxSafeFlowPx, 0u};
+    const BlendPC bpc{W, H, isExtrap, 0u, frac, I.cfg.warp.depthOcclusionEps, extrapMaxUnsafePixels(W, H), 0u};
 
     std::array<BufferSlice, kMaxKernelBuffers> bufs{};
     uint32_t nb = 0;
@@ -1074,7 +1135,7 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
         bufs[nb++] = net.mlpFp16WeightsBuffer(I.useEmaWeights);
         const BlendCoopMatPC pc{
             W, H, isExtrap, mlpCfg.hiddenLayers + 1u, mlpCfg.hiddenWidth,
-            frac, I.cfg.warp.depthOcclusionEps, I.cfg.warp.extrapMaxSafeFlowPx,
+            frac, I.cfg.warp.depthOcclusionEps, extrapMaxUnsafePixels(W, H),
             mlpCfg.leakyReluAlpha, mlpCfg.softplusBeta, mlpCfg.safeExpMaxLog, 0u
         };
         blendSt = I.runLinear(s.blendCoopMat, cmd, std::span<const BufferSlice>(bufs.data(), nb), pc, divUp(N, 32u));
@@ -1112,6 +1173,7 @@ Status VkNfiSession::recordSynthesizeFrame(VkCommandBuffer cmd,
         ctx.barrierComputeToCompute(cmd);
     }
     if (ts && ts->profiler) ts->profiler->writeTimestamp(cmd, ts->baseQuery + 7u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    ids.recorded = true;
     return Status::success();
 }
 
@@ -1141,7 +1203,7 @@ Status VkNfiSession::recordGenerateMultiFrame(VkCommandBuffer cmd,
 }
 
 // ===========================================================================
-// End-to-End GPU Training Step (CyNNL 0.3 split training API)
+// End-to-End GPU Training Step (CyNNL split training API)
 // ===========================================================================
 Status VkNfiSession::recordTrainStepFromWarp(VkCommandBuffer cmd,
                                              BufferSlice warp0Buf,
@@ -1150,17 +1212,28 @@ Status VkNfiSession::recordTrainStepFromWarp(VkCommandBuffer cmd,
                                              BufferSlice gtColorBuf,
                                              float tOrDt,
                                              GenerationMode mode,
-                                             const NfiLossConfig& lossCfg) {
+                                             const NfiLossConfig& lossCfg,
+                                             const NfiTrainStepOptions& options) {
     auto& I = *impl_;
     if (!I.enableTraining) {
         return Status::error(StatusCode::InvalidArgument, "recordTrainStepFromWarp: session created without enableTraining");
     }
     if (I.weightsFrozen) return Status::success(); // setWeightsFrozen: nothing changes
+    const uint32_t W = options.width != 0u ? options.width : I.width;
+    const uint32_t H = options.height != 0u ? options.height : I.height;
+    const uint64_t pixels = static_cast<uint64_t>(W) * H;
+    if (pixels > static_cast<uint64_t>(I.width) * I.height) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "recordTrainStepFromWarp: options.width * height exceeds the session's pixel count");
+    }
+    if (!std::isfinite(options.exposureScale)) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainStepFromWarp: exposureScale must be finite");
+    }
     for (const auto& [slice, bytes, name] : {std::tuple{warp0Buf, VkDeviceSize{sizeof(Float4)}, "warp0"},
                                              std::tuple{warp1Buf, VkDeviceSize{sizeof(Float4)}, "warp1"},
                                              std::tuple{auxBuf, VkDeviceSize{sizeof(WarpAuxPixel)}, "aux"},
                                              std::tuple{gtColorBuf, VkDeviceSize{sizeof(Float4)}, "gtColor"}}) {
-        if (auto st = I.checkSlice(slice, bytes, true, name); !st.ok()) {
+        if (auto st = I.checkSlice(slice, bytes, true, name, pixels); !st.ok()) {
             return Status::error(st.code, "recordTrainStepFromWarp: " + st.message);
         }
     }
@@ -1169,10 +1242,10 @@ Status VkNfiSession::recordTrainStepFromWarp(VkCommandBuffer cmd,
     }
     const auto& ctx = I.ctx;
     const auto& tbl = ctx.table();
-    const uint32_t W = I.width, H = I.height, N = W * H;
+    const uint32_t N = static_cast<uint32_t>(pixels);
     const bool isExtrap = (mode == GenerationMode::Extrapolation);
     Impl::NetSlot& s = I.slot(isExtrap);
-    if (!s.net.has_value()) {
+    if (!s.net.has_value() || !s.hasWeights) { // prepareNetwork alone leaves the weights undefined
         return Status::error(StatusCode::InvalidArgument, "recordTrainStepFromWarp: upload a network for this mode first");
     }
     auto& net = *s.net;
@@ -1182,16 +1255,19 @@ Status VkNfiSession::recordTrainStepFromWarp(VkCommandBuffer cmd,
         W, H, isExtrap ? 1u : 0u,
         tOrDt, I.cfg.warp.depthOcclusionEps,
         lossCfg.charbonnierEps, lossCfg.spatialGradWeight,
-        lossCfg.disocclusionBoost, lossCfg.shadowReflBoost, 0u
+        lossCfg.disocclusionBoost, lossCfg.shadowReflBoost,
+        // Without an explicit scale: the one of the last recordPrepareFlow, 1 when there was none.
+        options.exposureScale > 0.0f ? options.exposureScale : (I.exposureMeasured ? 0.0f : 1.0f)
     };
-    const std::array<BufferSlice, 10> bufs = {
+    const std::array<BufferSlice, 11> bufs = {
         warp0Buf, warp1Buf, auxBuf, gtColorBuf,
         logits,
         I.trainFeatBuf.slice(),
         I.trainReconBuf.slice(),
         I.trainOutGradBuf.slice(),
         I.trainLossU32Buf.slice(),
-        I.trainCtxBuf.slice()
+        I.trainCtxBuf.slice(),
+        I.sceneCutBuf.slice()
     };
 
     // Zero the loss accumulator. Prior readers/writers (previous step's atomics, loss readback copy)
@@ -1271,6 +1347,8 @@ Result<SceneCutStats> VkNfiSession::decodeSceneCutStats(const void* data, uint64
     out.mvDivergence = raw.mvDivergence;
     out.maxFlowMagPx = raw.maxFlowMagPx;
     out.isSceneCut = (raw.isSceneCut != 0u);
+    out.exposureScale = raw.exposureScale;
+    out.unsafeFlowPixels = raw.unsafeFlowPixels;
     return out;
 }
 
@@ -1302,6 +1380,7 @@ const cynnl::vk::VkNetwork* VkNfiSession::network(NfiNetworkSlot slot) const noe
 }
 bool     VkNfiSession::hasInterpNetwork() const noexcept { return impl_->interp.hasWeights; }
 bool     VkNfiSession::hasExtrapNetwork() const noexcept { return impl_->extrap.hasWeights; }
+uint32_t VkNfiSession::pyramidBuildCount() const noexcept { return impl_->pyramidBuilds; }
 uint64_t VkNfiSession::allocatedDeviceMemoryBytes() const noexcept {
     uint64_t total = impl_->allocatedDeviceBytes;
     if (impl_->interp.net.has_value()) total += impl_->interp.net->allocatedDeviceMemoryBytes();

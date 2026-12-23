@@ -115,6 +115,7 @@ struct VkCausticSceneRenderer::Impl : cynnl::HostAllocated {
     cynnl::vk::GpuBuffer dummyBuf{};
 
     void updateSceneParams(VkCommandBuffer cmd, const CausticSceneParams& scene) const {
+        ctx.barrierAllComputeTransfer(cmd); // the pass before may still read them
         ctx.table().vkCmdUpdateBuffer(cmd, sceneParamsBuf.handle(), 0, sizeof(CausticSceneParams), &scene);
         ctx.barrierTransferToCompute(cmd);
     }
@@ -244,7 +245,7 @@ Status VkCausticSceneRenderer::recordTracePhotons(VkCommandBuffer cmd,
     if (Status st = impl_->kPhotonTrace.bind(cmd, bufs, &pc, sizeof(pc), &impl_->arena); !st.ok()) {
         return st;
     }
-    impl_->kPhotonTrace.dispatch(cmd, divUp(photonBudget, 128u), 1u, 1u);
+    impl_->kPhotonTrace.dispatchLinear(cmd, divUp(photonBudget, 128u));
     impl_->ctx.barrierComputeToCompute(cmd);
     if (profiler) profiler->writeTimestamp(cmd, tsEndIdx);
     return Status::success();
@@ -345,7 +346,7 @@ Status VkCausticSceneRenderer::renderLightTracingReference(VkQueue queue,
             };
             PhotonTracePC pc{count, 0u, seed, totalPhotons, kLightGridRes, offset, 0u, 0u};
             if (impl_->kSplatGrid.bind(cmd, bufs, &pc, sizeof(pc), &impl_->arena).ok()) {
-                impl_->kSplatGrid.dispatch(cmd, divUp(count, 128u), 1u, 1u);
+                impl_->kSplatGrid.dispatchLinear(cmd, divUp(count, 128u));
             }
             impl_->ctx.barrierComputeToCompute(cmd);
         });

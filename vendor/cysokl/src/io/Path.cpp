@@ -143,12 +143,15 @@ Path& Path::replaceExtension(std::string_view extension) {
     if (name.empty() || name == "." || name == "..") {
         return *this;
     }
+    // The view may point into this very path (its own extension() or stem()), which is cut before
+    // the view is read. A copy of 15 bytes or less does not allocate.
+    const String added(extension);
     text_.truncate(text_.size() - this->extension().size());
-    if (!extension.empty()) {
-        if (extension.front() != '.') {
+    if (!added.empty()) {
+        if (added.front() != '.') {
             text_.append('.');
         }
-        text_.append(extension);
+        text_.append(added.view());
     }
     return *this;
 }

@@ -32,6 +32,10 @@ struct EnhancementLossConfig {
 // regularisers >= 0, gradClip >= 0.
 [[nodiscard]] Status validateEnhancementLossConfig(const EnhancementLossConfig& cfg) noexcept;
 
+// The functions below work on baseColorHDR and teacherHDR times GbufferView::exposureScale, both given
+// in the same units: relEpsilon and the residuals are amounts at that brightness. The predicted colour
+// is the one of composeEnhancedPixel without its clamp at 0, so that a negative prediction keeps a
+// gradient.
 struct PseudoTargetResult {
     double totalLoss = 0.0;
     double colorLoss = 0.0;

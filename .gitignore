@@ -18,6 +18,7 @@ compile_commands.json
 /dist/
 /results/
 /captures/
+/scenes/intel/
 /--exr
 /rayxel_bssrdf_universal.cybssrdf
 /CYNDL_BRIEF.md

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 
 project(CyNNL
-    VERSION 0.4.0
+    VERSION 0.4.2
     DESCRIPTION "Cy NeuralNetworkLibrary - Cross-vendor real-time neural rendering library (C++20 + Slang + Vulkan 1.3)"
     LANGUAGES C CXX
 )
@@ -154,6 +154,11 @@ endfunction()
 
 function(cynnl_configure_target target_name)
     cynnl_apply_cyngine_strict(${target_name})
+    # The bits of the CPU reference: no a * b + c contracted into an FMA. GCC does it by default on
+    # ARM64 (and on x64 with -mfma); MSVC only with /fp:contract or /fp:fast.
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND NOT CYNNL_CYNGINE_STRICT)
+        target_compile_options(${target_name} PRIVATE $<IF:$<BOOL:${MSVC}>,/clang:-ffp-contract=off,-ffp-contract=off>)
+    endif()
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W4 /permissive- /Zc:__cplusplus)
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
@@ -201,6 +206,7 @@ add_library(cynnl_core STATIC
     src/core/optimizer.cpp
     src/core/network.cpp
     src/core/serializer.cpp
+    src/core/file_io.cpp
     src/core/grad_check.cpp
     src/core/thread_pool.cpp
 )
@@ -222,6 +228,7 @@ set_target_properties(cynnl_core PROPERTIES EXPORT_NAME core DEBUG_POSTFIX d)
 find_package(Threads REQUIRED)
 target_link_libraries(cynnl_core PUBLIC Threads::Threads)
 set_target_properties(cynnl_core PROPERTIES
+    CYNNL_VERSION "${PROJECT_VERSION}" # read by cynnl_import()
     CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}"
     CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}"
 )
@@ -248,6 +255,8 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_convergence_2d_3d.cpp
         tests/cpu/test_qat_ema.cpp
         tests/cpu/test_serializer.cpp
+        tests/cpu/test_file_io.cpp
+        tests/cpu/test_periodic_grid.cpp
         tests/cpu/test_types.cpp
         tests/cpu/test_config_validation.cpp
         tests/cpu/test_fuzz_serializer.cpp
@@ -259,13 +268,16 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_parallel_grads.cpp
         tests/cpu/test_checked_api.cpp
         tests/cpu/test_parity_tolerance.cpp
+        tests/cpu/test_reference_bits.cpp
         tests/cpu/test_executor.cpp
         tests/cpu/test_host_allocator.cpp
     )
     # TSan supplies its own global new/delete definitions. Keep allocation-counting
     # instrumentation in the other configurations so TSan retains its interceptors.
+    # alloc_counter_new_delete.cpp replaces the global operator new / delete; a host that replaces
+    # them itself implements alloc_counter.hpp instead (docs/BuildManifest.md).
     if(NOT "thread" IN_LIST CYNNL_SANITIZE)
-        target_sources(cynnl-tests-cpu PRIVATE tests/cpu/test_alloc_count.cpp)
+        target_sources(cynnl-tests-cpu PRIVATE tests/cpu/test_alloc_count.cpp tests/cpu/alloc_counter_new_delete.cpp)
     endif()
     target_link_libraries(cynnl-tests-cpu PRIVATE cynnl::core doctest::doctest)
     target_compile_definitions(cynnl-tests-cpu PRIVATE CYNNL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/data")
@@ -292,7 +304,7 @@ endif()
 #   include/cynnl/third_party/          bundled Vulkan headers + volk.h (Vulkan builds)
 #   lib/                                cynnl_core, cynnl_vk, cynnl_volk (Debug: *d)
 #   lib/cmake/CyNNL/                    CyNNLConfig*.cmake, CyNNLTargets*.cmake,
-#                                       SlangCompile.cmake, EmbedSpv.cmake
+#                                       SlangCompile.cmake, EmbedSpv.cmake, ImportCyNNL.cmake
 #   share/cynnl/slang/                  public Slang modules (CYNNL_PUBLIC_SLANG_DIR)
 if(CYNNL_INSTALL)
     include(CMakePackageConfigHelpers)
@@ -368,6 +380,7 @@ if(CYNNL_INSTALL)
         "${PROJECT_BINARY_DIR}/CyNNLConfigVersion.cmake"
         cmake/SlangCompile.cmake
         cmake/EmbedSpv.cmake
+        cmake/ImportCyNNL.cmake
         DESTINATION "${CYNNL_INSTALL_CMAKEDIR}"
     )
 endif()

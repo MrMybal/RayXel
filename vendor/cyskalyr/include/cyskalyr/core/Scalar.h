@@ -6,7 +6,8 @@
 //   std::fmod, which is exact by definition).
 // - Rounding functions follow IEEE-754 / C semantics, signed zeros included.
 // - NaN: min / max / clamp return their second operand when a comparison involves NaN, like the
-//   SSE instructions (min(NaN, 1) == 1, min(1, NaN) is NaN). Use isNaN() to filter inputs.
+//   SSE instructions (min(NaN, 1) == 1, min(1, NaN) is NaN). Use clampFinite() on a value that comes
+//   from outside, or isNaN() to filter inputs.
 // - Implementation rule for every CySkalyr header: ordered floating-point comparisons are written
 //   with > and >= only (b > a rather than a < b). MSVC 19.4x evaluates < and <= to TRUE when an
 //   operand is NaN during constant evaluation; > and >= are evaluated correctly everywhere. The
@@ -103,6 +104,16 @@ template <Arithmetic T> [[nodiscard]] constexpr T(max)(T a, T b, T c) noexcept {
 template <Arithmetic T> [[nodiscard]] constexpr T clamp(T value, T low, T high) noexcept {
     CY_ASSERT_MSG(!(low > high), "clamp: empty range");
     return (min)((max)(value, low), high);
+}
+
+/// `value` limited to [low, high], for a value that comes from outside (a network message, a file, a
+/// setting): NaN gives `fallback`, which is returned as it is, and an infinity gives the nearer
+/// bound. The result is therefore finite as soon as the bounds and `fallback` are. (std::clamp lets
+/// NaN through.) Requires low <= high.
+template <Real T> [[nodiscard]] constexpr T clampFinite(T value, T low, T high, T fallback) noexcept {
+    // NaN is recognised by its bits: a file compiled with fast math folds value != value to false.
+    const bool notANumber = (detail::toBits(value) & ~detail::FloatBits<T>::kSignMask) > detail::FloatBits<T>::kExponentMask;
+    return notANumber ? fallback : clamp(value, low, high);
 }
 
 /// `value` limited to [0, 1].

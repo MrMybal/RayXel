@@ -13,6 +13,8 @@
 #include "Modules/ModuleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/ScopeExit.h"
+#include "ViewportToolbar/UnrealEdViewportToolbarContext.h"
+#include "Misc/CoreDelegates.h"
 
 namespace RayXelEditor
 {
@@ -71,18 +73,60 @@ class FPlugin final : public IModuleInterface
 {
     IConsoleObject* Test = nullptr;
     TWeakPtr<SDockTab> Tab;
+    TSharedPtr<FSession> Session;
+    FDelegateHandle Frame;
+    void EndSession()
+    {
+        if (!Session) return;
+        FCoreDelegates::OnBeginFrame.Remove(Frame);
+        if (GEngine)
+        {
+            FCoreUObjectDelegates::OnObjectPropertyChanged.RemoveAll(Session.Get());
+            GEngine->OnActorMoved().RemoveAll(Session.Get());
+            GEngine->OnLevelActorAdded().RemoveAll(Session.Get());
+            GEngine->OnLevelActorDeleted().RemoveAll(Session.Get());
+        }
+        Session->Stop();
+        Session.Reset();
+        FlushRenderingCommands();
+    }
     TSharedRef<SDockTab> Spawn(const FSpawnTabArgs&)
     {
-        auto NewTab = SNew(SDockTab).TabRole(ETabRole::NomadTab)[SNew(SRayXelPanel)];
+        auto NewTab = SNew(SDockTab).TabRole(ETabRole::NomadTab)[SNew(SRayXelPanel,Session.ToSharedRef())];
         Tab=NewTab;
         return NewTab;
+    }
+    void ViewMenu(UToolMenu* Menu)
+    {
+        auto* Context=Menu->FindContext<UUnrealEdViewportToolbarContext>();
+        auto Widget=Context ? Context->Viewport.Pin() : nullptr;
+        TWeakPtr<FEditorViewportClient> Target=Widget ? Widget->GetViewportClient() : nullptr;
+        if (!Target.IsValid() && GCurrentLevelEditingViewportClient)
+            if (auto Current=GCurrentLevelEditingViewportClient->GetEditorViewportWidget())
+                Target=Current->GetViewportClient();
+        auto Client=Target.Pin();
+        if (!Client || !Client->IsLevelEditorClient() || !Client->IsPerspective()) return;
+        auto& Section=Menu->FindOrAddSection("RayXel");
+        Section.AddMenuEntry("RayXelViewport",FText::FromString(TEXT("RayXel")),
+            FText::FromString(TEXT("Toggle RayXel in this viewport. Open Window > RayXel for render settings.")),FSlateIcon(),
+            FUIAction(FExecuteAction::CreateLambda([S=Session,Target](){
+                if (auto V=Target.Pin())
+                {
+                    if (S->IsTarget(V.Get())) { S->Stop(); S->Status=TEXT("Stopped"); }
+                    else { S->bPanelOnly=false; S->Render(V); }
+                }
+            }),FCanExecuteAction::CreateLambda([](){return GEditor && !GEditor->PlayWorld;}),
+            FIsActionChecked::CreateLambda([S=Session,Target](){return S->IsTarget(Target.Pin().Get());})),
+            EUserInterfaceActionType::ToggleButton);
     }
     void RegisterMenu()
     {
         FToolMenuOwnerScoped Owner(this);
+        UToolMenus::Get()->ExtendMenu("LevelEditor.LevelViewportToolbar.View")->AddDynamicSection(
+            "RayXelMode",FNewToolMenuDelegate::CreateRaw(this,&FPlugin::ViewMenu));
         auto* Menu=UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
         Menu->FindOrAddSection("RayXel").AddMenuEntry("RayXelPreview",
-            FText::FromString(TEXT("RayXel")),FText::FromString(TEXT("Open RayXel level preview")),FSlateIcon(),
+            FText::FromString(TEXT("RayXel")),FText::FromString(TEXT("Open RayXel render settings")),FSlateIcon(),
             FUIAction(FExecuteAction::CreateLambda([](){
                 FGlobalTabmanager::Get()->TryInvokeTab(FTabId("RayXelPreview"));
             })));
@@ -91,6 +135,13 @@ public:
     void StartupModule() override
     {
         if (IsRunningCommandlet()) return;
+        Session=MakeShared<FSession>();
+        FCoreDelegates::OnEnginePreExit.AddRaw(this,&FPlugin::EndSession);
+        Frame=FCoreDelegates::OnBeginFrame.AddSP(Session.ToSharedRef(),&FSession::BeginFrame);
+        FCoreUObjectDelegates::OnObjectPropertyChanged.AddSP(Session.ToSharedRef(),&FSession::PropertyChanged);
+        GEngine->OnActorMoved().AddSP(Session.ToSharedRef(),&FSession::ActorChanged);
+        GEngine->OnLevelActorAdded().AddSP(Session.ToSharedRef(),&FSession::ActorChanged);
+        GEngine->OnLevelActorDeleted().AddSP(Session.ToSharedRef(),&FSession::ActorChanged);
         FGlobalTabmanager::Get()->RegisterNomadTabSpawner("RayXelPreview",FOnSpawnTab::CreateRaw(this,&FPlugin::Spawn))
             .SetDisplayName(FText::FromString(TEXT("RayXel"))).SetMenuType(ETabSpawnerMenuType::Hidden);
         UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this,&FPlugin::RegisterMenu));
@@ -103,6 +154,8 @@ public:
         if (IsRunningCommandlet()) return;
         UToolMenus::UnRegisterStartupCallback(this);
         UToolMenus::UnregisterOwner(this);
+        FCoreDelegates::OnEnginePreExit.RemoveAll(this);
+        EndSession();
         if (auto Open=Tab.Pin()) Open->RequestCloseTab();
         FGlobalTabmanager::Get()->UnregisterNomadTabSpawner("RayXelPreview");
         if (Test) IConsoleManager::Get().UnregisterConsoleObject(Test);

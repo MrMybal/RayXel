@@ -43,37 +43,23 @@ bool parseMaterialPreset(std::string_view name, MaterialPreset& out) noexcept {
     return false;
 }
 
-OpticalParams getMaterialPreset(MaterialPreset preset) noexcept {
+OpticalParams getMaterialPreset(MaterialPreset preset, float unitsPerMeter) noexcept {
+    // The table is in centimetres
+    const float scale = unitsPerMeter / kCentimeterUnits;
     switch (preset) {
-    case MaterialPreset::HumanSkin:
-        // Deep red, medium green, short blue mean free path (meters)
-        return OpticalParams{
-            {0.83f, 0.56f, 0.44f}, 0.80f,
-            {0.0048f, 0.0017f, 0.0008f}, 1.40f
-        };
     case MaterialPreset::CandleWax:
-        return OpticalParams{
-            {0.94f, 0.87f, 0.72f}, 0.65f,
-            {0.0140f, 0.0095f, 0.0052f}, 1.44f
-        };
+        return OpticalParams{{0.94f, 0.87f, 0.72f}, 0.65f, Vec3{1.40f, 0.95f, 0.52f} * scale, 1.44f};
     case MaterialPreset::WhiteMarble:
-        return OpticalParams{
-            {0.88f, 0.87f, 0.85f}, 0.50f,
-            {0.0085f, 0.0072f, 0.0058f}, 1.49f
-        };
+        return OpticalParams{{0.88f, 0.87f, 0.85f}, 0.50f, Vec3{0.85f, 0.72f, 0.58f} * scale, 1.49f};
     case MaterialPreset::Jade:
-        return OpticalParams{
-            {0.48f, 0.78f, 0.55f}, 0.60f,
-            {0.0045f, 0.0110f, 0.0055f}, 1.61f
-        };
+        return OpticalParams{{0.48f, 0.78f, 0.55f}, 0.60f, Vec3{0.45f, 1.10f, 0.55f} * scale, 1.61f};
     case MaterialPreset::PlantLeaf:
-        return OpticalParams{
-            {0.38f, 0.76f, 0.24f}, 0.72f,
-            {0.0018f, 0.0042f, 0.0010f}, 1.42f
-        };
+        return OpticalParams{{0.38f, 0.76f, 0.24f}, 0.72f, Vec3{0.18f, 0.42f, 0.10f} * scale, 1.42f};
+    case MaterialPreset::HumanSkin:
     case MaterialPreset::Universal:
     default:
-        return getMaterialPreset(MaterialPreset::HumanSkin);
+        // Deep red, medium green, short blue mean free path
+        return OpticalParams{{0.83f, 0.56f, 0.44f}, 0.80f, Vec3{0.48f, 0.17f, 0.08f} * scale, 1.40f};
     }
 }
 
@@ -96,6 +82,9 @@ Status validateOpticalParams(const OpticalParams& p) {
 }
 
 float diffuseAlbedoToSingleScatter(float rho, float g) noexcept {
+    if (rho >= 1.0f) {
+        return 1.0f; // no absorption at all; the fit below ends at 0.9989
+    }
     const float r = std::clamp(rho, 0.001f, 0.999f);
     // Chiang et al. 2016 isotropic mapping
     const float alphaIso = std::clamp(

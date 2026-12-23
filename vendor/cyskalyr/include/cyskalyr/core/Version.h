@@ -8,7 +8,7 @@
 
 #define CYSKALYR_VERSION_MAJOR 0
 #define CYSKALYR_VERSION_MINOR 12
-#define CYSKALYR_VERSION_PATCH 0
+#define CYSKALYR_VERSION_PATCH 1
 
 /// Encoded as M*1000000 + m*10000 + p (e.g. 0.11.0 -> 110000) for `#if CYSKALYR_VERSION >= ...` checks.
 #define CYSKALYR_VERSION (CYSKALYR_VERSION_MAJOR * 1000000 + CYSKALYR_VERSION_MINOR * 10000 + CYSKALYR_VERSION_PATCH)
@@ -25,7 +25,7 @@ inline constexpr cysokl::Version kCySkalyrVersion{CYSKALYR_VERSION_MAJOR, CYSKAL
 /// Version of the compiled CySkalyr library actually linked (detects header/library mismatches).
 [[nodiscard]] CYSKALYR_API cysokl::Version linkedVersion() noexcept;
 
-/// "0.12.0"
+/// "0.12.1"
 [[nodiscard]] CYSKALYR_API const char* versionString() noexcept;
 
 /// Version of the CySokl headers CySkalyr itself was compiled against. It must equal

@@ -37,6 +37,7 @@
 #include "cynrc/core/config.hpp"
 #include "cynrc/core/cpu_session.hpp"
 #include "cynrc/core/records.hpp"
+#include "cynrc/core/scene_change.hpp"
 #include "cynrc/core/types.hpp"
 
 #include <cstddef>
@@ -51,8 +52,19 @@ enum class RasterGiResolution : uint8_t {
     Quarter = 4u
 };
 
+// Modes a session records (VkNrcCreateInfo::modes). A mode left out costs nothing: its buffers are not
+// allocated, its pipelines not built, its capacities neither checked nor used, and its record* function
+// returns an error. Online training, inlineWeights() and the device data are always available: a host that
+// evaluates the cache in its own shaders only needs no mode at all (0).
+inline constexpr uint32_t kNrcModeQueries = 1u << 0u;    // Mode 1: recordResolveQueries
+inline constexpr uint32_t kNrcModeInlineEval = 1u << 1u; // Mode 2: the built-in kernels of recordInlineEval
+inline constexpr uint32_t kNrcModeRasterGi = 1u << 2u;   // Mode 3: recordRasterGi
+inline constexpr uint32_t kNrcModeAll = kNrcModeQueries | kNrcModeInlineEval | kNrcModeRasterGi;
+
 struct VkNrcCreateInfo {
     NrcConfig config;
+    uint32_t modes = kNrcModeAll;         // kNrcMode* flags; with the default sizes, raster GI takes
+                                          // 166 MB and the queries 45 MB of device memory
     uint32_t maxQueries = 262144u;        // Capacity of NrcQuery buffer (Mode 1 Wavefront PT)
     uint32_t maxTrainRecords = 32768u;    // Max training suffixes per frame (~2% of pixels)
     uint32_t maxTrainVertices = 65536u;   // Max training vertices per frame
@@ -117,7 +129,7 @@ struct InlineWeightBuffers {
 struct NrcDeviceData {
     cynnl::vk::InlineEvalDesc desc;          // the cache network (EMA weights when enabled)
     NrcSpaceParams space;                    // spaceParams() when the block was written
-    uint32_t maxQueries = 0u;
+    uint32_t maxQueries = 0u;                // 0 without kNrcModeQueries
     uint32_t maxTrainRecords = 0u;
     uint32_t maxTrainVertices = 0u;
     uint32_t flags = 0u;                     // reserved (0)
@@ -159,7 +171,9 @@ public:
     // transfer -> all-commands barrier, so host shaders of every stage see both.
     void recordBeginFrame(VkCommandBuffer cmd);
 
-    // Buffers populated by the host engine's Path Tracer / RayGen using cynrc.slang helpers
+    // Buffers populated by the host engine's Path Tracer / RayGen using cynrc.slang helpers. Without
+    // kNrcModeQueries, queryBuffer() is an empty slice and NrcDeviceData::maxQueries is 0, so
+    // cynrcAppendQueryAt appends nothing.
     [[nodiscard]] cynnl::vk::BufferSlice queryBuffer() const noexcept;
     [[nodiscard]] cynnl::vk::BufferSlice queryCountBuffer() const noexcept;
     [[nodiscard]] cynnl::vk::BufferSlice trainRecordBuffer() const noexcept;
@@ -207,6 +221,18 @@ public:
                        uint32_t stepsOverride = 0u,
                        cynnl::vk::VkTimestampProfiler* profiler = nullptr,
                        uint32_t tsBaseIdx = 0u);
+
+    // Tells the session that the lighting or the geometry changed (a lamp switched off, a door opened): the
+    // next `frames` recordTrain calls react, so the cache forgets the old light in a few frames instead of
+    // some tens (scene_change.hpp, same rule as CpuNrcSession). `intensity` in (0, 1]: 1 for a light
+    // switched on or off, less for a small change. A reacting call runs more optimizer steps (at intensity
+    // 1, 8 instead of the 2 of Ultra and Balanced or the 1 of Lite; 16 at most), and costs as much more; an
+    // explicit stepsOverride is kept. The change is learnt from the training records of these frames: give
+    // them the new light, and more suffixes where it changed if they can be aimed. A call during a reaction
+    // extends it; frozen weights suspend it; a reset ends it; recordUploadFromCpu copies the one of the CPU
+    // session. An invalid argument returns an error and does nothing.
+    Status notifySceneChange(float intensity = 1.0f, uint32_t frames = 8u);
+    [[nodiscard]] const NrcSceneReaction& sceneReaction() const noexcept;
 
     // v0.2 determinism: while frozen, recordTrain records no work and changes nothing (weights, EMA,
     // optimizer moments, train state, frame index), so every query returns the same radiance frame after
@@ -260,7 +286,8 @@ public:
     [[nodiscard]] uint64_t downloadStagingBytes() const noexcept; // recordDownloadToCpu
 
     // Weights, EMA, optimizer moments and step counters of `cpu` (the GPU train state follows the CPU
-    // optimizer state). The space parameters and frame index of `cpu` apply at once on the host.
+    // optimizer state). The space parameters, frame index and scene reaction of `cpu` apply at once on the
+    // host.
     Status recordUploadFromCpu(VkCommandBuffer cmd, const CpuNrcSession& cpu, const cynnl::vk::StagingRange& staging);
     // Copies the network into `staging`; once the submission completed, applyDownloadToCpu.
     Status recordDownloadToCpu(VkCommandBuffer cmd, cynnl::vk::BufferSlice staging) const;
@@ -285,12 +312,15 @@ public:
     Result<cynnl::vk::VkNetwork::TrainState> readTrainState(VkQueue queue, VkCommandPool pool) const;
 
     // Applies to the command buffers recorded afterwards (recordBeginFrame rewrites NrcDeviceData).
-    void setSpaceParams(const NrcSpaceParams& params) noexcept;
+    // Parameters that validateSpaceParams refuses (NaN, empty or inverted box...) return its error and
+    // leave the session unchanged.
+    Status setSpaceParams(const NrcSpaceParams& params);
 
     // Inspection
     [[nodiscard]] const cynnl::vk::VkNetwork& network() const noexcept;
     [[nodiscard]] const NrcConfig& config() const noexcept;
     [[nodiscard]] const NrcSpaceParams& spaceParams() const noexcept;
+    [[nodiscard]] uint32_t modes() const noexcept; // kNrcMode* flags of the session
     [[nodiscard]] uint64_t frameIndex() const noexcept;
     // True when recordInlineEval(preferCoopVec) / cynrcEvalInlineCoopVec can run: VK_NV_cooperative_vector,
     // a configuration the CoopVec evaluator accepts, and CoopVec buffers that follow training.

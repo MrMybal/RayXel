@@ -7,7 +7,8 @@ public class RayXel : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] {
             "Core", "CoreUObject", "Engine", "UnrealEd", "LevelEditor", "CinematicCamera", "Projects", "ToolMenus",
-            "Slate", "SlateCore", "InputCore", "RHI", "RenderCore"
+            "Slate", "SlateCore", "InputCore", "RHI", "RenderCore", "Renderer", "Landscape", "Niagara",
+            "MaterialUtilities", "MaterialBaking", "MeshDescription", "StaticMeshDescription"
         });
     }
 }

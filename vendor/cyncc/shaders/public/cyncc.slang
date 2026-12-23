@@ -129,12 +129,14 @@ public float cynccSanitizeScalar(float v, float maxVal) {
     return min(v, maxVal);
 }
 
+public float3 cynccSanitizeIrradiance(float3 v, float maxVal) {
+    return float3(cynccSanitizeScalar(v.x, maxVal), cynccSanitizeScalar(v.y, maxVal), cynccSanitizeScalar(v.z, maxVal));
+}
+
+// What a reader of the cache applies to a prediction, once: clamp, floor, then causticScale. Never on a
+// training target, or the network learns a scaled irradiance that is scaled again when it is read.
 public float3 cynccFinishIrradiance(float3 rawPred, NccSpaceParams space) {
-    float3 e = float3(
-        cynccSanitizeScalar(rawPred.x, space.maxCausticIrradiance),
-        cynccSanitizeScalar(rawPred.y, space.maxCausticIrradiance),
-        cynccSanitizeScalar(rawPred.z, space.maxCausticIrradiance)
-    );
+    float3 e = cynccSanitizeIrradiance(rawPred, space.maxCausticIrradiance);
     if (space.irradianceFloor > 0.0) {
         e = select(e < float3(space.irradianceFloor), float3(0.0, 0.0, 0.0), e);
     }
@@ -316,6 +318,11 @@ public uint cynccEncodeNormalBucket(float3 n) {
 public float cynccVoxelSurfaceArea(float cellSize, float3 unitNormal) {
     float l1 = abs(unitNormal.x) + abs(unitNormal.y) + abs(unitNormal.z);
     return (cellSize * cellSize) / max(l1, 1.0);
+}
+
+// Fine cell of a point: gridOrigin is cyncc::densityGridOrigin() of the frame, never aabbMin itself.
+public int3 cynccFineCellAt(float3 worldPos, float3 gridOrigin, float invFineCellSize) {
+    return int3(floor((worldPos - gridOrigin) * invFineCellSize));
 }
 
 public uint cynccHashSpatialCell(int cx, int cy, int cz, uint normalBucket) {

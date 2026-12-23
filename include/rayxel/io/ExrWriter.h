@@ -31,7 +31,7 @@ struct ExrImage {
 [[nodiscard]] f32 cryptomatteIdFloat(u32 objectId) noexcept;
 [[nodiscard]] std::string cryptomatteManifestJson(std::span<const u32> uniqueObjectIds);
 
-// Writes a standards-compliant OpenEXR 2.0 uncompressed FLOAT32 multi-channel scanline file.
+// Writes a standards-compliant OpenEXR 2.0 FLOAT32 multi-channel scanline file, RLE compressed (lossless).
 [[nodiscard]] Status writeExrFile(const std::filesystem::path& path, const ExrImage& image);
 
 } // namespace rayxel::io

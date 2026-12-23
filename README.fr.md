@@ -31,9 +31,9 @@ RayXel est un moteur de rendu Windows qui permet de comparer le path tracing pro
 | Finaliser une image fixe | `RayXel-Studios.cmd` | Comparez une image progressive Wavefront avant et après Open Image Denoise. |
 | Explorer la scène | `RayXel-Live.cmd` | Alternez ReSTIR DI/GI et ReSTIR PT. Appuyez sur **Tab** pour comparer le brut et la reconstruction. |
 | Régler l’éclairage neuronal | `RayXel-CyNDL-Jeu.cmd` | Changez le budget des sondes puis appuyez sur **8** pour le diffus, **9** pour les reflets ou **1** pour le résultat combiné. |
-| Comparer les optiques | **Mods → CyNDOF-RT** ou **CyNDOF-PT** | Passez d’un sujet à l’autre. Utilisez **Diagnostic CyNDOF → A/B** pour examiner la reconstruction expérimentale. |
+| Comparer les optiques | **Préréglages → CyNDOF-RT** ou **CyNDOF-PT** | Passez d’un sujet à l’autre. Utilisez **CyNDOF / diagnostic → Avant / après** pour examiner la reconstruction expérimentale. |
 
-Le menu **Pipeline** choisit la méthode de calcul de la lumière. **Presets** charge les réglages par défaut. **Mods** charge des [configurations modifiables](mods) avec les caches neuronaux, le débruitage CyNKP, le renforcement des détails Cy3DGNE ou l’interpolation CyNFI. Les modules disponibles dépendent du pipeline.
+Le menu **Rendu** choisit la méthode de calcul de la lumière. **Préréglages** charge les réglages par défaut et des [configurations modifiables](mods) avec les caches neuronaux, le débruitage CyNKP, le renforcement des détails Cy3DGNE ou l’interpolation CyNFI. Les modules disponibles dépendent du pipeline.
 
 [![Profondeur de champ de la scène Focus avec un pion net au premier plan](Documentation/DocData/assets/focus.png)](Documentation/DocData/assets/focus.png)
 

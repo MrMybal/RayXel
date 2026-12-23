@@ -37,16 +37,23 @@ void panel(std::ostream &svg, const std::vector<RGB> &image, U row, U column) {
 }
 void compare() {
     compareHalf();
-    std::ofstream svg("results/crops.svg");
-    svg << "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1020 580' width='1020' height='580'>"
+    std::ofstream svg("results/crops.svg"), english("results/crops.en.svg");
+    for (auto *out : {&svg, &english})
+        *out << "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1020 580' width='1020' height='580'>"
            "<rect width='100%' height='100%' fill='#12181e'/><g font-family='Segoe UI,sans-serif' font-size='16' fill='#eef3f6'>"
-           "<text x='20' y='34' fill='#7fe0c6'>Realtime CPU</text><text x='155' y='34'>Net</text>"
+           "<text x='20' y='34' fill='#7fe0c6'>Realtime CPU</text>";
+    english << "<text x='155' y='34'>Sharp</text>"
+           "<text x='327' y='34'>RayXel CPU</text><text x='499' y='34'>Analytic</text>"
+           "<text x='671' y='34'>Neural</text><text x='843' y='34'>Ref. 512 spp</text>"
+           "<text x='20' y='140'>Wire &#183; 1 m</text><text x='20' y='312'>HDR &#183; 1.55 m</text>"
+           "<text x='20' y='484'>Revealed &#183; t3</text></g>";
+    svg << "<text x='155' y='34'>Net</text>"
            "<text x='327' y='34'>RayXel CPU</text><text x='499' y='34'>Analytique</text>"
            "<text x='671' y='34'>Neuronal</text><text x='843' y='34'>R&#233;f. 512 spp</text>"
            "<text x='20' y='140'>Fil &#183; 1 m</text><text x='20' y='312'>HDR &#183; 1,55 m</text>"
            "<text x='20' y='484'>Fond r&#233;v&#233;l&#233; &#183; t3</text></g>";
     fs::create_directories("build/views");
-    std::ofstream out("results/metrics.csv");
+    std::ofstream out("results/metrics.csv", std::ios::binary);
     out << "status,scene,seed,mode,spp,temporal,method,frames,bounces,ref_spp,log_mae,median,p95,excluded,"
            "disocclusion_mae,focus_mae,edge_mae,persistent_bytes,temp_bytes,pt_ms,dof_ms,total_ms,reference_"
            "ms,near_edge_mae,far_edge_mae,revealed_mae,revealed_count\n";
@@ -88,8 +95,10 @@ void compare() {
                             if (scene == 4) {
                                 if (!pt && (t == 1 || t == 3) && (temporal || !method || method == 3)) {
                                     for (U row = t == 1 ? 0 : 1; row < (t == 1 ? 1u : 3u); ++row) {
-                                        panel(svg, image, row, method == 3 ? 1 : method == 0 ? 0 : method + 1);
-                                        if (!method) panel(svg, a.target, row, 4);
+                                        for (auto *view : {&svg, &english}) {
+                                            panel(*view, image, row, method == 3 ? 1 : method == 0 ? 0 : method + 1);
+                                            if (!method) panel(*view, a.target, row, 4);
+                                        }
                                     }
                                 }
                                 auto name = std::string("build/views/") + (pt ? "pt" : "rt") +
@@ -151,6 +160,7 @@ void compare() {
             }
         }
     svg << "</svg>";
+    english << "</svg>";
 }
 int main(int argc, char **argv) try {
     cynnl::setThreadCount(1);
@@ -165,7 +175,7 @@ int main(int argc, char **argv) try {
     } else if (action == "generate" && argc == 3) {
         auto a = miniature(4, 3, 4, 512);
         writeCapture(argv[2], a);
-        std::ofstream out("results/convergence.csv");
+        std::ofstream out("results/convergence.csv", std::ios::binary);
         out << "scene,frame,spp,seed_a,seed_b,full_log_mae,roi_log_mae\n";
         for (U scene : {4u, 5u})
             for (U ref : {64u, 128u, 256u, 512u, 1024u}) {
@@ -221,4 +231,3 @@ int main(int argc, char **argv) try {
     std::cerr << e.what() << "\n";
     return 1;
 }
-

@@ -84,6 +84,9 @@ Status readCytexAsset(IReadSource& source, TextureAsset& out) {
         static_cast<std::uint8_t>(a.usage) > static_cast<std::uint8_t>(TextureUsage::generic)) {
         return corrupt("invalid .cytex enum field");
     }
+    if (!dimensionAgrees(a.dimension, Extent3D{a.width, a.height, a.depth}, a.layers)) {
+        return corrupt(".cytex dimension, extent and layers do not agree");
+    }
     if ((a.svtTileSize != 0) != ((a.flags & kCytexFlagSvt) != 0) ||
         (a.svtTileSize != 0 && (a.svtTileSize % 4 != 0 || a.svtBorder % 4 != 0 || a.svtTileSize > 4096 || a.svtBorder > 64))) {
         return corrupt("invalid .cytex SVT parameters");
@@ -129,7 +132,7 @@ Status readCytexAsset(IReadSource& source, TextureAsset& out) {
                 e.rawSize != expectedRaw || !rangeOk(e.offset, e.storedSize, a.fileSize) ||
                 (a.codec == PayloadCodec::storedRaw && e.storedSize != e.rawSize) ||
                 (((e.flags & kCytexEntryInTail) != 0) != (m >= a.mipTailFirstLevel)) ||
-                (tiled && m >= a.mipTailFirstLevel)) {
+                (tiled && (m >= a.mipTailFirstLevel || a.svtTileSize == 0))) {
                 return corrupt("invalid .cytex mip entry");
             }
             if ((e.flags & kCytexEntryInTail) != 0 &&
@@ -209,7 +212,7 @@ Status CytexReader::readMipTail(std::vector<std::uint8_t>& tailBlob) {
 
 std::span<const std::uint8_t> CytexReader::tailSubresource(std::span<const std::uint8_t> tailBlob, std::uint32_t layer,
                                                            std::uint32_t mip) const {
-    if (layer >= m_asset.layers || mip >= m_asset.mipCount || !m_asset.isInTail(mip) ||
+    if (m_source == nullptr || layer >= m_asset.layers || mip >= m_asset.mipCount || !m_asset.isInTail(mip) ||
         tailBlob.size() != m_asset.mipTailSize) {
         return {};
     }
@@ -220,6 +223,9 @@ std::span<const std::uint8_t> CytexReader::tailSubresource(std::span<const std::
 
 Status CytexReader::readMip(std::uint32_t layer, std::uint32_t mip, std::vector<std::uint8_t>& out) {
     CYTEXYR_TRACE_SCOPE("CyTexyr::CytexReader::readMip");
+    if (m_source == nullptr) {
+        return Status(StatusCode::invalidArgument, "reader not open");
+    }
     if (layer >= m_asset.layers || mip >= m_asset.mipCount) {
         return Status(StatusCode::outOfRange, "mip / layer out of range");
     }
@@ -232,6 +238,9 @@ Status CytexReader::readMip(std::uint32_t layer, std::uint32_t mip, std::vector<
 
 Status CytexReader::readSvtTile(std::uint32_t tileIndex, std::vector<std::uint8_t>& out) {
     CYTEXYR_TRACE_SCOPE("CyTexyr::CytexReader::readSvtTile");
+    if (m_source == nullptr) {
+        return Status(StatusCode::invalidArgument, "reader not open");
+    }
     if (tileIndex >= m_asset.tiles.size()) {
         return Status(StatusCode::outOfRange, "SVT tile index out of range");
     }

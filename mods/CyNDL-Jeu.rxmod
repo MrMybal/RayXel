@@ -14,5 +14,6 @@ ndl_scale=2
 ndl_log=1
 ndl_mixed=1
 ndl_temporal=1
+ndl_correction=16
 ndl_seed=42
 modules=walk

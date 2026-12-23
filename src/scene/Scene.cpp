@@ -1,6 +1,7 @@
 #include "rayxel/scene/Scene.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -25,9 +26,20 @@ f32 u32AsFloat(u32 v) noexcept {
     return out;
 }
 
+// Sessions compare versions to know whether their history still applies. A number that restarts
+// at zero could match a scene destroyed earlier at the same address.
+u64 nextWorldVersion() noexcept {
+    static std::atomic<u64> counter{0};
+    return ++counter << 32u;
+}
+
+// Objects keep moving away from where the TLAS was built: refits alone slow the rays down for good.
+constexpr u32 kMaxTlasRefits = 64u;
+
 } // namespace
 
 Scene::Scene(rhi::Device& device) : device_(device) {
+    worldVersion_ = contentVersion_ = nextWorldVersion();
     // Default material slot 0 so scenes always have a valid fallback material.
     materials_.push_back(toGpuMaterial(MaterialDesc{}));
 }
@@ -43,18 +55,27 @@ Scene::~Scene() {
     if (tlas_.valid()) device_.destroyAccelerationStructure(tlas_);
 }
 
+void Scene::retireMesh(const MeshEntry& m) {
+    if (m.blas.valid()) device_.retireAccelerationStructure(m.blas);
+    if (m.vertexBuf.valid()) device_.retireBuffer(m.vertexBuf);
+    if (m.indexBuf.valid()) device_.retireBuffer(m.indexBuf);
+    if (m.triMatBuf.valid()) device_.retireBuffer(m.triMatBuf);
+    bvhStats_.blasBuildBytes -= m.sizes.buildBytes;
+    bvhStats_.blasResidentBytes -= m.sizes.residentBytes;
+}
+
 void Scene::clear() {
-    for (auto& m : meshes_) {
-        if (m.blas.valid()) device_.retireAccelerationStructure(m.blas);
-        if (m.vertexBuf.valid()) device_.retireBuffer(m.vertexBuf);
-        if (m.indexBuf.valid()) device_.retireBuffer(m.indexBuf);
-        if (m.triMatBuf.valid()) device_.retireBuffer(m.triMatBuf);
-    }
+    for (const auto& m : meshes_) retireMesh(m);
+    bvhStats_ = {};
+    hasPrevCamera_ = resetCameraMotion_ = resetInstanceMotion_ = false;
+    builtInstanceCount_ = 0;
     meshes_.clear();
     instances_.clear();
     lights_.clear();
     materials_.clear();
+    neuralMaterials_.clear();
     materials_.push_back(toGpuMaterial(MaterialDesc{}));
+    worldVersion_ = contentVersion_ = nextWorldVersion();
     if (tlas_.valid()) {
         device_.retireAccelerationStructure(tlas_);
         tlas_ = {};
@@ -67,14 +88,19 @@ void Scene::clear() {
     ++sceneVersion_;
 }
 
-Result<MeshHandle> Scene::addMesh(const MeshDesc& desc) {
+// Cutouts and sheets decide in the shader whether a ray stops, so their triangles cannot be opaque.
+static bool testsCandidates(const GpuMaterial& m) { return (m.surfaceFlags & (2u | 8u)) != 0u; }
+
+Status Scene::uploadMesh(const MeshDesc& desc, MeshEntry& entry) {
     if (desc.vertices.empty() || desc.indices.size() < 3u || (desc.indices.size() % 3u) != 0u) {
-        return Result<MeshHandle>::error(StatusCode::InvalidArgument,
+        return Status::error(StatusCode::InvalidArgument,
                                          "MeshDesc requires non-empty vertices and 3*N indices");
     }
+    if (*std::max_element(desc.indices.begin(), desc.indices.end()) >= desc.vertices.size())
+        return Status::error(StatusCode::OutOfBounds, "MeshDesc index past the last vertex");
     const u32 triCount = static_cast<u32>(desc.indices.size() / 3u);
     if (!desc.triangleMaterials.empty() && desc.triangleMaterials.size() != triCount) {
-        return Result<MeshHandle>::error(StatusCode::InvalidArgument,
+        return Status::error(StatusCode::InvalidArgument,
                                          "triangleMaterials size must be 0 or triangleCount");
     }
 
@@ -149,7 +175,10 @@ Result<MeshHandle> Scene::addMesh(const MeshDesc& desc) {
     blasDesc.geometries.push_back(geo);
     blasDesc.preferFastTrace = true;
     blasDesc.debugName = desc.debugName + ".BLAS";
-    auto blasRes = device_.createBlas(blasDesc);
+    // Avoid a second submit for tiny meshes. All Scene meshes are immutable.
+    blasDesc.compact = triCount >= 2048u;
+    rhi::BlasBuildStats sizes{};
+    auto blasRes = device_.createBlas(blasDesc, &sizes);
     if (!blasRes) {
         device_.destroyBuffer(vbRes.value());
         device_.destroyBuffer(ibRes.value());
@@ -172,17 +201,40 @@ Result<MeshHandle> Scene::addMesh(const MeshDesc& desc) {
         maxR2 = std::max(maxR2, dx * dx + dy * dy + dz * dz);
     }
 
-    MeshEntry entry{};
     entry.vertexBuf = vbRes.value();
     entry.indexBuf = ibRes.value();
     entry.triMatBuf = triMatBuf;
     entry.blas = blasRes.value();
+    entry.sizes = sizes;
+    bvhStats_.blasBuildBytes += sizes.buildBytes;
+    bvhStats_.blasResidentBytes += sizes.residentBytes;
     entry.vertexCount = static_cast<u32>(desc.vertices.size());
     entry.triangleCount = triCount;
     entry.localCenter = bCenter;
     entry.localRadius = std::sqrt(maxR2);
     entry.opaque = desc.opaque;
+    return Status::ok();
+}
 
+Status Scene::replaceMesh(MeshHandle handle, const MeshDesc& desc) {
+    if (!handle.valid() || handle.index >= meshes_.size() ||
+        meshes_[handle.index].generation != handle.generation) {
+        return Status::error(StatusCode::InvalidArgument, "Invalid mesh for replacement");
+    }
+    MeshEntry replacement{};
+    if (auto st = uploadMesh(desc, replacement); !st) return st;
+    auto& old = meshes_[handle.index];
+    retireMesh(old);
+    replacement.generation = handle.generation;
+    old = replacement;
+    meshesDirty_ = instancesDirty_ = true;
+    ++sceneVersion_;
+    return Status::ok();
+}
+
+Result<MeshHandle> Scene::addMesh(const MeshDesc& desc) {
+    MeshEntry entry{};
+    if (auto st = uploadMesh(desc, entry); !st) return st;
     const u32 index = static_cast<u32>(meshes_.size());
     meshes_.push_back(entry);
     meshesDirty_ = true;
@@ -202,10 +254,27 @@ Status Scene::updateMaterial(MaterialHandle handle, const MaterialDesc& desc) {
     if (!handle.valid() || handle.index >= materials_.size()) {
         return Status::error(StatusCode::OutOfBounds, "Invalid MaterialHandle");
     }
-    materials_[handle.index] = toGpuMaterial(desc);
+    // A host may push every material on every frame. Identical ones must not restart the image.
+    const GpuMaterial next = toGpuMaterial(desc);
+    if (std::memcmp(&materials_[handle.index], &next, sizeof(next)) == 0) return Status::ok();
+    if (testsCandidates(materials_[handle.index]) != testsCandidates(next)) instancesDirty_ = true;
+    materials_[handle.index] = next;
     materialsDirty_ = true;
     ++sceneVersion_;
     return Status::ok();
+}
+
+Result<u16> Scene::addNeuralMaterial(const NeuralMaterialDesc& desc) {
+    if (desc.asset.empty() || !std::isfinite(desc.tiling) || desc.tiling <= 0.0f)
+        return Result<u16>::error(StatusCode::InvalidArgument, "Neural material needs an asset and a positive tiling");
+    const auto found = std::find(neuralMaterials_.begin(), neuralMaterials_.end(), desc);
+    if (found != neuralMaterials_.end()) return static_cast<u16>(found - neuralMaterials_.begin() + 1);
+    if (neuralMaterials_.size() >= 0xFFFFu)
+        return Result<u16>::error(StatusCode::OutOfBounds, "Too many neural materials");
+    neuralMaterials_.push_back(desc);
+    materialsDirty_ = true;
+    ++sceneVersion_;
+    return static_cast<u16>(neuralMaterials_.size());
 }
 
 Result<InstanceHandle> Scene::addInstance(const InstanceDesc& desc) {
@@ -234,10 +303,28 @@ Status Scene::updateInstanceTransform(InstanceHandle handle, const Mat4f& transf
     if (!handle.valid() || handle.index >= instances_.size()) {
         return Status::error(StatusCode::OutOfBounds, "Invalid InstanceHandle");
     }
-    instances_[handle.index].desc.transform = transform;
-    instances_[handle.index].desc.worldTranslationOffset = worldOffset;
+    auto& desc = instances_[handle.index].desc;
+    const auto& prev = desc.worldTranslationOffset;
+    if (desc.transform.m == transform.m && prev.x == worldOffset.x &&
+        prev.y == worldOffset.y && prev.z == worldOffset.z) return Status::ok();
+    desc.transform = transform;
+    desc.worldTranslationOffset = worldOffset;
     instancesDirty_ = true;
     ++sceneVersion_;
+    return Status::ok();
+}
+
+Status Scene::setInstanceVisibility(InstanceHandle handle, u8 mask) {
+    if (!handle.valid() || handle.index >= instances_.size() ||
+        instances_[handle.index].generation != handle.generation) {
+        return Status::error(StatusCode::OutOfBounds, "Invalid InstanceHandle");
+    }
+    auto& visibility = instances_[handle.index].desc.visibilityMask;
+    if (visibility != mask) {
+        visibility = mask;
+        instancesDirty_ = true;
+        ++sceneVersion_;
+    }
     return Status::ok();
 }
 
@@ -253,6 +340,7 @@ Status Scene::updateLight(LightHandle handle, const LightDesc& desc) {
     if (!handle.valid() || handle.index >= lights_.size()) {
         return Status::error(StatusCode::OutOfBounds, "Invalid LightHandle");
     }
+    if (lights_[handle.index] == desc) return Status::ok();
     lights_[handle.index] = desc;
     lightsDirty_ = true;
     ++sceneVersion_;
@@ -275,12 +363,12 @@ void Scene::setCamera(const CameraDesc& desc) {
     if (!hasPrevCamera_ || !nearlyEqualCamera(cameraDesc_, desc)) {
         cameraDesc_ = desc;
         cameraDirty_ = true;
-        ++sceneVersion_;
+        ++cameraEdits_;
     }
 }
 
 Status Scene::ensureStorageBuffer(rhi::BufferHandle& handle, u64& capacityBytes, u64 requiredBytes,
-                                  const char* debugName) {
+                                  const char* debugName, rhi::MemoryUsage memory) {
     const u64 minBytes = std::max<u64>(requiredBytes, 64ull);
     if (handle.valid() && capacityBytes >= minBytes) {
         return Status::ok();
@@ -294,7 +382,7 @@ Status Scene::ensureStorageBuffer(rhi::BufferHandle& handle, u64& capacityBytes,
     desc.size = minBytes;
     desc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst |
                  rhi::BufferUsage::ShaderDeviceAddress;
-    desc.memory = rhi::MemoryUsage::GpuOnly;
+    desc.memory = memory;
     desc.registerBindless = false;
     desc.debugName = debugName;
     auto res = device_.createBuffer(desc);
@@ -306,7 +394,8 @@ Status Scene::ensureStorageBuffer(rhi::BufferHandle& handle, u64& capacityBytes,
 
 Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, bool* sceneChangedOut) {
     const bool sizeChanged = (renderWidth != lastWidth_ || renderHeight != lastHeight_);
-    const bool cameraMoved = !hasPrevCamera_ || cameraDirty_ || sizeChanged;
+    // Compare with what was last rendered: a host may set the camera in several steps per frame.
+    const bool cameraMoved = !hasPrevCamera_ || (cameraDirty_ && !nearlyEqualCamera(prevCameraDesc_, cameraDesc_));
     const bool contentChanged = meshesDirty_ || materialsDirty_ || instancesDirty_ ||
                                 lightsDirty_ || envDirty_ || !tlas_.valid();
     const bool hasMotion = hasPrevCamera_ && (cameraMoved || instancesDirty_);
@@ -316,13 +405,20 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
         *sceneChangedOut = anyChange;
     }
 
+    // Keep an origin close to the camera without moving the entire BVH every frame.
+    // Subtract in double precision before casting, even for large world coordinates.
+    const auto& eye = cameraDesc_.position;
+    const bool rebase = hasPrevCamera_ && std::max({std::abs(eye.x - tlasOrigin_.x),
+        std::abs(eye.y - tlasOrigin_.y), std::abs(eye.z - tlasOrigin_.z)}) > 64.0;
+    const Vec3d origin = (!hasPrevCamera_ || rebase) ? eye : tlasOrigin_;
+
     // 1. Camera buffer
     if (!cameraBuf_.valid()) {
         rhi::BufferDesc d{};
         d.size = sizeof(GpuCamera);
         d.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst |
                   rhi::BufferUsage::ShaderDeviceAddress;
-        d.memory = rhi::MemoryUsage::GpuOnly;
+        d.memory = rhi::MemoryUsage::CpuToGpu;
         d.registerBindless = false;
         d.debugName = "RayXel.Camera";
         auto r = device_.createBuffer(d);
@@ -330,8 +426,15 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
         cameraBuf_ = r.value();
     }
     const CameraDesc prevCam = hasPrevCamera_ ? prevCameraDesc_ : cameraDesc_;
-    const GpuCamera gpuCam = buildGpuCamera(cameraDesc_, prevCam, renderWidth, renderHeight);
-    if (cameraMoved) {
+    if (cameraMoved || sizeChanged || resetCameraMotion_) {
+        GpuCamera gpuCam = buildGpuCamera(cameraDesc_, prevCam, renderWidth, renderHeight);
+        const auto relative = [](Vec3d pos, Vec3d base, f32 w) -> Vec4f {
+            return {static_cast<f32>(pos.x-base.x), static_cast<f32>(pos.y-base.y),
+                    static_cast<f32>(pos.z-base.z), w};
+        };
+        gpuCam.originAndNear = relative(eye, origin, gpuCam.originAndNear.w);
+        gpuCam.prevOrigin = relative(prevCam.position, hasPrevCamera_ ? tlasOrigin_ : origin, 0.0f);
+        gpuCamera_ = gpuCam;
         if (Status st = device_.uploadBuffer(cameraBuf_, &gpuCam, sizeof(gpuCam)); !st) {
             return st;
         }
@@ -343,14 +446,14 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
         d.size = sizeof(GpuEnvironment);
         d.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst |
                   rhi::BufferUsage::ShaderDeviceAddress;
-        d.memory = rhi::MemoryUsage::GpuOnly;
+        d.memory = rhi::MemoryUsage::CpuToGpu; // follows the camera with a cloud layer
         d.registerBindless = false;
         d.debugName = "RayXel.Environment";
         auto r = device_.createBuffer(d);
         if (!r) return r.status();
         envBuf_ = r.value();
     }
-    if (envDirty_) {
+    if (envDirty_ || (cameraMoved && envDesc_.cloudThickness>0)) {
         GpuEnvironment gpuEnv{};
         gpuEnv.zenithAndIntensity = {envDesc_.zenithColor.x, envDesc_.zenithColor.y,
                                      envDesc_.zenithColor.z, envDesc_.intensity};
@@ -360,6 +463,19 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
                                envDesc_.groundColor.z, 0.0f};
         gpuEnv.hdriTexIndex = envDesc_.hdriTexIndex;
         gpuEnv.hdriSamplerIndex = envDesc_.hdriSamplerIndex;
+        if (envDesc_.hdriTexIndex != kInvalidBindlessIndex) {
+            const auto& tint = envDesc_.hdriLightingScale;
+            gpuEnv.groundAndPad = {tint.x, tint.y, tint.z, 0.0f};
+            // For a captured sky the gradient colors are unused. Store the
+            // layer geometry and camera-relative capture position there.
+            if (envDesc_.cloudThickness>0) {
+                const auto& c=envDesc_.capturePosition;
+                gpuEnv.flags=1u;
+                gpuEnv.zenithAndIntensity={envDesc_.cloudBase,envDesc_.cloudThickness,
+                    envDesc_.cloudShadowStrength,envDesc_.intensity};
+                gpuEnv.horizonAndRot={float(c.x-eye.x),float(c.y-eye.y),float(c.z-eye.z),envDesc_.rotationRad};
+            }
+        }
         if (Status st = device_.uploadBuffer(envBuf_, &gpuEnv, sizeof(gpuEnv)); !st) {
             return st;
         }
@@ -399,11 +515,27 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
         if (Status st = device_.uploadBuffer(materialsBuf_, materials_.data(), bytes); !st) {
             return st;
         }
+        unlayered_ = std::all_of(materials_.begin(), materials_.end(), [](const GpuMaterial& m) {
+            return m.diffuseAndSubsurface.z == 0 && m.absorptionAndThinFilm.w == 0 &&
+                   m.thinFilmParams.z == 0 && m.fuzzColorWeight.w == 0;
+        });
+        straightSheets_ = std::any_of(materials_.begin(), materials_.end(),
+                                      [](const GpuMaterial& m) { return (m.surfaceFlags & 8u) != 0u; });
         materialsDirty_ = false;
     }
 
     // 5. Lights (camera-relative positions in metres)
-    if (lightsDirty_ || cameraMoved || !lightsBuf_.valid()) {
+    if (lightsDirty_) {
+        directionalOnly_ = std::all_of(lights_.begin(), lights_.end(),
+            [](const LightDesc& l) { return l.type == LightType::Directional; });
+        areaLightCount_ = 0;
+        for (u32 i = 0; i < lights_.size(); ++i) {
+            const LightDesc& l = lights_[i];
+            if (l.type == LightType::AreaRect || (l.type == LightType::Point && l.radius > 1e-4f)) areaLightCount_ = i + 1;
+        }
+    }
+    const bool needLightTranslation = cameraMoved && !directionalOnly_;
+    if (lightsDirty_ || needLightTranslation || !lightsBuf_.valid()) {
         std::vector<GpuLight> gpuLights;
         gpuLights.reserve(std::max<std::size_t>(lights_.size(), 1u));
         for (const auto& l : lights_) {
@@ -430,11 +562,17 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
             gl.bitangentAndHeight = {bitan.x, bitan.y, bitan.z, l.height};
             gl.extra = {l.spotInnerCos, l.spotOuterCos, l.twoSided ? 1.0f : 0.0f,
                         static_cast<f32>(l.lightGroup)};
+            const float r = l.attenuationRadius;
+            gl.transport = {l.indirectScale, r > 0.f ? 1.f / (r * r) : 0.f,
+                            l.castShadows ? 1.f : 0.f, l.visibleToCamera ? 1.f : 0.f};
             gpuLights.push_back(gl);
         }
         if (gpuLights.empty()) gpuLights.push_back(GpuLight{});
         const u64 bytes = static_cast<u64>(gpuLights.size()) * sizeof(GpuLight);
-        if (Status st = ensureStorageBuffer(lightsBuf_, lightsBufCap_, bytes, "RayXel.Lights"); !st) {
+        // Small and camera-relative, so rewritten on every move. Host-visible memory spares a
+        // submission that the CPU would wait for. The GPU is idle: every step waits for its frame.
+        if (Status st = ensureStorageBuffer(lightsBuf_, lightsBufCap_, bytes, "RayXel.Lights",
+                                            rhi::MemoryUsage::CpuToGpu); !st) {
             return st;
         }
         if (Status st = device_.uploadBuffer(lightsBuf_, gpuLights.data(), bytes); !st) {
@@ -443,48 +581,52 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
         lightsDirty_ = false;
     }
 
-    // 6. Instances + TLAS (camera-relative transforms)
-    if (instancesDirty_ || cameraMoved || !tlas_.valid() || !instancesBuf_.valid()) {
+    // 6. Geometry, including off-screen occluders, remains resident across camera moves.
+    const bool updateBvh = instancesDirty_ || rebase || !tlas_.valid();
+    if (updateBvh || resetInstanceMotion_ || !instancesBuf_.valid()) {
         std::vector<GpuInstance> gpuInsts;
         gpuInsts.reserve(std::max<std::size_t>(instances_.size(), 1u));
 
         rhi::TlasDesc tlasDesc{};
         tlasDesc.debugName = "RayXel.TLAS";
-        tlasDesc.instances.reserve(instances_.size());
+        tlasDesc.allowUpdate = true;
+        if (updateBvh) tlasDesc.instances.reserve(instances_.size());
 
         for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
             auto& entry = instances_[i];
-            Mat4f camRel = entry.desc.transform;
-            const f64 tx = static_cast<f64>(camRel.m[12]) + entry.desc.worldTranslationOffset.x - cameraDesc_.position.x;
-            const f64 ty = static_cast<f64>(camRel.m[13]) + entry.desc.worldTranslationOffset.y - cameraDesc_.position.y;
-            const f64 tz = static_cast<f64>(camRel.m[14]) + entry.desc.worldTranslationOffset.z - cameraDesc_.position.z;
-            camRel.m[12] = static_cast<f32>(tx);
-            camRel.m[13] = static_cast<f32>(ty);
-            camRel.m[14] = static_cast<f32>(tz);
+            Mat4f model = entry.desc.transform;
+            const f64 tx = static_cast<f64>(model.m[12]) + entry.desc.worldTranslationOffset.x - origin.x;
+            const f64 ty = static_cast<f64>(model.m[13]) + entry.desc.worldTranslationOffset.y - origin.y;
+            const f64 tz = static_cast<f64>(model.m[14]) + entry.desc.worldTranslationOffset.z - origin.z;
+            model.m[12] = static_cast<f32>(tx);
+            model.m[13] = static_cast<f32>(ty);
+            model.m[14] = static_cast<f32>(tz);
 
             GpuInstance gi{};
-            gi.modelMatrix = camRel;
-            gi.invModelMatrix = invertMat4(camRel);
-            gi.prevModelMatrix = entry.hasPrevModel ? entry.prevCamRelModel : camRel;
+            gi.modelMatrix = model;
+            gi.invModelMatrix = invertMat4(model);
+            gi.prevModelMatrix = entry.hasPrevModel ? entry.prevModel : model;
             gi.meshIndex = entry.desc.mesh.index;
             gi.materialIndex = entry.desc.material.index;
             gi.objectId = entry.desc.objectId;
             gi.flags = static_cast<u32>(entry.desc.visibilityMask);
             gpuInsts.push_back(gi);
 
-            entry.prevCamRelModel = camRel;
-            entry.hasPrevModel = true;
+            if (!updateBvh) continue;
 
             rhi::TlasInstanceDesc ti{};
             // Column-major Mat4f -> 3x4 row-major Vulkan matrix
             ti.transformRowMajor = {
-                camRel.m[0], camRel.m[4], camRel.m[8],  camRel.m[12],
-                camRel.m[1], camRel.m[5], camRel.m[9],  camRel.m[13],
-                camRel.m[2], camRel.m[6], camRel.m[10], camRel.m[14],
+                model.m[0], model.m[4], model.m[8],  model.m[12],
+                model.m[1], model.m[5], model.m[9],  model.m[13],
+                model.m[2], model.m[6], model.m[10], model.m[14],
             };
             ti.instanceCustomIndex = i;
             ti.mask = entry.desc.visibilityMask;
-            ti.forceOpaque = entry.desc.forceOpaque && meshes_[entry.desc.mesh.index].opaque;
+            const bool opaque = meshes_[entry.desc.mesh.index].opaque;
+            ti.forceNoOpaque = opaque && entry.desc.material.index < materials_.size() &&
+                               testsCandidates(materials_[entry.desc.material.index]);
+            ti.forceOpaque = entry.desc.forceOpaque && opaque;
             ti.blas = meshes_[entry.desc.mesh.index].blas;
             tlasDesc.instances.push_back(ti);
         }
@@ -498,15 +640,34 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
             return st;
         }
 
-        auto tlasRes = device_.createTlas(tlasDesc);
-        if (!tlasRes) return tlasRes.status();
-        if (tlas_.valid()) {
-            device_.retireAccelerationStructure(tlas_);
+        if (updateBvh) {
+            if (tlas_.valid() && builtInstanceCount_ == instances_.size() && !instances_.empty() &&
+                refitsSinceBuild_ < kMaxTlasRefits) {
+                if (Status st = device_.refitTlas(tlas_, tlasDesc); !st) return st;
+                ++bvhStats_.refits;
+                ++refitsSinceBuild_;
+            } else {
+                auto tlasRes = device_.createTlas(tlasDesc);
+                if (!tlasRes) return tlasRes.status();
+                if (tlas_.valid()) device_.retireAccelerationStructure(tlas_);
+                tlas_ = tlasRes.value();
+                builtInstanceCount_ = static_cast<u32>(instances_.size());
+                refitsSinceBuild_ = 0;
+                ++bvhStats_.builds;
+            }
+            for (std::size_t i = 0; i < instances_.size(); ++i) {
+                instances_[i].prevModel = gpuInsts[i].modelMatrix;
+                instances_[i].hasPrevModel = true;
+            }
         }
-        tlas_ = tlasRes.value();
         instancesDirty_ = false;
     }
-
+    if (!updateBvh) ++bvhStats_.reuses;
+    if (rebase) ++bvhStats_.rebases;
+    // Once motion stops, publish one final zero-velocity history without a refit.
+    resetInstanceMotion_ = updateBvh && hasPrevCamera_;
+    resetCameraMotion_ = cameraMoved && hasPrevCamera_;
+    tlasOrigin_ = origin;
     prevCameraDesc_ = cameraDesc_;
     hasPrevCamera_ = true;
     cameraDirty_ = false;
@@ -524,11 +685,17 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
     bindings.instanceCount = static_cast<u32>(instances_.size());
     bindings.materialCount = static_cast<u32>(materials_.size());
     bindings.lightCount = static_cast<u32>(lights_.size());
+    bindings.areaLightCount = areaLightCount_;
+    bindings.straightSheets = straightSheets_;
     bindings.tlasBindlessIndex = device_.getAccelerationStructureBindlessIndex(tlas_);
     if (contentChanged) ++contentVersion_;
-    bindings.sceneVersion = sceneVersion_;
+    if (cameraMoved) ++cameraSyncs_;
+    bindings.sceneVersion = sceneVersion_ + cameraSyncs_;
     bindings.contentVersion = contentVersion_;
+    bindings.worldVersion = worldVersion_;
+    bindings.camera = gpuCamera_;
     bindings.hasMotion = hasMotion;
+    bindings.simpleDirectional = directionalOnly_ && unlayered_;
     return bindings;
 }
 
@@ -547,6 +714,7 @@ std::vector<Vec4f> Scene::collectSpecularCasterSpheresCamRel(u32 maxCount) const
         const f32 metallic = mat.baseParams.x;
         const f32 roughness = mat.baseParams.y;
         const f32 transW = mat.diffuseAndSubsurface.y;
+        if (mat.surfaceFlags & 8u) continue; // light crosses sheets without bending
         const bool isSpecularCaster = (transW > 0.3f) || (metallic > 0.8f && roughness < 0.06f);
         if (!isSpecularCaster) continue;
 

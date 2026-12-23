@@ -19,7 +19,7 @@ target_compile_definitions(cyndl_vk PRIVATE CYNDL_BIN_DIR="${CYNDL_SPIRV_OUTPUT_
 set(programs PackGbufferInputs PrepareOnlineTrainSamples BilateralUpsampleAndCompose
     GenerateGBuffer TraceSamples GroundTruth InlineFp16 InlineCoopVec
     QualitySelect QualityPrepare QualityGradient QualityPack QualityResolve QualityResidual QualityFilter
-    QualityGather)
+    QualityGather QualityMark QualityCollect QualitySmooth QualityGate QualityCorrect)
 set(src "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 foreach(entry IN LISTS programs)
     set(file "${CYNDL_SPIRV_OUTPUT_DIR}/${entry}.spv")

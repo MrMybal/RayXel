@@ -151,8 +151,8 @@ void csNdlGbuffer(uint3 tid : SV_DispatchThreadID) {
     float2 uv = (float2(pix) + 0.5) / float2(p.width, p.height);
     float4 factors;
     float3 kt, f0;
-    GpuPrimarySurface s = tracePrimaryWithMaterial(*p.camera, uv, pix, p.lensFrame, p.tlasIndex, p.meshes, p.instances,
-        p.materials, p.lights, p.lightCount, p.environment, p.hasMotion, albedo, normal, motion, factors, kt, f0);
+    GpuPrimarySurface s = tracePrimaryWithMaterial(*p.camera, p.height, uv, pix, p.lensFrame, p.tlasIndex, p.meshes, p.instances,
+        p.materials, p.lights, p.areaLightCount, p.environment, p.hasMotion, albedo, normal, motion, factors, kt, f0);
     p.primarySurfaces[i] = s;
     GBuffer g = {};
     if (s.posAndDepth.w > 0.0) {
@@ -226,7 +226,7 @@ ReflectionGuide reflectionGuide(WavefrontParams* p, uint2 pix) {
     ray.TMin = 1e-4f;
     ray.TMax = p.camera.forwardAndFar.w;
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)],RAY_FLAG_NONE,0xffu,ray);
+    query.TraceRayInline(gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)],RAY_FLAG_NONE,0xffu,tlasRay(ray, p.camera.originAndNear.xyz));
     while (query.Proceed()) {
         if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
             acceptCandidate(p.instances,p.meshes,p.materials,query.CandidateInstanceID(),

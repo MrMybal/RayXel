@@ -16,7 +16,7 @@ session et écrit une capture `.cytrace`. Le
 [guide de traçage](Documentation/Documentation.html#/fr/tracing) décrit la préparation,
 les consommateurs installés et les durées de vie. La bibliothèque par défaut reste sans dépendance.
 
-L'API 0.2.0 est décrite dans le [manuel local](Documentation/Documentation.html#/fr/overview)
+Consultez les instructions d’intégration de CySokl 0.5.0 dans le [manuel local](Documentation/Documentation.html#/fr/overview)
 anglais/français complet, généré avec CyDoc 0.2.0. CMake installe le manuel complet,
 les deux README et historiques. Ces ajouts documentaires ne changent ni l'API C++
 ni la version de la bibliothèque.
@@ -32,14 +32,131 @@ Les limites ci-dessous ne constituent pas une liste de tickets de bugs confirmé
 - Les copies statiques de DLL distinctes ne partagent pas l'état global ; utiliser une seule CySokl partagée.
 - La conversion de casse Name est limitée à l'ASCII ; la mémoire internée ne fait que croître.
 - La version 0.2 change les signatures des templates de conteneurs et le SOVERSION partagé en 0.2 ;
-  la version 0.3 ajoute des symboles exportés et passe le SOVERSION partagé en 0.3.
-- Windows x64 et Linux x64 ont une validation 0.3.1 consignée (MSVC, clang-cl, GCC, Clang 18 et
-  la chaîne Clang 23.1.7 de Cyngine dans ses quatre paliers). La 0.3.1 Android arm64 tourne sur
+  la version 0.3 ajoute des symboles exportés et passe le SOVERSION partagé en 0.3 ; la version
+  0.4 ajoute des symboles exportés et un membre d'`AllocatorHooks`, et le passe en 0.4 ; la version
+  0.5 range autrement les entrées des `HashMap` et `HashSet`, et le passe en 0.5.
+- Windows x64 et Linux x64 ont une validation 0.5.0 consignée (MSVC, clang-cl, GCC, Clang 18 et
+  la chaîne Clang 23.1.7 de Cyngine dans ses quatre paliers). La 0.5.0 Android arm64 tourne sur
   un Meta Quest 3 (NDK r27c, statique et partagée) : toutes les suites passent.
 - Windows ARM64 a seulement des contrôles syntaxiques. L'exécution macOS n'est pas couverte par
   la validation consignée.
 - Les conteneurs nécessitent une synchronisation externe, sauf le contrat explicite de la file SPSC.
 - Un échec d'allocation ou un panic de contrat est fatal, même sans exceptions.
+
+## 0.5.0 — 2026-12-22
+
+Corrections de l'audit du 2026-12-22 (B1 à B10, O1, A1). Aucune signature publique ne change : le
+code existant compile sans changement. La version mineure change parce que les `HashMap` et
+`HashSet` rangent autrement leurs entrées, donc des modules compilés avec la 0.4.0 ne peuvent pas
+en partager une avec cette version : la bibliothèque partagée passe en SOVERSION 0.5.
+`find_package(CySokl 0.4 ...)` trouve toujours cette version (`SameMajorVersion`).
+
+Corrections :
+
+- `SlotMap`, `HandlePool`, `DynamicBitset` : un objet déplacé gardait ses compteurs (liste libre,
+  emplacements retirés, handles vivants, nombre de bits) alors que son stockage était parti ; le
+  réutiliser lisait hors limites. Il est maintenant vide et réutilisable comme un objet neuf.
+- `Vector`, `SmallVector` : une taille dont le nombre d'octets ne tient pas sur 64 bits (`reserve`,
+  `resize`, `assign`, `insert`) donnait un petit bloc avec une capacité énorme, et les écritures
+  suivantes corrompaient le tas. Elle finit maintenant dans l'arrêt « out of memory » documenté.
+  De même pour `FixedVector::insert(pos, count, value)`, dont le contrôle de capacité pouvait
+  boucler, et pour un `DynamicBitset` de près de 2^64 bits, qui n'avait aucun stockage.
+- `RingBuffer::reserve` et `SpscRingBuffer` : une capacité au-delà de 2^63, qu'aucune puissance de
+  deux ne peut contenir, donnait en silence un anneau d'une case. Elle finit maintenant elle aussi
+  dans l'arrêt « out of memory ».
+- `Vector`, `SmallVector` : `insert` de plusieurs éléments et `resize` réallouaient à la taille
+  exacte ; grandir par petits pas recopiait tout à chaque fois (coût quadratique), y compris dans
+  `DynamicBitset::pushBack`. Ils doublent maintenant le bloc comme `push_back`. Le premier bloc
+  d'un vecteur et `reserve` gardent la taille exacte ; `capacity()` après un `resize` ou un
+  `insert` suivant peut valoir jusqu'au double d'avant.
+- `HashMap`, `HashSet` : insérer les entrées d'une table dans une autre sans `reserve` avait un coût
+  quadratique à certaines charges (les clés arrivent dans l'ordre des emplacements et s'entassaient
+  d'un côté). La capacité participe maintenant au choix de l'emplacement. Fusionner deux grandes
+  tables de même capacité demande toujours un `reserve` du total avant.
+- `FixedString::appendFormat` avec un argument qui pointe dans la chaîne elle-même (`"%s"` de son
+  propre `c_str()`) lisait ce qui était en train de s'écrire : `"ab"` suivi de `"x%s"` donnait
+  `abxabx`. Le résultat est maintenant `abxab`, comme avec `String` depuis la 0.4.0. La sortie
+  passe par un tampon de la capacité de la chaîne, sur la pile.
+- `Path::replaceExtension` avec une partie du chemin lui-même (`p.replaceExtension(p.extension())`,
+  `p.stem()`...) coupait le chemin avant de lire l'argument : `dir/file.txt` devenait `dir/file..`
+  suivi d'un octet nul et du reste de l'ancienne extension. L'argument est maintenant copié d'abord.
+- `rangeFloat(minimum, maximum)` des générateurs aléatoires pouvait rendre `maximum`, annoncé comme
+  exclu, quand les derniers tirages s'arrondissaient à cette valeur (environ un tirage sur
+  14 millions pour `[1, 2)`). Il rend maintenant le `f32` juste au-dessous. Tous les autres tirages
+  gardent leur valeur.
+- `fs::remove` et `fs::removeAll` sous Windows échouaient sur un fichier ou un dossier en lecture
+  seule (un objet Git, par exemple) après 0,13 s de nouvelles tentatives inutiles. Ils le
+  suppriment maintenant tout de suite, comme sous POSIX, sans changer l'attribut de ses autres
+  liens physiques.
+- `fs::copyFile` sous POSIX créait chaque copie avec les droits 0644 : un script n'était plus
+  exécutable, un fichier privé (0600) devenait lisible par tous. La copie a maintenant les droits
+  de la source, comme sous Windows. Une copie qui échoue en route (disque plein, erreur de
+  lecture) ne laisse plus de fichier tronqué.
+- `fs::writeFileAtomic` sous POSIX remplaçait un fichier par un autre aux droits 0644, quels que
+  soient ceux de l'ancien. Le nouveau fichier garde maintenant les droits de celui qu'il remplace.
+- `Thread::Desc::stackSize` sous Windows était la mémoire engagée tout de suite, pas la taille de la
+  pile : demander 256 Kio réservait toujours le 1 Mio de l'exécutable, demander 8 Mio consommait
+  8 Mio immédiatement. C'est maintenant la réserve, comme sous POSIX. Une taille de plus de 32 bits
+  (elle était coupée en silence), ou que POSIX refuse (la pile par défaut servait en silence), fait
+  rendre `InvalidArgument` à `start`.
+
+Vitesse :
+
+- `Vector`, `SmallVector`, `FixedVector` : les suites d'éléments trivialement copiables sont copiées
+  et remplies d'un bloc au lieu d'un élément à la fois. Sur 100 Mio de `u8`, `assign` prend 8 ms au
+  lieu de 90 ms et un remplissage 5 ms au lieu de 56 ms, comme `std::vector`.
+
+Changements de résultat et compatibilité binaire :
+
+- Hors de Windows, les fichiers faits par `copyFile` et `writeFileAtomic` ont les droits de la source
+  ou du fichier qu'ils remplacent, et non plus toujours 0644.
+- **L'ordre de parcours des `HashMap` et `HashSet` change une fois.** Il était et reste non
+  spécifié, et il est le même à chaque exécution pour les mêmes opérations. Ce qui est écrit dans
+  cet ordre (fichiers, hachages d'un contenu, résultats de référence) diffère de la 0.4.0.
+- Une `HashMap` ou une `HashSet` remplie par du code compilé avec les en-têtes 0.4.0 ne peut pas
+  être lue par du code compilé avec ceux-ci : recompiler ensemble tous les modules qui en partagent
+  une.
+
+## 0.4.0 — 2026-12-16
+
+Corrections et ajouts faits par Cyngine dans sa copie de CySokl 0.3.1 (`a2a6c2d`), deuxième envoi
+du 2026-12-13, plus `fs::sameFile` (jalon 16 du moteur). Le code existant compile sans
+changement. La version mineure change parce que des symboles exportés s'ajoutent et
+qu'`AllocatorHooks` reçoit un membre : la bibliothèque partagée passe en SOVERSION 0.4.
+`find_package(CySokl 0.3 ...)` trouve toujours cette version (`SameMajorVersion`).
+
+Corrections :
+
+- `String` : affecter un texte vide (`= ""`, `assign({})`, copie d'une `String` vide) remettait la
+  longueur à zéro sans écrire le zéro final : `c_str()` montrait encore l'ancien texte.
+- `String::appendFormat` avec un argument qui pointe dans la chaîne elle-même (`"%s"` de son
+  propre `c_str()`) : la sortie écrasait le texte pendant sa lecture, et quand le résultat
+  demandait un bloc plus grand l'argument était lu après la libération de l'ancien. Le texte est
+  maintenant écrit à côté de son zéro final, ou dans le nouveau bloc tant que l'ancien vit.
+- `thisThread::sleepFor` sous Windows : une minuterie haute résolution par fil
+  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) au lieu de `Sleep()`. Une milliseconde demandée dure
+  environ 1,7 ms au lieu de 15,5 ms (un pas d'horloge du système) ; `Sleep()` reste le repli.
+- `fs::copyFile` sous POSIX : copier un fichier sur lui-même (même nom, ou deux noms d'un même
+  fichier) le vidait, la destination étant ouverte en écriture avant la lecture de la source. La
+  copie est maintenant refusée (`InvalidArgument`) et le fichier garde son contenu, comme sous
+  Windows.
+- `parseNumber` prend `std::from_chars` partout où la bibliothèque standard l'a pour les
+  flottants : `CYSOKL_HAS_FLOAT_CHARCONV` (`text/Parse.h`) vaut aussi 1 avec la libc++ 20 ou plus
+  hors Apple, qui ne définit pas `__cpp_lib_to_chars`. Le NDK Android r30 prenait le repli
+  `strtod`, qui refuse les nombres sous-normaux.
+
+Ajouts :
+
+- `thread/AddressWait.h` : `waitOnAddress`, `wakeOneOnAddress`, `wakeAllOnAddress` sur un
+  `std::atomic<u32>` (`WaitOnAddress` sous Windows, `futex` sous Linux et Android,
+  `__ulock_wait` sous macOS, pas encore compilé là). Windows lie `synchronization`.
+- `processAlloc(taille, alignement)` et le membre facultatif `AllocatorHooks::allocateForProcess` :
+  la mémoire gardée jusqu'à la fin du processus. La table des `Name` y prend ses blocs : un hôte
+  qui compte sa mémoire à l'arrêt ne la voit plus comme une fuite.
+- `fs::sameFile(a, b)` : vrai quand deux chemins mènent au même fichier ou dossier, quelle que soit
+  leur écriture (volume et numéro du fichier, pas le texte).
+
+Tests : 8 nouveaux cas (147 dans les neuf suites, 139 avant) et de nouveaux contrôles dans deux cas existants.
 
 ## 0.3.1 — 2026-12-04
 

@@ -1,4 +1,5 @@
 #include "cytexyr/runtime/ReadSource.h"
+#include "detail/PathText.h"
 #include "detail/Trace.h"
 
 #include <cstdio>
@@ -64,13 +65,13 @@ Status FileReadSource::open(const std::filesystem::path& path,
     f = std::fopen(path.c_str(), "rb");
 #endif
     if (f == nullptr) {
-        return Status(StatusCode::notFound, "cannot open file: " + path.string());
+        return Status(StatusCode::notFound, "cannot open file: " + detail::pathText(path));
     }
     std::unique_ptr<FileReadSource> src(new FileReadSource());
     src->m_impl = std::make_unique<Impl>();
     src->m_impl->file = f;
     if (std::fseek(f, 0, SEEK_END) != 0) {
-        return Status(StatusCode::ioError, "cannot seek file: " + path.string());
+        return Status(StatusCode::ioError, "cannot seek file: " + detail::pathText(path));
     }
     src->m_impl->size = tell64(f);
     out = std::move(src);

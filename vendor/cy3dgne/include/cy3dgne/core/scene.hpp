@@ -75,6 +75,8 @@ struct QualityMetrics {
     double checkerSharpnessRatio = 1.0; // Pred / Teacher high-freq gradient energy ratio
 };
 
+// Both images are compared times exposureScale (GbufferView::exposureScale): the tone curve of the PSNR
+// and the floor of relMse are amounts at the brightness of the models.
 [[nodiscard]] QualityMetrics evaluateQualityMetrics(
     std::span<const Float4> predHDR,
     std::span<const Float4> teacherHDR,
@@ -82,7 +84,8 @@ struct QualityMetrics {
     uint32_t height,
     std::span<const uint8_t> sssMask = {},
     std::span<const uint8_t> contactMask = {},
-    std::span<const uint8_t> checkerMask = {});
+    std::span<const uint8_t> checkerMask = {},
+    float exposureScale = 1.0f);
 
 // ACES filmic tone-map + sRGB gamma and write binary PPM (P6)
 [[nodiscard]] Status writeHdrPpm(

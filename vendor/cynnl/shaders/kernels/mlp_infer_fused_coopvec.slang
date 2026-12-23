@@ -120,7 +120,7 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 for (uint d = 0u; d < sl.inputDim; ++d) sEnc[o++][lane] = half(cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = cynnlSanitizeInput(gInputs[inBase + d]);
+                float x = cynnlTriangleWaveInput(gInputs[inBase + d]);
                 float scale = 1.0;
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
@@ -156,6 +156,9 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 float len = sqrt(x * x + y * y + z * z);
                 float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
                 x *= invLen; y *= invLen; z *= invLen;
+            } else {
+                float3 v = cynnlSphericalHarmonicsInput(float3(x, y, z));
+                x = v.x; y = v.y; z = v.z;
             }
             uint L = sl.numLevelsOrFreqs;
             sEnc[outBase + 0u][lane] = half(0.28209479177387814);
@@ -184,8 +187,8 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
         }
 
         case CYNNL_ENC_GRID_2D: {
-            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
-            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float u = cynnlGridCoord(gInputs[inBase + 0u], sl.gridFlags);
+            float v = cynnlGridCoord(gInputs[inBase + 1u], sl.gridFlags);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -198,6 +201,8 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 uint iy = min(uint(floor(py)), N - 1u);
                 float fx = px - float(ix);
                 float fy = py - float(iy);
+                uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+                uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
                 float w00 = (1.0 - fx) * (1.0 - fy);
                 float w10 = fx * (1.0 - fy);
@@ -206,18 +211,20 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
 
                 uint base = pc.netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
                 uint i00 = base + (iy * stride + ix) * F;
-                uint i10 = base + (iy * stride + (ix + 1u)) * F;
-                uint i01 = base + ((iy + 1u) * stride + ix) * F;
-                uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+                uint i10 = base + (iy * stride + ix1) * F;
+                uint i01 = base + (iy1 * stride + ix) * F;
+                uint i11 = base + (iy1 * stride + ix1) * F;
 
-                if (F == 2u) {
+                // Pairs need an even index: a grid with F = 1 can end on an odd one.
+                bool pairs = ((F | base) & 1u) == 0u;
+                if (F == 2u && pairs) {
                     float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00) +
                                  w10 * cynnlLoadHalf2At(gEncParamsFp16, i10) +
                                  w01 * cynnlLoadHalf2At(gEncParamsFp16, i01) +
                                  w11 * cynnlLoadHalf2At(gEncParamsFp16, i11);
                     sEnc[outBase + l * 2u + 0u][lane] = half(val.x);
                     sEnc[outBase + l * 2u + 1u][lane] = half(val.y);
-                } else if ((F & 1u) == 0u) {
+                } else if (pairs) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00 + f) +
                                      w10 * cynnlLoadHalf2At(gEncParamsFp16, i10 + f) +
@@ -293,7 +300,9 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 float w001 = wx0 * wy0 * wz1, w101 = wx1 * wy0 * wz1;
                 float w011 = wx0 * wy1 * wz1, w111 = wx1 * wy1 * wz1;
 
-                if (F == 2u) {
+                // Pairs need an even index: a grid with F = 1 can end on an odd one.
+                bool pairs = ((F | base) & 1u) == 0u;
+                if (F == 2u && pairs) {
                     float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000) +
                                  w100 * cynnlLoadHalf2At(gEncParamsFp16, c100) +
                                  w010 * cynnlLoadHalf2At(gEncParamsFp16, c010) +
@@ -304,7 +313,7 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                                  w111 * cynnlLoadHalf2At(gEncParamsFp16, c111);
                     sEnc[outBase + l * 2u + 0u][lane] = half(val.x);
                     sEnc[outBase + l * 2u + 1u][lane] = half(val.y);
-                } else if ((F & 1u) == 0u) {
+                } else if (pairs) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000 + f) +
                                      w100 * cynnlLoadHalf2At(gEncParamsFp16, c100 + f) +

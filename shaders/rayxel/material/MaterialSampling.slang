@@ -58,9 +58,46 @@ public ResolvedSurfaceMaterial resolveMaterialTextures(GpuMaterial mat, float2 u
 
     if (mat.albedoTexIndex != 0xFFFFFFFFu) {
         Texture2D<float4> albTex = gSampledTextures[NonUniformResourceIndex(mat.albedoTexIndex)];
+        if ((mat.surfaceFlags & 32u) != 0u) {
+            // RXS op 24 carries an HDR color gradient and a renderer material.
+            // Retain op 16's single RGBA8 texel for earlier scene snapshots.
+            int2 cell=int2(floor(uv));
+            uint width,height;
+            albTex.GetDimensions(width,height);
+            float4 particle=albTex.Load(int3(cell,0));
+            float2 st=saturate((frac(uv)-0.001)/0.998);
+            float2 profileUV=st;
+            bool ribbon=false, additive=false;
+            if (height==192u) {
+                particle=lerp(particle,albTex.Load(int3(cell+int2(0,64),0)),st.x);
+                float4 data=albTex.Load(int3(cell+int2(0,128),0));
+                profileUV.x=lerp(data.x,data.y,st.x);
+                ribbon=data.z>0.5;
+                additive=data.w>0.5;
+            }
+            float4 profile=float4(1.0);
+            if (mat.ormTexIndex!=0xFFFFFFFFu) {
+                Texture2D<float4> fx=gSampledTextures[NonUniformResourceIndex(mat.ormTexIndex)];
+                profile=fx.SampleLevel(samp,profileUV,0.0);
+            } else if (!ribbon) {
+                float2 d=st*2.0-1.0;
+                float falloff=saturate(1.0-dot(d,d));
+                profile.a=falloff*falloff;
+            }
+            res.alpha=saturate(particle.a*profile.a);
+            res.mat.emissionAndFuzzRough.rgb *= particle.rgb*profile.rgb*res.alpha;
+            res.mat.baseColorWeight.rgb=float3(0.0);
+            res.mat.diffuseAndSubsurface.y=additive ? 1.0:1.0-res.alpha;
+            return res;
+        }
         float4 alb = albTex.SampleLevel(samp, uv, mipLod);
         res.mat.baseColorWeight.rgb *= alb.rgb;
         res.alpha = alb.a;
+        // Only the explicit transmission map uses albedo alpha as opacity.
+        if ((mat.surfaceFlags & 4u) != 0u) {
+            res.mat.diffuseAndSubsurface.y = 1.0 - saturate(alb.a);
+            if ((mat.surfaceFlags & 8u) == 0u) res.mat.absorptionAndThinFilm.rgb *= alb.rgb;
+        }
     }
 
     if (mat.ormTexIndex != 0xFFFFFFFFu) {

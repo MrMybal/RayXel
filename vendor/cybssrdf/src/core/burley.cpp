@@ -19,14 +19,14 @@ BurleyParams makeBurleyParams(const OpticalParams& optical) noexcept {
     bp.albedo = clampVec3(optical.diffuseAlbedo, 0.001f, 0.999f);
     for (uint32_t c = 0u; c < 3u; ++c) {
         const float s = burleyScalingFactor(bp.albedo[c]);
-        bp.d[c] = std::max(optical.meanFreePath[c], 1e-6f) / s;
+        bp.d[c] = std::max(optical.meanFreePath[c], kMinLength) / s;
     }
     return bp;
 }
 
 float evalBurleyProfileChannel(float r, float rho, float d) noexcept {
-    const float rr = std::max(r, 1e-6f);
-    const float dd = std::max(d, 1e-6f);
+    const float dd = std::max(d, kMinLength);
+    const float rr = std::max(r, 1e-4f * dd); // the profile is infinite, though integrable, at r = 0
     return rho * (std::exp(-rr / dd) + std::exp(-rr / (3.0f * dd))) / (8.0f * kPi * dd * rr);
 }
 
@@ -43,7 +43,7 @@ float evalBurleyPdfChannel(float r, float d) noexcept {
 }
 
 float sampleBurleyRadius(float d, float u) noexcept {
-    const float dd = std::max(d, 1e-6f);
+    const float dd = std::max(d, kMinLength);
     const float uu = std::clamp(u, 1e-7f, 1.0f - 1e-7f);
     // CDF F(x) = 1 - 0.25*exp(-x) - 0.75*exp(-x/3), where x = r / d
     // Solve g(x) = 0.25*exp(-x) + 0.75*exp(-x/3) - (1 - u) = 0
@@ -65,7 +65,7 @@ float sampleBurleyRadius(float d, float u) noexcept {
 DecodedBssrdfParams evalBurleyFallback(const LocalSurfaceQuery& query) noexcept {
     const BurleyParams bp = makeBurleyParams(query.optical);
     const float dRef = query.optical.referenceMfp();
-    const float dMax = std::max({bp.d.x, bp.d.y, bp.d.z, 1e-6f});
+    const float dMax = std::max({bp.d.x, bp.d.y, bp.d.z, kMinLength});
     const float dMin = std::min({bp.d.x, bp.d.y, bp.d.z});
 
     // Map Burley's 2-exponential radial profile (scales d and 3d) onto isotropic 2-lobe representation.
@@ -88,7 +88,7 @@ DecodedBssrdfParams evalBurleyFallback(const LocalSurfaceQuery& query) noexcept 
     // (Pure Burley dipole has no thin-wedge/curvature coupling; strictly energy-conserving <= 1.)
     for (uint32_t c = 0u; c < 3u; ++c) {
         const float rho = bp.albedo[c];
-        const float mfp = std::max(query.optical.meanFreePath[c], 1e-6f);
+        const float mfp = std::max(query.optical.meanFreePath[c], kMinLength);
         const float thick = std::max(query.geom.thickness, 0.0f);
         const float rawBack = rho * t12 * 0.20f * std::exp(-thick / mfp);
         const float front = std::clamp(rho * t12, 0.0f, 0.99f);

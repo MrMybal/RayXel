@@ -17,6 +17,7 @@ struct Vec3f {
     f32 x = 0.0f;
     f32 y = 0.0f;
     f32 z = 0.0f;
+    [[nodiscard]] bool operator==(const Vec3f&) const noexcept = default;
 };
 
 struct Vec4f {
@@ -30,6 +31,7 @@ struct Vec3d {
     f64 x = 0.0;
     f64 y = 0.0;
     f64 z = 0.0;
+    [[nodiscard]] bool operator==(const Vec3d&) const noexcept = default;
 };
 
 // Column-major 4x4 matrix (matches Slang Mat4Col: c0, c1, c2, c3).
@@ -89,9 +91,9 @@ struct CameraDesc {
     DofMode dofMode = DofMode::Physical; // preserve existing apertureRadius calls
 };
 
-// GPU camera uniform block (128 bytes, matches RayXelScene.slang GpuCamera).
+// GPU camera uniform block (144 bytes, matches RayXelScene.slang GpuCamera).
 struct alignas(16) GpuCamera {
-    Vec4f originAndNear{0.0f, 0.0f, 0.0f, 0.001f};   // camera-relative origin (0,0,0), w = nearClip
+    Vec4f originAndNear{0.0f, 0.0f, 0.0f, 0.001f};   // camera position in TLAS space, w = nearClip
     Vec4f forwardAndFar{0.0f, 0.0f, -1.0f, 1e5f};    // unit forward, w = farClip
     Vec4f rightAndTanHalfX{1.0f, 0.0f, 0.0f, 0.5f};  // unit right, w = tan(fovX/2)
     Vec4f upAndTanHalfY{0.0f, 1.0f, 0.0f, 0.5f};     // unit up, w = tan(fovY/2)
@@ -99,8 +101,9 @@ struct alignas(16) GpuCamera {
     Vec4f prevCameraDelta{0.0f, 0.0f, 0.0f, 0.0f};   // prevCameraWorld - curCameraWorld (metres)
     Vec4f prevForwardAndTanX{0.0f, 0.0f, -1.0f, 0.5f};
     Vec4f prevUpAndTanY{0.0f, 1.0f, 0.0f, 0.5f};
+    Vec4f prevOrigin{};  // camera position in the previous TLAS space, including across rebases
 };
-static_assert(sizeof(GpuCamera) == 128, "GpuCamera must be 128 bytes");
+static_assert(sizeof(GpuCamera) == 144, "GpuCamera must be 144 bytes");
 
 GpuCamera buildGpuCamera(const CameraDesc& cur, const CameraDesc& prev, u32 width, u32 height) noexcept;
 

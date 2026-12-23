@@ -2,13 +2,24 @@
 #include "detail/Trace.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace cytexyr {
 
 namespace {
 constexpr std::uint32_t kNone = 0xFFFFFFFFu;
+
+/// Never 0, which means "not checked" in a request.
+std::uint32_t nextGeneration() noexcept {
+    static std::atomic<std::uint32_t> last{0};
+    std::uint32_t g = 0;
+    while (g == 0) {
+        g = last.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    return g;
 }
+} // namespace
 
 Status SvtPageTable::init(const TextureAsset& asset, const SvtPageTableConfig& config) {
     CYTEXYR_TRACE_SCOPE("CyTexyr::SvtPageTable::init");
@@ -24,6 +35,7 @@ Status SvtPageTable::init(const TextureAsset& asset, const SvtPageTableConfig& c
     }
     *this = SvtPageTable{};
     m_config = config;
+    m_generation = nextGeneration();
     const std::uint32_t tiled = asset.svtTiledMipCount();
     const std::uint32_t t = asset.svtTileSize;
     std::uint32_t offset = 0;
@@ -93,9 +105,13 @@ void SvtPageTable::wantTile(std::uint32_t mip, std::uint32_t x, std::uint32_t y)
     if (mip >= m_mipInfos.size()) {
         return;
     }
-    x = std::min(x, m_mipInfos[mip].tilesX - 1);
-    y = std::min(y, m_mipInfos[mip].tilesY - 1);
     for (std::uint32_t m = mip; m < m_mipInfos.size(); ++m) {
+        // Clamped at every mip, not only at the first. A mip of an odd number of pixels is rounded
+        // down while its tile count is rounded up: for a texture of 2*k*tileSize + 1 pixels (257,
+        // 513, 1025...), the last tile of a mip has no tile of its own in the next, and x >> 1
+        // would name one past the row (another tile's node, or past the table on the last row).
+        x = std::min(x, m_mipInfos[m].tilesX - 1);
+        y = std::min(y, m_mipInfos[m].tilesY - 1);
         Tile& t = m_tiles[tileNode(m, x, y)];
         t.lastWanted = m_frame;
         x >>= 1;
@@ -196,6 +212,7 @@ void SvtPageTable::update(std::vector<SvtTileRequest>& requests) {
                 r.slotY = slot / m_config.physicalTilesX;
                 r.offset = m_tileOffset[node];
                 r.storedSize = m_tileStored[node];
+                r.generation = m_generation;
                 requests.push_back(r);
                 CYTEXYR_TRACE_ADD(tileRequests, 1);
             }
@@ -203,35 +220,36 @@ void SvtPageTable::update(std::vector<SvtTileRequest>& requests) {
     }
 }
 
+SvtPageTable::Tile* SvtPageTable::pendingTile(const SvtTileRequest& r) noexcept {
+    if ((r.generation != 0 && r.generation != m_generation) || r.mip >= m_mipInfos.size() ||
+        r.tileX >= m_mipInfos[r.mip].tilesX || r.tileY >= m_mipInfos[r.mip].tilesY) {
+        return nullptr;
+    }
+    Tile& t = m_tiles[tileNode(r.mip, r.tileX, r.tileY)];
+    return t.state == TileState::pending ? &t : nullptr;
+}
+
 void SvtPageTable::onTileLoaded(const SvtTileRequest& r) {
     CYTEXYR_TRACE_SCOPE("CyTexyr::SvtPageTable::onTileLoaded");
-    if (r.mip >= m_mipInfos.size()) {
+    Tile* t = pendingTile(r);
+    if (t == nullptr) {
         return;
     }
-    const std::uint32_t node = tileNode(r.mip, r.tileX, r.tileY);
-    Tile& t = m_tiles[node];
-    if (t.state != TileState::pending) {
-        return;
-    }
-    t.state = TileState::resident;
-    t.lastUsed = m_frame;
+    t->state = TileState::resident;
+    t->lastUsed = m_frame;
     ++m_residentCount;
     m_entriesStale = true;
 }
 
 void SvtPageTable::onTileLoadFailed(const SvtTileRequest& r) {
     CYTEXYR_TRACE_SCOPE("CyTexyr::SvtPageTable::onTileLoadFailed");
-    if (r.mip >= m_mipInfos.size()) {
+    Tile* t = pendingTile(r);
+    if (t == nullptr) {
         return;
     }
-    const std::uint32_t node = tileNode(r.mip, r.tileX, r.tileY);
-    Tile& t = m_tiles[node];
-    if (t.state != TileState::pending) {
-        return;
-    }
-    m_slotOwner[t.slot] = kNone;
-    t.state = TileState::absent;
-    t.slot = kNone;
+    m_slotOwner[t->slot] = kNone;
+    t->state = TileState::absent;
+    t->slot = kNone;
 }
 
 void SvtPageTable::ensureEntries() const noexcept {
@@ -254,7 +272,9 @@ void SvtPageTable::rebuildEntries() const noexcept {
                 if (t.state == TileState::resident) {
                     entry = gpu::svtPackPageEntry(t.slot % m_config.physicalTilesX, t.slot / m_config.physicalTilesX, m, 1);
                 } else if (m + 1 < tiled) {
-                    entry = m_entries[tileNode(m + 1, x >> 1, y >> 1)];
+                    // The parent tile, clamped to the grid of its mip (see wantTile).
+                    const gpu::GpuSvtMipInfo& up = m_mipInfos[m + 1];
+                    entry = m_entries[tileNode(m + 1, std::min(x >> 1, up.tilesX - 1), std::min(y >> 1, up.tilesY - 1))];
                 } else {
                     entry = gpu::svtPackPageEntry(0, 0, tiled, 0); // fall back to the mip tail
                 }
@@ -304,10 +324,13 @@ SvtPageTable::Translation SvtPageTable::translate(float u, float v, std::uint32_
     const std::uint32_t held = gpu::svtPageEntryMip(entry);
     const float heldW = static_cast<float>(std::max(desc.virtualWidth >> held, 1u));
     const float heldH = static_cast<float>(std::max(desc.virtualHeight >> held, 1u));
-    const float hx = sat(u) * heldW;
-    const float hy = sat(v) * heldH;
-    const float inX = hx - std::floor(hx / ts) * ts;
-    const float inY = hy - std::floor(hy / ts) * ts;
+    // The tile the entry names is the ancestor of (tx, ty), which is not always the one under the UV:
+    // a mip of odd size is rounded down, so the UV can fall up to one texel before its ancestor. From
+    // the origin of the ancestor that is a texel of the border, which holds the right value.
+    const std::uint32_t heldX = std::min(tx >> (held - mip), m_mipInfos[held].tilesX - 1);
+    const std::uint32_t heldY = std::min(ty >> (held - mip), m_mipInfos[held].tilesY - 1);
+    const float inX = sat(u) * heldW - static_cast<float>(heldX) * ts;
+    const float inY = sat(v) * heldH - static_cast<float>(heldY) * ts;
     const float payload = static_cast<float>(desc.tilePayloadSize);
     const float border = static_cast<float>(desc.borderSize);
     const float px = static_cast<float>(gpu::svtPageEntrySlotX(entry)) * payload + border + inX;

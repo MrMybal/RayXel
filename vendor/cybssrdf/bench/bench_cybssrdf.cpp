@@ -31,19 +31,26 @@ void printUsage(const char* argv0) {
         "Usage: %s [options]\n"
         "  --dump-images <dir>    Dump PPM comparisons (gt_random_walk, burley_dipole, cybssrdf_pt,\n"
         "                         cybssrdf_backlit_ear, error_vs_gt)\n"
+#if CYBSSRDF_HAS_VULKAN
         "  --device <substring>   Select Vulkan GPU by name substring (e.g. '3090', 'AMD')\n"
         "  --bake-steps <N>       GPU baking steps per preset (default: 600)\n"
         "  --spp <N>              Samples per pixel for frame timing (default: 4)\n"
         "  --dump-width <N>       PPM dump width (default: 640, height = 9/16)\n"
         "  --skip-ultra           Skip Ultra (3x48) preset (faster on low-power iGPUs)\n",
+#else
+        "  --bake-steps <N>       CPU baking steps for Tiny (default and maximum: 120)\n"
+        "  GPU options (--device, --spp, --dump-width, --skip-ultra) are ignored.\n",
+#endif
         argv0);
 }
 
+#if CYBSSRDF_HAS_VULKAN
 double median(std::vector<double> vals) {
     if (vals.empty()) return 0.0;
     std::sort(vals.begin(), vals.end());
     return vals[vals.size() / 2u];
 }
+#endif
 
 } // namespace
 
@@ -51,11 +58,12 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     std::filesystem::path dumpDir;
-    std::string deviceFilter;
     uint32_t bakeSteps = 600u;
-    uint32_t timingSpp = 4u;
-    uint32_t dumpW = 640u;
-    bool skipUltra = false;
+    // Both builds accept the same arguments, but only Vulkan uses these settings.
+    [[maybe_unused]] std::string deviceFilter;
+    [[maybe_unused]] uint32_t timingSpp = 4u;
+    [[maybe_unused]] uint32_t dumpW = 640u;
+    [[maybe_unused]] bool skipUltra = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -183,7 +191,7 @@ int main(int argc, char** argv) {
     auto prof = cynnl::vk::VkTimestampProfiler::create(ctx, 16u).value();
 
     // 2. 1080p & 1440p GPU frame timings (ms/frame):
-    //    Random-Walk 16 bounces vs Analytical Burley vs CyBSSRDF (Tiny/Balanced/Ultra x CoopVec/CoopMat/DP4a/FP16)
+    //    Random-Walk vs Analytical Burley vs CyBSSRDF (Tiny/Balanced/Ultra x CoopVec/CoopMat/DP4a/FP16)
     struct ResSpec { const char* label; uint32_t w; uint32_t h; };
     const std::array<ResSpec, 2> resolutions = {{
         {"1080p (1920x1080)", 1920u, 1080u},
@@ -212,7 +220,6 @@ int main(int argc, char** argv) {
         rp.width = res.w;
         rp.height = res.h;
         rp.spp = timingSpp;
-        rp.maxRwBounces = 16u;
         rp.seed = 42u;
         rp.closeupEar = true; // Dense SSS coverage (~60% active SSS pixels)
 
@@ -224,16 +231,25 @@ int main(int argc, char** argv) {
         (void)baseSess.uploadWeightsSync(host.queue(), host.commandPool(), models[1]);
 
         auto measureSceneMs = [&](cybssrdf::vk::VkBssrdfSession& sess, uint32_t method, bool preferCv) -> double {
+            // The random walk adds up one-sample submissions, short enough for the driver's time limit
+            cybssrdf::SceneRenderParams p = rp;
+            const uint32_t passes = (method == 0u) ? std::max(rp.spp, 1u) : 1u;
+            p.spp = std::max(rp.spp, 1u) / passes;
             std::vector<double> samples;
             for (int iter = 0; iter < 6; ++iter) {
-                (void)host.submitAndWait([&](VkCommandBuffer cmd) {
-                    prof.reset(cmd, 2u);
-                    prof.writeTimestamp(cmd, 0u, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
-                    (void)sess.recordRenderScene(cmd, dImg.slice(), dMask.slice(), rp, method, {}, preferCv);
-                    prof.writeTimestamp(cmd, 1u, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
-                });
-                auto ticks = prof.readResults(2u).value();
-                if (iter > 0) samples.push_back(prof.ticksToMs(ticks[0], ticks[1]));
+                double ms = 0.0;
+                for (uint32_t pass = 0u; pass < passes; ++pass) {
+                    p.seed = rp.seed + pass;
+                    (void)host.submitAndWait([&](VkCommandBuffer cmd) {
+                        prof.reset(cmd, 2u);
+                        prof.writeTimestamp(cmd, 0u, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+                        (void)sess.recordRenderScene(cmd, dImg.slice(), dMask.slice(), p, method, {}, preferCv);
+                        prof.writeTimestamp(cmd, 1u, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+                    });
+                    auto ticks = prof.readResults(2u).value();
+                    ms += prof.ticksToMs(ticks[0], ticks[1]);
+                }
+                if (iter > 0) samples.push_back(ms);
             }
             return median(samples);
         };
@@ -244,8 +260,11 @@ int main(int argc, char** argv) {
         });
 
         const double msRw = measureSceneMs(baseSess, 0u, false);
+        rp.maxRwBounces = 16u;
+        const double msRw16 = measureSceneMs(baseSess, 0u, false);
         const double msBurley = measureSceneMs(baseSess, 1u, false);
-        std::printf("  %-34s : %7.3f ms/frame  (1.00x baseline)\n", "Random-Walk 16-bounce (GT)", msRw);
+        std::printf("  %-34s : %7.3f ms/frame  (1.00x baseline)\n", "Random-Walk (ground truth)", msRw);
+        std::printf("  %-34s : %7.3f ms/frame  (%.2fx vs RW, loses light)\n", "Random-Walk cut at 16 bounces", msRw16, msRw / std::max(msRw16, 1e-6));
         std::printf("  %-34s : %7.3f ms/frame  (%.2fx vs RW)\n", "Analytical Burley (dipole)", msBurley, msRw / std::max(msBurley, 1e-6));
 
         const std::array<cybssrdf::Backend, 4> backends = {
@@ -319,7 +338,7 @@ int main(int argc, char** argv) {
         std::printf("\n");
     }
 
-    // 3. Quality validation & optional .ppm image dumps (Random-Walk 16-bounce 512 SPP GT vs Burley vs CyBSSRDF)
+    // 3. Quality validation & optional .ppm image dumps (Random-Walk 512 SPP GT vs Burley vs CyBSSRDF)
     {
         const uint32_t w = dumpW;
         const uint32_t h = (dumpW * 9u) / 16u;
@@ -343,20 +362,27 @@ int main(int argc, char** argv) {
             cybssrdf::SceneRenderParams rp{};
             rp.width = w;
             rp.height = h;
-            rp.spp = spp;
-            rp.maxRwBounces = 16u;
-            rp.seed = 1337u;
             rp.closeupEar = closeup;
-            (void)host.submitAndWait([&](VkCommandBuffer cmd) {
-                (void)sess.recordRenderScene(cmd, imgBuf.slice(), maskBuf.slice(), rp, method, {}, true);
-                ctx.barrierToHost(cmd);
-            });
-            std::vector<float> out(nPix * 3u);
-            (void)imgBuf.downloadHost(out.data(), imgBytes);
+            // The random walk averages several short submissions: a single one could exceed the
+            // driver's time limit on an integrated GPU.
+            const uint32_t passes = (method == 0u) ? std::max(spp / 8u, 1u) : 1u;
+            rp.spp = spp / passes;
+            std::vector<float> out(nPix * 3u, 0.0f), img(nPix * 3u);
+            for (uint32_t pass = 0u; pass < passes; ++pass) {
+                rp.seed = 1337u + pass;
+                (void)host.submitAndWait([&](VkCommandBuffer cmd) {
+                    (void)sess.recordRenderScene(cmd, imgBuf.slice(), maskBuf.slice(), rp, method, {}, true);
+                    ctx.barrierToHost(cmd);
+                });
+                (void)imgBuf.downloadHost(img.data(), imgBytes);
+                for (size_t i = 0u; i < out.size(); ++i) {
+                    out[i] += img[i] / static_cast<float>(passes);
+                }
+            }
             return out;
         };
 
-        std::printf("--- [3] Visual Quality vs Random-Walk 16-bounce (512 SPP) Ground Truth (%ux%u) ---\n", w, h);
+        std::printf("--- [3] Visual Quality vs Random-Walk (512 SPP) Ground Truth (%ux%u) ---\n", w, h);
         const auto imgGt = renderImg(sessBal, 0u, 512u, false);
         std::vector<uint32_t> maskU32(nPix);
         (void)maskBuf.downloadHost(maskU32.data(), maskBytes);

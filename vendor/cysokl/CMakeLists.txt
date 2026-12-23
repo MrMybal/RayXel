@@ -249,6 +249,7 @@ set(CYSOKL_SOURCES
     src/memory/Allocator.cpp
     src/thread/SpinLock.cpp
     src/thread/Thread.cpp
+    src/thread/AddressWait.cpp
     src/diag/Assert.cpp
     src/types/Version.cpp
     src/types/Status.cpp
@@ -289,6 +290,10 @@ target_include_directories(cysokl
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 target_link_libraries(cysokl PUBLIC Threads::Threads)
+if(WIN32)
+    # WaitOnAddress / WakeByAddress* (thread/AddressWait.h) are not in kernel32's import library.
+    target_link_libraries(cysokl PUBLIC synchronization)
+endif()
 target_compile_definitions(cysokl PUBLIC CYSOKL_TRACE_ENABLED=$<BOOL:${CYSOKL_TRACE}>)
 if(CYSOKL_TRACE)
     # Templates and application scopes must use the same runtime and instrumentation mode.

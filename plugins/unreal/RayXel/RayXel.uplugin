@@ -1,14 +1,15 @@
 {
     "FileVersion": 3,
-    "Version": 3,
-    "VersionName": "0.3.0",
+    "Version": 9,
+    "VersionName": "0.6.3",
     "FriendlyName": "RayXel",
-    "Description": "Render the editor level in a live RayXel Vulkan panel.",
+    "Description": "Render a level viewport with RayXel Vulkan and save multilayer EXRs.",
     "Category": "Rendering",
     "CreatedBy": "RayXel",
     "CanContainContent": false,
     "EnabledByDefault": true,
     "SupportedTargetPlatforms": [ "Win64" ],
+    "Plugins": [ { "Name": "Niagara", "Enabled": true } ],
     "Modules": [
         { "Name": "RayXel", "Type": "Editor", "LoadingPhase": "PostEngineInit", "PlatformAllowList": [ "Win64" ] }
     ]

@@ -36,8 +36,8 @@ struct InlineEvalPC {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void mainInlineEval(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+void mainInlineEval(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint i = cynnlLinearThreadIndex(gid, gtid, 64u);
     if (i >= gPC.sampleCount) return;
 
     NccQuery q = gQueries[i];

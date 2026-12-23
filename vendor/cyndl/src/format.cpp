@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <cyndl/core.hpp>
+#include "files.hpp"
 #include <bit>
 #include <fstream>
 #include <stdexcept>
@@ -45,14 +46,13 @@ void CpuNdlSession::save(const std::filesystem::path& path) const {
     weights(cfg_.ema ? net_.encEmaParams() : net_.encMasterParams());
     weights(cfg_.ema ? net_.mlpEmaParams() : net_.mlpMasterParams());
     word(cynnl::crc32(data));
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(data.data()), data.size());
-    out.close();
-    if (!out)
+    if (!detail::writeAtomic(path, data))
         throw std::runtime_error("Cannot write .cyndl");
 }
 CpuNdlSession CpuNdlSession::load(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in)
+        throw std::runtime_error("Cannot open " + path.string());
     auto bytes = in.tellg();
     require(bytes >= 60 && bytes <= limit);
     Vector<uint8_t> data(static_cast<size_t>(bytes));

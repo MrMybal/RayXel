@@ -18,7 +18,7 @@ public struct GpuPrimarySurface {
     public float4 geomNormalAndFlags; // xyz = geom normal, w = asfloat(flags: bit0=frontFace, bits1..4=matClass, bits5..28=ReSTIR instance)
 };
 
-// SoA Wavefront Path State (208 bytes per active pixel path)
+// SoA Wavefront Path State (212 bytes per active pixel path)
 public struct WavefrontPathState {
     public float3 radiance;
     public uint rngState;
@@ -44,7 +44,11 @@ public struct WavefrontPathState {
     public float padPath1;
     public float3 directSpecular;
     public float padPath2;
+    public float rayTMin; // start of the segment along the ray, past the sheets already crossed
 };
+
+// Scattering events before the current vertex. Zero as long as the camera ray goes straight.
+public uint pathDepth(WavefrontPathState st) { return st.bounce - ((st.flags >> 16u) & 0xFFu); }
 
 public static const uint kPathAlive = 1u << 0u;
 public static const uint kPathPrevDelta = 1u << 1u;
@@ -52,6 +56,10 @@ public static const uint kPathSawDiffuse = 1u << 2u;
 public static const uint kPathCausticChain = 1u << 3u;
 public static const uint kPathConverged = 1u << 4u;
 public static const uint kNdlTransmitted = 1u << 5u;
+public static const uint kPathNccCovered = 1u << 6u; // the last diffuse vertex has queried CyNCC
+// Sheets crossed without scattering (coverage, particles). They are path vertices for the AOVs but
+// not bounces, and the light they let through keeps the MIS state of the last scattering vertex.
+public static const uint kPathStraightShift = 16u;
 public static const uint kNdlQuality = 1u << 13u;
 public static const uint kNdlProbeHistory = 1u << 14u;
 public static const uint kNdlBackface = 1u << 31u; // primaryFlags of probe paths only
@@ -117,11 +125,11 @@ public struct WavefrontTrainVertex {
     public float3 normal;
     public float wiPdf;
     public float3 diffuseAlbedo;
-    public float pad0;
+    public float emissionR;     // of the surface itself, not in directRadiance
     public float3 specularAlbedo;
-    public float pad1;
+    public float emissionG;
     public float3 directRadiance;
-    public float pad2;
+    public float emissionB;
     public float3 bounceThroughput;
     public float pad3;
     public float3 wi;
@@ -264,9 +272,11 @@ public struct WavefrontParams {
     public uint ndlDim, ndlRays;
     public uint64_t ndlPrevious, ndlCurrent;
     public uint ndlResolvedIndex, ndlScreen;
-    public uint lensFrame, lensPad;
+    public uint lensFrame, areaLightCount; // lights a ray can hit are all below this index
     public RxLensSample* lensSamples;
     public uint lensSpp, lensSlot;
+    public uint64_t neuralMaterials; // RxNeuralMaterial*, read by WavefrontShadeNeural only
+    public uint64_t reserved;
 };
 
 // Host-side test volume for RayXel's two built-in scenes, in metres.
@@ -310,9 +320,18 @@ public struct WavefrontPushConstants {
     public WavefrontParams* params;
 };
 
+public float rayOffset(float3 p) {
+    return max(1e-4, 1e-5 * max(abs(p.x), max(abs(p.y), abs(p.z))));
+}
+
 public float3 offsetRayOrigin(float3 p, float3 geomN, float signDir) {
-    float scale = max(1e-4, 1e-5 * max(abs(p.x), max(abs(p.y), abs(p.z))));
-    return p + geomN * (signDir * scale);
+    return p + geomN * (signDir * rayOffset(p));
+}
+
+// Length of a visibility ray from offsetRayOrigin(p) to a point at this distance. The offset can bring the
+// origin closer to that point: without the margin, every target within 10 cm would occlude itself.
+public float segmentLength(float3 p, float dist) {
+    return max(dist * (1.0 - 1e-3) - 3.0 * rayOffset(p), 1e-4);
 }
 
 // Full-resolution queues can exceed Vulkan's 65535 workgroups per axis.

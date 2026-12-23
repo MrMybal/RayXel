@@ -3,7 +3,7 @@
 include(CMakeFindDependencyMacro)
 # The foundation dependency. The CySokl flavour (static / shared) must be the one CySkalyr was
 # built against: one CySokl copy per process.
-find_dependency(CySokl 0.3.1 CONFIG)
+find_dependency(CySokl 0.4.0 CONFIG)
 
 set(CySkalyr_TRACE_ENABLED @CYSKALYR_TRACE@)
 if(CySkalyr_TRACE_ENABLED)

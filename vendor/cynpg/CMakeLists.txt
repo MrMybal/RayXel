@@ -35,8 +35,9 @@ if(CYNPG_CYNGINE_STRICT)
     set(CYNPG_WARNINGS_AS_ERRORS ON)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
-option(CYNPG_USE_INSTALLED_CYNNL "Use find_package(CyNNL 0.4) instead of the CYNNL_DIR source tree" OFF)
-set(CYNNL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../CyNNL" CACHE PATH "CyNNL 0.4 source directory (add_subdirectory)")
+set(CYNPG_CYNNL_VERSION 0.4.2) # oldest CyNNL accepted; the installed package asks for the same one
+option(CYNPG_USE_INSTALLED_CYNNL "Use an installed CyNNL (find_package) instead of the CYNNL_DIR source tree" OFF)
+set(CYNNL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../CyNNL" CACHE PATH "CyNNL source tree, 0.4.2 or later")
 get_filename_component(CYNNL_DIR "${CYNNL_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 # Tier of a Cyngine build (CYNPG_CYNGINE_TIER): optimisation, NDEBUG and the engine's definitions.
 function(cynpg_apply_cyngine_tier target)
@@ -86,32 +87,52 @@ function(cynpg_apply_cyngine_strict target)
     cynpg_apply_cyngine_tier(${target})
 endfunction()
 
-if(NOT TARGET cynnl::core)
-    if(CYNPG_USE_INSTALLED_CYNNL)
-        find_package(CyNNL 0.4 CONFIG REQUIRED)
-    else()
-        if(NOT EXISTS "${CYNNL_DIR}/CMakeLists.txt")
-            message(FATAL_ERROR "CyNNL 0.4 is required. Set -DCYNNL_DIR=/path/to/CyNNL "
-                                "or -DCYNPG_USE_INSTALLED_CYNNL=ON with CMAKE_PREFIX_PATH")
-        endif()
-        set(CYNNL_ENABLE_VULKAN ${CYNPG_ENABLE_VULKAN} CACHE BOOL "" FORCE)
-        set(CYNNL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-        set(CYNNL_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-        # An installed CyNPG package needs its CyNNL dependency installed next to it.
-        set(CYNNL_INSTALL ${CYNPG_INSTALL} CACHE BOOL "" FORCE)
-        if(CYNPG_CYNGINE_STRICT)
-            set(CYNNL_CYNGINE_STRICT ON) # CyNNL compiles its own targets with the same options
-        endif()
-        add_subdirectory("${CYNNL_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/cynnl")
-        # CyNNL's own tier option is for a standalone CyNNL build: give its targets this build's tier.
-        foreach(_t IN ITEMS cynnl_core cynnl_vk cynnl_volk)
-            if(TARGET ${_t})
-                cynpg_apply_cyngine_tier(${_t})
-            endif()
-        endforeach()
-    endif()
+# CyNNL, through the import it shares with the libraries built on it (cmake/ImportCyNNL.cmake of
+# CyNNL): several of them fit in one build, the version is checked at configure time, and nothing is
+# written into the cache of the application.
+if(TARGET cynnl::core)
+    set(_cynpg_adds_cynnl FALSE)
+else()
+    set(_cynpg_adds_cynnl TRUE)
 endif()
-# The exact API level is checked at compile time with <cynnl/version.hpp> (src/core/session.cpp).
+if(CYNPG_USE_INSTALLED_CYNNL)
+    if(_cynpg_adds_cynnl)
+        find_package(CyNNL ${CYNPG_CYNNL_VERSION} CONFIG REQUIRED)
+    endif()
+elseif(NOT COMMAND cynnl_import)
+    if(NOT EXISTS "${CYNNL_DIR}/cmake/ImportCyNNL.cmake")
+        message(FATAL_ERROR "CyNNL ${CYNPG_CYNNL_VERSION} or later is required (not found in '${CYNNL_DIR}'). "
+                            "Set -DCYNNL_DIR=/path/to/CyNNL or -DCYNPG_USE_INSTALLED_CYNNL=ON with CMAKE_PREFIX_PATH")
+    endif()
+    include("${CYNNL_DIR}/cmake/ImportCyNNL.cmake")
+endif()
+if(CYNPG_CYNGINE_STRICT)
+    set(CYNNL_CYNGINE_STRICT ON) # CyNNL compiles its own targets with the same options
+endif()
+# An installed CyNPG package needs its CyNNL next to it, and cynnl_import() adds CyNNL without its
+# install rules. In that case the sources are added here, the same way (variables of this function);
+# cynnl_import() then checks them.
+function(cynpg_add_installable_cynnl)
+    set(CYNNL_ENABLE_VULKAN ${CYNPG_ENABLE_VULKAN})
+    set(CYNNL_BUILD_TESTS OFF)
+    set(CYNNL_BUILD_BENCHMARKS OFF)
+    set(CYNNL_INSTALL ON)
+    add_subdirectory("${CYNNL_DIR}" "${CMAKE_BINARY_DIR}/_cynnl")
+endfunction()
+if(_cynpg_adds_cynnl AND CYNPG_INSTALL AND NOT CYNPG_USE_INSTALLED_CYNNL)
+    cynpg_add_installable_cynnl()
+endif()
+cynnl_import(FOR CyNPG VERSION ${CYNPG_CYNNL_VERSION} VULKAN ${CYNPG_ENABLE_VULKAN})
+if(_cynpg_adds_cynnl AND NOT CYNPG_USE_INSTALLED_CYNNL)
+    # CyNNL's own tier option is for a standalone CyNNL build: give its targets this build's tier.
+    foreach(_t IN ITEMS cynnl_core cynnl_vk cynnl_volk)
+        if(TARGET ${_t})
+            cynpg_apply_cyngine_tier(${_t})
+        endif()
+    endforeach()
+endif()
+# The API level is also checked at compile time with <cynnl/version.hpp> (src/core/session.cpp), for a
+# host that compiles the sources itself.
 
 function(cynpg_configure target)
     cynpg_apply_cyngine_strict(${target})
@@ -135,9 +156,6 @@ set_target_properties(cynpg_core PROPERTIES EXPORT_NAME core DEBUG_POSTFIX d)
 cynpg_configure(cynpg_core)
 
 if(CYNPG_ENABLE_VULKAN)
-    if(NOT TARGET cynnl::vk)
-        message(FATAL_ERROR "The Vulkan build requires cynnl::vk (CyNNL 0.4 built with CYNNL_ENABLE_VULKAN)")
-    endif()
     set(CYNPG_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public" CACHE PATH "CyNPG public Slang module directory")
     set(CYNPG_SHADER_DIR "${PROJECT_BINARY_DIR}/generated" CACHE INTERNAL "Generated shader header directory")
     option(CYNPG_EMBED_SPIRV "Embed the SPIR-V of CyNPG's compute programs in cynpg_vk" ON)
@@ -212,6 +230,24 @@ if(CYNPG_BUILD_TESTS)
     target_link_libraries(cynpg-tests-cpu PRIVATE cynpg::core)
     cynpg_configure(cynpg-tests-cpu)
     add_test(NAME cynpg-tests-cpu COMMAND cynpg-tests-cpu)
+    # CyNPG in a build shared with other libraries based on CyNNL (configuration only).
+    if(PROJECT_IS_TOP_LEVEL AND NOT CYNPG_USE_INSTALLED_CYNNL)
+        foreach(_case IN ITEMS import present old)
+            add_test(NAME cynpg-cmake-${_case}
+                COMMAND "${CMAKE_COMMAND}" --fresh -S "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/shared_cynnl"
+                        -B "${CMAKE_BINARY_DIR}/cmake-tests/${_case}" -G "${CMAKE_GENERATOR}" "-DCASE=${_case}"
+                        "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" -DCMAKE_BUILD_TYPE=Release
+                        "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                        "-DCYNNL_DIR=${CYNNL_DIR}")
+            # Outside of a developer shell the compiler cannot run: nothing to learn about CyNPG.
+            set_tests_properties(cynpg-cmake-${_case} PROPERTIES
+                SKIP_REGULAR_EXPRESSION "is not able to compile a simple test program")
+        endforeach()
+        set_tests_properties(cynpg-cmake-import cynpg-cmake-present PROPERTIES
+            PASS_REGULAR_EXPRESSION "shared CyNNL: ok")
+        set_tests_properties(cynpg-cmake-old PROPERTIES
+            PASS_REGULAR_EXPRESSION "CyNNL >= 0.4.2 is required")
+    endif()
     if(CYNPG_ENABLE_VULKAN)
         add_subdirectory(tests/vulkan)
     endif()
@@ -263,7 +299,6 @@ if(CYNPG_INSTALL)
     install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/cynpg/licenses" RENAME CyNPG-LICENSE)
     install(EXPORT CyNPGTargets NAMESPACE cynpg:: FILE CyNPGTargets.cmake
         DESTINATION "${CYNPG_INSTALL_CMAKEDIR}")
-    set(CYNPG_CYNNL_VERSION 0.4)
     configure_package_config_file(cmake/CyNPGConfig.cmake.in
         "${PROJECT_BINARY_DIR}/CyNPGConfig.cmake"
         INSTALL_DESTINATION "${CYNPG_INSTALL_CMAKEDIR}"

@@ -105,7 +105,7 @@ float step(cynnl::CpuNetwork &net, std::span<const Example> batch, Loss loss, bo
 } // namespace
 void train(const std::filesystem::path &path, Mode m) {
     auto data = examples(m, 0, 3), val = examples(m, 3, 4);
-    std::ofstream report(path.string() + ".csv");
+    std::ofstream report(path.string() + ".csv", std::ios::binary);
     report << "variant,width,steps,validation_loss\n";
     float best = INFINITY;
     for (int variant = 0; variant < 6; ++variant) {

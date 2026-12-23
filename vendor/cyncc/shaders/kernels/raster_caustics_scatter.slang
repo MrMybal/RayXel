@@ -21,8 +21,8 @@ struct RasterScatterPC {
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
-void mainScatterRasterGrid(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+void mainScatterRasterGrid(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint idx = cynnlLinearThreadIndex(gid, gtid, 128u);
     uint count = min(gActiveCount[0], gScatterPC.maxSamples);
     if (idx >= count) return;
 

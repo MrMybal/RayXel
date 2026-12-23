@@ -94,8 +94,43 @@ template <Real T> struct TCapsule {
 static_assert(sizeof(TTriangle<f32>) == 36 && sizeof(TCapsule<f32>) == 28 &&
               std::is_trivially_copyable_v<TTriangle<f32>>);
 
+namespace detail {
+
+/// closestPoint for a triangle without a reliable normal (its vertices are aligned, or nearly so):
+/// the best of its edges and of the foot of `point` on its face, whose weights are positive. All of
+/// them are points of the triangle, so rounding cannot send the answer away from it.
+template <Real T>
+[[nodiscard]] constexpr TVec3<T> closestPointOnThin(const TTriangle<T>& triangle, const TVec3<T>& point,
+                                                    const TVec3<T>& normal) noexcept {
+    TVec3<T> best = closestPoint(TSegment<T>{triangle.a, triangle.b}, point);
+    T bestSquared = distanceSquared(best, point);
+    const auto consider = [&](const TVec3<T>& candidate) constexpr noexcept {
+        const T squared = distanceSquared(candidate, point);
+        if (bestSquared > squared) {
+            best = candidate;
+            bestSquared = squared;
+        }
+    };
+    consider(closestPoint(TSegment<T>{triangle.b, triangle.c}, point));
+    consider(closestPoint(TSegment<T>{triangle.a, triangle.c}, point));
+    const TVec3<T> toA = triangle.a - point;
+    const TVec3<T> toB = triangle.b - point;
+    const TVec3<T> toC = triangle.c - point;
+    const T weightA = dot(normal, cross(toB, toC));
+    const T weightB = dot(normal, cross(toC, toA));
+    const T weightC = dot(normal, cross(toA, toB));
+    if (weightA > T(0) && weightB > T(0) && weightC > T(0)) {
+        const T sum = (weightA + weightB) + weightC;
+        consider(triangle.pointAt(weightB / sum, weightC / sum));
+    }
+    return best;
+}
+
+} // namespace detail
+
 /// The point of the triangle (edges and vertices included) nearest to `point`, by classifying
-/// `point` against the Voronoi regions of the vertices, the edges and the face.
+/// `point` against the Voronoi regions of the vertices, the edges and the face. A triangle reduced
+/// to a segment or a point is one: the answer is on it.
 template <Real T>
 [[nodiscard]] constexpr TVec3<T> closestPoint(const TTriangle<T>& triangle, const TVec3<T>& point) noexcept {
     const TVec3<T> ab = triangle.b - triangle.a;
@@ -113,8 +148,8 @@ template <Real T>
         return triangle.b; // vertex region B
     }
     const T vc = d1 * d4 - d3 * d2;
-    if (T(0) >= vc && d1 >= T(0) && T(0) >= d3) {
-        return triangle.a + ab * (d1 / (d1 - d3)); // edge AB
+    if (T(0) >= vc && d1 >= T(0) && T(0) >= d3 && d1 > d3) {
+        return triangle.a + ab * (d1 / (d1 - d3)); // edge AB, unless a == b
     }
     const TVec3<T> cp = point - triangle.c;
     const T d5 = dot(ab, cp);
@@ -130,13 +165,45 @@ template <Real T>
     if (T(0) >= va && (d4 - d3) >= T(0) && (d5 - d6) >= T(0)) {
         return triangle.b + (triangle.c - triangle.b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6))); // edge BC
     }
-    const T denominator = T(1) / ((va + vb) + vc); // inside the face
-    return (triangle.a + ab * (vb * denominator)) + ac * (vc * denominator);
+    // Above the face: straight down along the normal. The barycentric form a + ab * v + ac * w rounds
+    // at the scale of the triangle, which tilts the direction from the point to a large face.
+    const TVec3<T> normal = cross(ab, ac);
+    const T normalSquared = lengthSquared(normal);
+    if (!(normalSquared > T(64) * Constants<T>::epsilon * (lengthSquared(ab) * lengthSquared(ac)))) {
+        return detail::closestPointOnThin(triangle, point, normal); // the regions above were noise
+    }
+    return point - normal * (dot(ap, normal) / normalSquared);
 }
 template <Real T>
 [[nodiscard]] constexpr T distanceSquared(const TTriangle<T>& triangle, const TVec3<T>& point) noexcept {
     return distanceSquared(closestPoint(triangle, point), point);
 }
+
+namespace detail {
+
+/// Parameter in [0, 1] of the point of the line r + s * d1 nearest to the line t * d2 (0 when they
+/// are parallel): dot(n, cross(d2, r)) / lengthSquared(n) with n = cross(d1, d2). The textbook
+/// (b * f - c * e) / (a * e - b * b) is the same ratio, but for nearly parallel lines its
+/// cancellations leave only noise. Here the points it gives are then as close as rounding allows.
+template <Real T>
+[[nodiscard]] constexpr T nearestOnFirstLine(const TVec3<T>& d1, const TVec3<T>& d2, const TVec3<T>& r) noexcept {
+#if defined(__clang__)
+    const TVec3<T> n = cross(d1, d2);
+    const T numerator = dot(n, cross(d2, r));
+    const T denominator = lengthSquared(n);
+#else
+    // The same operations by components: GCC and MSVC would write the vectors to memory for the
+    // register form of cross() and wait for them.
+    const T x = d1.y * d2.z - d1.z * d2.y;
+    const T y = d1.z * d2.x - d1.x * d2.z;
+    const T z = d1.x * d2.y - d1.y * d2.x;
+    const T numerator = (x * (d2.y * r.z - d2.z * r.y) + y * (d2.z * r.x - d2.x * r.z)) + z * (d2.x * r.y - d2.y * r.x);
+    const T denominator = (x * x + y * y) + z * z;
+#endif
+    return denominator > T(0) ? saturate(numerator / denominator) : T(0);
+}
+
+} // namespace detail
 
 /// The closest points of two segments, and their parameters in [0, 1].
 template <Real T> struct SegmentPair {
@@ -166,8 +233,7 @@ template <Real T>
             s = saturate(-c / a);
         } else {
             const T b = dot(d1, d2);
-            const T denominator = a * e - b * b; // >= 0; 0 for parallel segments
-            s = denominator > T(0) ? saturate((b * f - c * e) / denominator) : T(0);
+            s = detail::nearestOnFirstLine(d1, d2, r);
             t = (b * s + f) / e;
             if (T(0) > t) {
                 t = T(0);

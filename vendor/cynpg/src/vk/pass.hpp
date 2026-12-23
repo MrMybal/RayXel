@@ -20,6 +20,10 @@ class ComputePass {
     // (shaders index with cynnlLinearThreadIndex).
     cynnl::Status record(VkCommandBuffer, std::span<const cynnl::vk::BufferSlice>, const void* push,
                          uint64_t groups);
+    // Same with the VkDispatchIndirectCommand at `args` (its writes visible to the indirect stage).
+    cynnl::Status recordIndirect(const cynnl::vk::VkContext&, VkCommandBuffer,
+                                 std::span<const cynnl::vk::BufferSlice>, const void* push,
+                                 const cynnl::vk::BufferSlice& args);
     // Only after every command buffer recorded while `slot` was current has completed.
     void beginFrame(uint32_t slot) noexcept;
     [[nodiscard]] bool valid() const noexcept { return kernel_.valid(); }

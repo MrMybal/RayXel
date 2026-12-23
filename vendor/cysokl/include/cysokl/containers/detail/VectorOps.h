@@ -10,6 +10,7 @@
 #include "cysokl/types/Primitives.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -40,6 +41,26 @@ void relocateRange(T* src, usize n, T* dest) {
         std::destroy(src, src + n);
     }
 }
+
+/// `It` walks over an array of T, and constructing a T from its elements only copies their bytes: a
+/// whole range can then be copied at once.
+template <typename It, typename T>
+concept BulkCopySource =
+    std::contiguous_iterator<It> && std::same_as<std::iter_value_t<It>, T> && std::is_trivially_copyable_v<T> &&
+    std::is_trivially_constructible_v<T, std::iter_reference_t<It>> &&
+    std::convertible_to<std::add_pointer_t<std::iter_reference_t<It>>, const T*>; // no volatile source
+
+/// Constructs [dest, dest + n) from the n elements at `first`. The ranges may overlap.
+template <typename T, BulkCopySource<T> It>
+void bulkCopy(It first, usize n, T* dest) noexcept {
+    if (n != 0) {
+        std::memmove(static_cast<void*>(dest), static_cast<const void*>(std::to_address(first)), n * sizeof(T));
+    }
+}
+
+/// Copying a T only copies its bytes: filling a range needs no rollback and no running count.
+template <typename T>
+inline constexpr bool kBulkFillable = std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T>;
 
 /// Destroys [first, first + n).
 template <typename T>

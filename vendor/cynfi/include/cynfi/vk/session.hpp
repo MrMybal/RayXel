@@ -93,6 +93,15 @@ struct VkFrameInputs {
     BufferSlice mvPrev1To0{};      // Optional (Extrap acceleration)
     BufferSlice uiOverlay{};       // Optional (HUD RGBA overlay)
     bool        uiPremultiplied = false;
+
+    // Optional host IDs of color0 / color1 (0 = unknown, never reused), as in CpuFrameInputs. An ID
+    // names one image content: when frameId0 equals the previous call's frameId1 (streaming
+    // (I0,I1) -> (I1,I2)), or a call repeats the same IDs, recordPrepareFlow keeps the luma pyramids it
+    // already recorded instead of building them again. The reuse follows the RECORDING order: submit the
+    // command buffers in the order they were recorded, and after discarding one that holds a
+    // recordPrepareFlow (or resubmitting an older one), give 0 for both IDs of the next pair.
+    uint64_t    frameId0 = 0;
+    uint64_t    frameId1 = 0;
 };
 
 // Optional GPU timestamp query slots recorded per stage when a profiler is passed.
@@ -104,6 +113,16 @@ struct VkFrameInputs {
 struct VkStageTimestampSlots {
     const VkTimestampProfiler* profiler = nullptr;
     uint32_t baseQuery = 0; // Uses 8 consecutive queries [baseQuery .. baseQuery+7]
+};
+
+// Optional arguments of recordTrainStepFromWarp.
+struct NfiTrainStepOptions {
+    // Frame size of the sample, 0 = the session's. Any shape whose pixel count fits in the session.
+    uint32_t width  = 0;
+    uint32_t height = 0;
+    // WarpResult::exposureScale of a sample warped on the CPU. <= 0: the scale measured by the last
+    // recordPrepareFlow of this session (1 when there was none).
+    float exposureScale = 0.0f;
 };
 
 // Non-owning Vulkan 1.3 + Slang NFI session.
@@ -152,7 +171,8 @@ public:
     [[nodiscard]] Status recordUploadModelPackage(VkCommandBuffer cmd, const NfiModelPackage& pkg,
                                                   const StagingRange& staging);
 
-    // Pipeline thresholds (scene cut, flow, warp) used by the next record* calls.
+    // Pipeline thresholds (scene cut, flow, warp) used by the next record* calls. The extrapolation
+    // guardrail (WarpConfig::extrapMaxSafeFlowPx) is measured by recordPrepareFlow.
     [[nodiscard]] Status setPipelineConfig(const NfiPipelineConfig& config);
     [[nodiscard]] const NfiPipelineConfig& pipelineConfig() const noexcept;
 
@@ -215,7 +235,8 @@ public:
                                  BufferSlice gtColorBuf,
                                  float tOrDt,
                                  GenerationMode mode,
-                                 const NfiLossConfig& lossCfg);
+                                 const NfiLossConfig& lossCfg,
+                                 const NfiTrainStepOptions& options = {});
 
     // Non-blocking loss readback: copies the 4-byte mean loss of the last recorded train step into
     // `dst` (any offset multiple of 4, TRANSFER_DST usage), barriers included. Read it after the fence.
@@ -224,11 +245,15 @@ public:
     // Non-blocking scene-cut readback: copies the statistics of the last recordPrepareFlow into `dst`
     // (kSceneCutStatsBytes, TRANSFER_DST usage), barrier to the host included. After the submission
     // completed, decodeSceneCutStats(the bytes).
-    static constexpr uint64_t kSceneCutStatsBytes = 32;
+    static constexpr uint64_t kSceneCutStatsBytes = 40;
     [[nodiscard]] Status recordSceneCutStatsReadback(VkCommandBuffer cmd, BufferSlice dst) const;
     [[nodiscard]] static Result<SceneCutStats> decodeSceneCutStats(const void* data, uint64_t bytes);
 
-    // Diagnostics: buffers of the last recorded passes (valid until the session is destroyed).
+    // Diagnostics: buffers of the last recorded passes (valid until the session is destroyed). The next
+    // recordPrepareFlow / recordSynthesizeFrame reuses the memory of the warped colours for its own
+    // intermediates: read them after a recordSynthesizeFrame and before the next record* call.
+    // The w channels of the warped colours are not alpha: warp0.w is the analytical blend weight of
+    // warp1, warp1.w the depth of the visible surface or -1 where neither stream covers the pixel.
     [[nodiscard]] BufferSlice           lastFlow0To1Buffer() const noexcept;
     [[nodiscard]] BufferSlice           lastFlow1To0Buffer() const noexcept;
     [[nodiscard]] BufferSlice           lastFbErr0Buffer() const noexcept;
@@ -251,6 +276,9 @@ public:
     [[nodiscard]] const cynnl::vk::VkNetwork* network(NfiNetworkSlot slot) const noexcept;
     [[nodiscard]] bool     hasInterpNetwork() const noexcept;
     [[nodiscard]] bool     hasExtrapNetwork() const noexcept;
+    // Luma pyramids recorded since creation (2 per frame pair without frame IDs, fewer when
+    // VkFrameInputs::frameId0/1 let the session reuse them).
+    [[nodiscard]] uint32_t pyramidBuildCount() const noexcept;
     [[nodiscard]] uint64_t allocatedDeviceMemoryBytes() const noexcept;
 
 private:

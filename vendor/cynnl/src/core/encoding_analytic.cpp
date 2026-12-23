@@ -3,6 +3,8 @@
 
 #include "cynnl/core/encoding.hpp"
 
+#include "portable_math.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -108,8 +110,8 @@ public:
                     float halfScale = 0.5f; // 2^(k-1), exact
                     for (uint32_t k = 0; k < L; ++k) {
                         const float phase = kFrequencyTwoPi * frequencyReduceTurns(x * halfScale);
-                        out[o++] = std::sin(phase);
-                        out[o++] = std::cos(phase);
+                        detail::portableSinCos(phase, out[o], out[o + 1u]);
+                        o += 2u;
                         halfScale *= 2.0f;
                     }
                 }
@@ -151,7 +153,9 @@ public:
                         const float phase = kFrequencyTwoPi * frequencyReduceTurns(x * halfScale);
                         const float dSin = dOut[o++];
                         const float dCos = dOut[o++];
-                        acc += freq * (dSin * std::cos(phase) - dCos * std::sin(phase));
+                        float sinP = 0.0f, cosP = 0.0f;
+                        detail::portableSinCos(phase, sinP, cosP);
+                        acc += freq * (dSin * cosP - dCos * sinP);
                         freq *= 2.0f;
                         halfScale *= 2.0f;
                     }
@@ -198,7 +202,7 @@ public:
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = sanitizeInput(in[d]);
+                    const float x = triangleWaveInput(in[d]);
                     float scale = 1.0f;
                     for (uint32_t k = 0; k < L; ++k) {
                         const float p = x * scale;
@@ -237,7 +241,7 @@ public:
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = sanitizeInput(in[d]);
+                    const float x = triangleWaveInput(in[d]);
                     float scale = 1.0f;
                     float acc = dIn[d];
                     for (uint32_t k = 0; k < L; ++k) {
@@ -373,6 +377,10 @@ public:
                     x *= invLen;
                     y *= invLen;
                     z *= invLen;
+                } else {
+                    x = sphericalHarmonicsInput(x);
+                    y = sphericalHarmonicsInput(y);
+                    z = sphericalHarmonicsInput(z);
                 }
 
                 // L >= 1 (band 0)
@@ -436,6 +444,10 @@ public:
                     x *= invLen;
                     y *= invLen;
                     z *= invLen;
+                } else {
+                    x = sphericalHarmonicsInput(x);
+                    y = sphericalHarmonicsInput(y);
+                    z = sphericalHarmonicsInput(z);
                 }
 
                 // Band 1 derivatives

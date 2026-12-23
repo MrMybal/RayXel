@@ -576,11 +576,17 @@ struct BlasGeometryInput {
     OmmInputDesc omm{};
 };
 
+struct BlasBuildStats {
+    u64 buildBytes = 0;
+    u64 residentBytes = 0;
+};
+
 struct BlasDesc {
     std::vector<BlasGeometryInput> geometries;
     bool allowUpdate = false;
     bool preferFastTrace = true;
     std::string debugName;
+    bool compact = false;
 };
 
 struct ClasClusterInput {
@@ -603,7 +609,7 @@ struct ClasBlasDesc {
 };
 
 struct TlasInstanceDesc {
-    // 3x4 row-major transform matrix (camera-relative on GPU!)
+    // 3x4 row-major transform matrix (in TLAS space)
     std::array<f32, 12> transformRowMajor{
         1.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 1.0f, 0.0f, 0.0f,
@@ -612,6 +618,7 @@ struct TlasInstanceDesc {
     u32 instanceCustomIndex = 0u;
     u8 mask = 0xFFu;
     bool forceOpaque = false;
+    bool forceNoOpaque = false; // ray queries see every triangle as a candidate; wins over forceOpaque
     AccelerationStructureHandle blas{};
 };
 

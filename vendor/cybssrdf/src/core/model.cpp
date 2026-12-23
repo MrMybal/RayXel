@@ -3,6 +3,8 @@
 
 #include "cybssrdf/core/model.hpp"
 
+#include <string>
+
 namespace cybssrdf {
 
 cynnl::NetworkConfig makePresetNetworkConfig(ModelPreset preset,
@@ -53,6 +55,22 @@ cynnl::NetworkConfig makePresetNetworkConfig(ModelPreset preset,
     return cfg;
 }
 
+Status validateBssrdfNetwork(const cynnl::NetworkConfig& cfg) {
+    if (cfg.encoding.type != cynnl::EncodingType::Identity || cfg.encoding.inputDim != kFeatureDim) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "BssrdfModel: the network must read the 16 features directly (Identity encoding)");
+    }
+    if (cfg.mlp.outputDim != kOutputDim) {
+        return Status::error(StatusCode::InvalidArgument, "BssrdfModel: the network must have 16 outputs");
+    }
+    if (cfg.mlp.hiddenWidth != 16u && cfg.mlp.hiddenWidth != 32u && cfg.mlp.hiddenWidth != 48u) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "BssrdfModel: the hidden width must be 16, 32 or 48, not "
+                             + std::to_string(cfg.mlp.hiddenWidth));
+    }
+    return Status::success();
+}
+
 Result<BssrdfModel> BssrdfModel::create(ModelPreset preset,
                                         MaterialPreset material,
                                         uint64_t seed,
@@ -75,9 +93,8 @@ Result<BssrdfModel> BssrdfModel::fromNetwork(cynnl::CpuNetwork network,
                                              ModelPreset preset,
                                              MaterialPreset material,
                                              const CybssrdfMetadata& metadata) {
-    if (network.inputDim() != kFeatureDim || network.outputDim() != kOutputDim) {
-        return Status::error(StatusCode::InvalidArgument,
-                             "BssrdfModel: CyNNL network dimensions must be 16 -> 16");
+    if (auto st = validateBssrdfNetwork(network.config()); !st.ok()) {
+        return st;
     }
     if (metadata.featureDim != kFeatureDim || metadata.outputDim != kOutputDim || metadata.numLobes != kNumLobes) {
         return Status::error(StatusCode::InvalidFormat,

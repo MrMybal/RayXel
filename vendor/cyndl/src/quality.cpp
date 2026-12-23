@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <cyndl/quality.hpp>
+#include "files.hpp"
 #include <bit>
 #include <fstream>
 #include <stdexcept>
@@ -31,8 +32,9 @@ cynnl::NetworkConfig qualityNetwork(const QualityConfig& c, uint i) {
         n.encoding.slices.erase(n.encoding.slices.begin() + 1);
     n.mlp.outputDim = c.separate ? (i == 0 && !c.guided ? 3 : 6) : 9;
     n.loss = cynnl::LossType::External;
-    n.optimizer.learningRate = .006f;
-    n.optimizer.encodingLearningRate = .008f;
+    n.optimizer.learningRate = c.mlpRate;
+    n.optimizer.encodingLearningRate = c.gridRate;
+    n.ema.biasCorrectedWarmup = c.emaWarmup;
     n.seed = c.seed + uint64_t(i);
     return n;
 }
@@ -110,7 +112,7 @@ float QualityModel::train(std::span<const QualitySurface> g, std::span<const Qua
             float t = y[j][k], z = grad[k];
             if (t >= 0)
                 squared += (t - z) * (t - z);
-            grad[k] = qGradient(z, t, cfg_.logHDR) / float(grad.size());
+            grad[k] = qGradient(z, t, cfg_.logHDR, cfg_.rawGradient) / float(grad.size());
         }
         auto r = networks_[j].trainStepFromOutputGrad(x, grad, uint(samples.size()), 0, 1.f,
                                                       squared / float(grad.size()));
@@ -148,7 +150,7 @@ Vector<Radiance> QualityModel::infer(std::span<const QualitySurface> g, std::spa
     }
     return result;
 }
-// Version 3 is an inference snapshot. No implicit interpretation as six-output weights.
+// Versions 3 (quality), 4 (guided) and 5 (stable diffuse) are inference snapshots.
 namespace {
 using Bytes = Vector<uint8_t>;
 Bytes header(const QualityConfig& cfg) {
@@ -189,10 +191,7 @@ void QualityModel::save(const std::filesystem::path& path) const {
     auto crc = cynnl::crc32(bytes);
     for (int i = 0; i < 4; ++i)
         bytes.push_back(uint8_t(crc >> (8 * i)));
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    out.close();
-    require(bool(out), "Cannot save quality weights");
+    require(detail::writeAtomic(path, bytes), "Cannot save quality weights");
 }
 QualityModel QualityModel::load(const std::filesystem::path& path, const QualityConfig& expected) {
     QualityModel q(expected);
@@ -201,11 +200,17 @@ QualityModel QualityModel::load(const std::filesystem::path& path, const Quality
     for (auto& n : q.networks_)
         len += 2 * (n.encMasterParams().size() + n.mlpMasterParams().size());
     std::ifstream in(path, std::ios::binary | std::ios::ate);
+    require(in.is_open(), "Cannot open quality weights");
     require(in.tellg() == std::streamoff(len), "Incompatible quality file length");
     Bytes b(len);
     in.seekg(0);
     in.read(reinterpret_cast<char*>(b.data()), len);
-    require(bool(in) && std::equal(h.begin(), h.end(), b.begin()), "Incompatible quality header");
+    // The EMA decay only drives later training. It keeps its place in the header
+    // for older readers, and any expected value loads.
+    const size_t decay = 44;
+    require(bool(in) && std::equal(h.begin(), h.begin() + decay, b.begin()) &&
+                std::equal(h.begin() + decay + 4, h.end(), b.begin() + decay + 4),
+            "Incompatible quality header");
     uint crc = cynnl::crc32({b.data(), len - 4});
     for (uint k = 0; k < 4; k++)
         require(b[len - 4 + k] == uint8_t(crc >> (8 * k)), "Quality CRC");
@@ -225,5 +230,45 @@ QualityModel QualityModel::load(const std::filesystem::path& path, const Quality
     }
     q.frozen_ = true;
     return q;
+}
+Bounds QualityModel::snapshotBounds(const std::filesystem::path& path) {
+    std::array<uint8_t, 44> bytes{};
+    std::ifstream in(path, std::ios::binary);
+    require(in.is_open(), "Cannot open quality weights");
+    in.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+    auto word = [&](uint i) {
+        return bytes[4 * i] | uint(bytes[4 * i + 1]) << 8 | uint(bytes[4 * i + 2]) << 16 | uint(bytes[4 * i + 3]) << 24;
+    };
+    require(bool(in) && word(0) == 0x4c444e43 && word(1) >= 3 && word(1) <= 5, "Incompatible quality header");
+    std::array<float, 6> b;
+    for (uint i = 0; i < 6; ++i)
+        b[i] = std::bit_cast<float>(word(5 + i));
+    return {{b[0], b[1], b[2]}, {b[3], b[4], b[5]}};
+}
+QualityModel QualityModel::loadHybrid(const std::filesystem::path& path, const QualityConfig& expected,
+                                      float mlpRate, float gridRate) {
+    auto cfg = expected;
+    // A trained EMA should not be 9/11 overwritten by the first fresh Adam step.
+    cfg.emaWarmup = false;
+    cfg.mlpRate = mlpRate;
+    cfg.gridRate = gridRate;
+    // The grids start from trained values. The plain gradient measured better there.
+    cfg.rawGradient = false;
+    auto model = load(path, cfg);
+    model.frozen_ = false;
+    return model;
+}
+QualityModel QualityModel::loadDecoder(const std::filesystem::path& path, const QualityConfig& expected) {
+    auto source = expected;
+    source.base.bounds = snapshotBounds(path);
+    const auto trained = load(path, source);
+    QualityModel model(expected);
+    for (uint k = 0; k < expected.count(); ++k) {
+        auto& n = model.networks_[k];
+        n.mlpMasterParams() = trained.networks_[k].mlpMasterParams();
+        n.mlpEmaParams() = n.mlpMasterParams();
+        n.syncDerivedWeights();
+    }
+    return model;
 }
 } // namespace cyndl

@@ -64,6 +64,29 @@ void* alignedAlloc(usize size, usize alignment) noexcept {
     return ptr;
 }
 
+void* processAlloc(usize size, usize alignment) noexcept {
+    const AllocatorHooks* hooks = gHooks.load(std::memory_order_acquire);
+    if (hooks == nullptr || hooks->allocateForProcess == nullptr) {
+        return alignedAlloc(size, alignment);
+    }
+    if (size == 0) {
+        return nullptr;
+    }
+    if (alignment < alignof(std::max_align_t)) {
+        alignment = alignof(std::max_align_t);
+    }
+    if (!isPow2(alignment)) {
+        return nullptr;
+    }
+    CYSOKL_TRACE_SCOPE("CySokl/Memory/Allocate");
+    CYSOKL_TRACE_VALUE_SET(kAllocationBytes, size);
+    void* ptr = hooks->allocateForProcess(size, alignment, hooks->user);
+    if (ptr != nullptr && !gInUse.load(std::memory_order_relaxed)) {
+        gInUse.store(true, std::memory_order_relaxed);
+    }
+    return ptr;
+}
+
 void alignedFree(void* ptr) noexcept {
     if (ptr == nullptr) {
         return;

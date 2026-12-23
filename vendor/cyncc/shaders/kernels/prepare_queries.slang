@@ -23,8 +23,8 @@ struct PrepareQueriesPC {
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
-void mainPrepareQueries(uint3 tid : SV_DispatchThreadID) {
-    uint qi = tid.x;
+void mainPrepareQueries(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint qi = cynnlLinearThreadIndex(gid, gtid, 128u);
     uint total = min(gQueryCount[0], gPC.maxQueries);
     if (qi >= total) return;
 

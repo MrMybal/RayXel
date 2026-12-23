@@ -5,25 +5,33 @@ description: Choisir un pipeline, régler ses modules et lire les compteurs de p
 section: RayXel
 parent: overview
 order: 1
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Choisir un point de départ {#choose}
 
 | Objectif | Point de départ | Ce qu’il faut observer |
 | --- | --- | --- |
-| Image fixe | **Presets**, puis **Balanced** ou **Quality** | Wavefront accumule les échantillons. Laissez la caméra immobile avant de juger le résultat d’OIDN. |
-| Explorer la lumière | **Pipeline**, puis ReSTIR DI/GI ou ReSTIR PT | Comparez la première image à la vue stabilisée. Les deux modes réutilisent des échantillons entre pixels et entre images. |
+| Image fixe | **Préréglages**, puis **Équilibré** ou **Qualité** | Wavefront accumule les échantillons. Laissez la caméra immobile avant de juger le résultat d’OIDN. |
+| Explorer la lumière | **Rendu**, puis ReSTIR DI/GI ou ReSTIR PT | Comparez la première image à la vue stabilisée. Les deux modes réutilisent des échantillons entre pixels et entre images. |
 | Essayer une représentation neuronale de la scène | `RayXel-CyNDL-Jeu.cmd` | Observez l’évolution de la lumière pendant la mise à jour des sondes. Réglez le nombre d’échantillons dans **CyNDL**. |
-| Évaluer les caches neuronaux | **Mods → Neural-Lab** | Testez un module à la fois avec le même cadrage sous Wavefront. |
+| Évaluer les caches neuronaux | **Préréglages → Neural-Lab** | Testez un module à la fois avec le même cadrage sous Wavefront. |
 
-Un preset charge des réglages par défaut. Un mod est un fichier texte `.rxmod` qui sélectionne un preset et remplace certains de ses réglages. Chargez d’abord le preset, ajustez **Modules** et **Débruitage**, puis utilisez **Mods → Enregistrer la configuration** pour garder le résultat. Une entrée grisée indique une incompatibilité ou une dépendance manquante.
+Un preset charge des réglages par défaut. Un mod est un fichier texte `.rxmod` qui sélectionne un preset et remplace certains de ses réglages. Chargez d’abord le preset, ajustez **Modules neuronaux** et **Débruitage**, puis utilisez **Préréglages → Enregistrer les réglages actuels** pour garder le résultat. Une entrée grisée indique une incompatibilité ou une dépendance manquante.
 
 ## Comparer la même image {#compare}
 
 Lancez `RayXel-Live.cmd` pour essayer ReSTIR PT avec CyNKP. **Tab** place le brut à gauche et le résultat traité à droite. Faites glisser le séparateur avec le bouton droit. **F7** affiche le brut et **1** le résultat traité. En reconstruction 2×, la grille tracée a la moitié de la résolution affichée sur chaque axe.
 
 Utilisez **K** pour activer CyNKP, **M** pour son mode rapide et **U** pour la reconstruction 2× si disponible. Cy3DGNE renforce les détails. CyNFI insère des images intermédiaires pendant la lecture. Quittez la vue séparée pour les voir.
+
+Le menu **Affichage** montre les passes de lumière et de surface. **Image** règle le rendu des tons et l’exposition. Ces changements s’appliquent tout de suite, même en pause, et ne relancent pas une image terminée.
+
+## Essayer les modèles déjà appris {#learned}
+
+**CyNDL → Départ du profil Jeu** choisit entre un réseau vierge, un décodeur appris sur d’autres scènes et les poids fournis pour Sponza et Jungle. La correction par des chemins tracés rapproche l’image du path tracing, avec plus de rayons par image.
+
+La scène **Matériaux neuronaux** montre un vernis automobile, un velours, un métal brossé et un tissage CyNM. Affichez-la avec **Path tracing progressif**. ReSTIR et CyNDL remplacent ces matériaux par une approximation OpenPBR.
 
 ## Lire la barre de titre {#time}
 

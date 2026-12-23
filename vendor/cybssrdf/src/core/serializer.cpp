@@ -5,9 +5,14 @@
 
 #include "cynnl/core/serializer.hpp"
 
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <string>
+#include <thread>
 
 namespace cybssrdf {
 
@@ -28,6 +33,37 @@ bool isValidPreset(uint32_t v) noexcept {
 bool isValidMaterial(uint32_t v) noexcept {
     return v <= static_cast<uint32_t>(MaterialPreset::PlantLeaf)
         || v == static_cast<uint32_t>(MaterialPreset::Universal);
+}
+
+// UTF-8 text of a path for messages. path::string() throws for characters outside the Windows code page.
+std::string pathText(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+// A name of its own for each save, next to the destination so that the final rename stays on one volume
+std::filesystem::path temporaryPathFor(const std::filesystem::path& path) {
+    static std::atomic<uint64_t> counter{0u};
+    const uint64_t id = (static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())
+                         ^ (std::hash<std::thread::id>{}(std::this_thread::get_id()) << 20u))
+                      + counter.fetch_add(1u);
+    auto tmp = path;
+    tmp += "." + std::to_string(id) + ".tmp";
+    return tmp;
+}
+
+// Replaces `path` by `tmpPath` in one step, or leaves it untouched and returns the error
+std::error_code replaceFile(const std::filesystem::path& tmpPath, const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, path, ec);
+#if defined(_WIN32)
+    // An antivirus or an indexer may hold a new file for a moment
+    for (int attempt = 0; attempt < 10 && ec == std::errc::permission_denied; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::filesystem::rename(tmpPath, path, ec);
+    }
+#endif
+    return ec;
 }
 
 } // namespace
@@ -127,6 +163,12 @@ Result<BssrdfModel> deserializeModel(std::span<const uint8_t> bytes) {
 
     CybssrdfMetadata meta{};
     std::memcpy(&meta, payload.data(), sizeof(CybssrdfMetadata));
+    if (meta.unitsPerMeter == 0.0f) {
+        meta.unitsPerMeter = kMeterUnits; // written before the unit was recorded
+    }
+    if (!std::isfinite(meta.unitsPerMeter) || meta.unitsPerMeter < 0.0f) {
+        return Status::error(StatusCode::InvalidFormat, "deserializeModel: invalid length unit");
+    }
 
     const auto cynnlSpan = payload.subspan(sizeof(CybssrdfMetadata), hdr.cynnlBlobSize);
     auto netRes = cynnl::deserializeNetwork(cynnlSpan);
@@ -155,39 +197,36 @@ Status saveModelToFile(const BssrdfModel& model,
         std::filesystem::create_directories(path.parent_path(), ec);
     }
 
-    auto tmpPath = path;
-    tmpPath += ".tmp";
+    const auto tmpPath = temporaryPathFor(path);
+    bool written = false;
     {
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
-            return Status::error(StatusCode::IoError, "saveModelToFile: failed to open " + tmpPath.string());
+            return Status::error(StatusCode::IoError, "saveModelToFile: failed to open " + pathText(tmpPath));
         }
         ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            return Status::error(StatusCode::IoError, "saveModelToFile: write failed for " + tmpPath.string());
-        }
+        ofs.close();
+        written = ofs.good();
     }
-
-    std::filesystem::rename(tmpPath, path, ec);
-    if (ec) {
-        // Fallback on Windows if destination exists
-        std::filesystem::remove(path, ec);
-        ec.clear();
-        std::filesystem::rename(tmpPath, path, ec);
-        if (ec) {
-            std::filesystem::remove(tmpPath, ec);
-            return Status::error(StatusCode::IoError, "saveModelToFile: atomic rename failed: " + ec.message());
+    if (written) {
+        const std::error_code replaceError = replaceFile(tmpPath, path);
+        if (!replaceError) {
+            return Status::success();
         }
+        // The previous file is never deleted to make room: it would be lost if the rename failed again
+        std::filesystem::remove(tmpPath, ec);
+        return Status::error(StatusCode::IoError, "saveModelToFile: cannot replace " + pathText(path)
+                                                  + ", kept as it was (" + replaceError.message() + ")");
     }
-    return Status::success();
+    std::filesystem::remove(tmpPath, ec);
+    return Status::error(StatusCode::IoError, "saveModelToFile: write failed for " + pathText(tmpPath));
 }
 
 Result<BssrdfModel> loadModelFromFile(const std::filesystem::path& path) {
     std::error_code ec;
     const auto sz = std::filesystem::file_size(path, ec);
     if (ec) {
-        return Status::error(StatusCode::IoError, "loadModelFromFile: cannot stat " + path.string());
+        return Status::error(StatusCode::IoError, "loadModelFromFile: cannot stat " + pathText(path));
     }
     if (sz > kCybssrdfMaxFileSize) {
         return Status::error(StatusCode::InvalidFormat, "loadModelFromFile: file too large");
@@ -196,7 +235,7 @@ Result<BssrdfModel> loadModelFromFile(const std::filesystem::path& path) {
     std::vector<uint8_t> bytes(static_cast<size_t>(sz));
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
-        return Status::error(StatusCode::IoError, "loadModelFromFile: cannot open " + path.string());
+        return Status::error(StatusCode::IoError, "loadModelFromFile: cannot open " + pathText(path));
     }
     if (sz > 0u) {
         ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz));

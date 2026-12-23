@@ -1,0 +1,9 @@
+{
+  "version": 3,
+  "configurePresets": [
+    { "name": "cpu-release", "generator": "Ninja", "binaryDir": "${sourceDir}/build/cpu-release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CYNM_ENABLE_VULKAN": "OFF" } },
+    { "name": "vk-release", "generator": "Ninja", "binaryDir": "${sourceDir}/build/vk-release", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CYNM_ENABLE_VULKAN": "ON" } }
+  ],
+  "buildPresets": [ {"name":"cpu-release","configurePreset":"cpu-release"}, {"name":"vk-release","configurePreset":"vk-release"} ],
+  "testPresets": [ {"name":"cpu-release","configurePreset":"cpu-release","output":{"outputOnFailure":true}}, {"name":"vk-release","configurePreset":"vk-release","output":{"outputOnFailure":true}} ]
+}

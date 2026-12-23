@@ -36,8 +36,8 @@ ConstantBuffer<InlineEvalPC> pc;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void mainInlineEval(uint3 dtid : SV_DispatchThreadID) {
-    uint idx = dtid.x;
+void mainInlineEval(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint idx = cynnlLinearThreadIndex(gid, gtid, 64u); // the groups may be folded into (x, y)
     if (idx >= pc.sampleCount) {
         return;
     }

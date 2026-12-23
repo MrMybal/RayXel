@@ -3,6 +3,7 @@
 
 #include "cy3dgne/core/session_cpu.hpp"
 #include "cy3dgne/core/residual.hpp"
+#include "residual_math.hpp"
 
 #include <algorithm>
 
@@ -78,9 +79,9 @@ Status CpuEnhancerSession::enhance(
                 extractPixelFeaturesCpu(gbuf, pyramid_, i % w, i / w, feat);
                 rawResiduals_[i] = computeAnalyticalResiduals(
                     feat,
-                    gbuf.baseColorHDR[i],
-                    gbuf.albedoRoughness[i],
-                    gbuf.normalMetallic[i],
+                    detail::exposed(gbuf.baseColorHDR[i], gbuf.exposureScale),
+                    detail::sanitizeAlbedoRoughness(gbuf.albedoRoughness[i]),
+                    detail::sanitizeNormalMetallic(gbuf.normalMetallic[i]),
                     gbuf.materialClassId[i],
                     analyticalBounds_);
             }
@@ -125,7 +126,7 @@ Status CpuEnhancerSession::enhance(
                 for (uint32_t j = begin; j < end; ++j) {
                     const uint32_t i = c0 + j;
                     const uint32_t matId = gbuf.materialClassId[i];
-                    const float validM = gbuf.baseColorHDR[i].w;
+                    const float validM = detail::sanitizeColor(gbuf.baseColorHDR[i]).w;
                     const size_t o = static_cast<size_t>(j) * kResidualDim;
                     if (evalA && evalB) {
                         const ResidualPacket pA = decodeBoundedResiduals(outA.data() + o, matId, validM, mA->bounds);

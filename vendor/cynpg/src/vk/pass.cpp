@@ -44,6 +44,15 @@ Status ComputePass::record(VkCommandBuffer cmd, std::span<const BufferSlice> buf
     return {};
 }
 
+Status ComputePass::recordIndirect(const VkContext& ctx, VkCommandBuffer cmd,
+                                   std::span<const BufferSlice> buffers, const void* push,
+                                   const BufferSlice& args) {
+    if (auto s = kernel_.bind(cmd, buffers, push, pushBytes_, arena_ ? &*arena_ : nullptr); !s)
+        return s;
+    ctx.table().vkCmdDispatchIndirect(cmd, args.buffer, args.offset);
+    return {};
+}
+
 void ComputePass::beginFrame(uint32_t slot) noexcept {
     if (arena_)
         arena_->beginFrame(slot % arena_->frameSlotCount());

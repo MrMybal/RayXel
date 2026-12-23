@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cy3dgne/core/temporal.hpp"
+#include "residual_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,21 @@ inline ResidualPacket packPacket(const float v[kResidualDim], float validMask) n
     p.r2 = {v[8], v[9], v[10], v[11]};
     p.r3 = {v[12], validMask, 0.0f, 0.0f};
     return p;
+}
+
+// Additive channels of unpackPacket() (dStruct, dBounce, dSss): amounts of light, which depend on the
+// exposure. The others (cAo, gTone) are factors.
+constexpr bool isAdditiveChannel(uint32_t k) noexcept {
+    return (k >= 1u && k <= 6u) || (k >= 8u && k <= 10u);
+}
+
+// Relative difference between the depth of this pixel and the depth stored in the history (meters). The
+// stored one is compared with the depth that a still point had in the previous camera, and with the
+// current depth, which a surface that moves with the camera keeps. Same as historyDepthDiff
+// of temporal_stabilize.slang.
+inline float historyDepthDiff(float currD, float prevD, float u, float v, const Float4& prevDepthM) noexcept {
+    const float expected = currD * (prevDepthM.x * u + prevDepthM.y * v + prevDepthM.z) + prevDepthM.w;
+    return std::min(std::fabs(currD - prevD), std::fabs(expected - prevD)) / std::max(currD, 0.05f);
 }
 
 inline uint32_t clampIdx(int32_t c, uint32_t dim) noexcept {
@@ -120,6 +136,18 @@ void sampleCatmullRom5Tap(
 
 } // namespace
 
+Float4 previousDepthTransform(const CameraPose& cur, const CameraPose& prev) noexcept {
+    auto dot = [](const Float3& a, const Float3& b) noexcept { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    // The point is position + depth * (forward + right * (2u - 1) * tanX + up * (1 - 2v) * tanY).
+    const float tanY = std::tan(0.5f * cur.fovYRad);
+    const float alongRight = dot(cur.right, prev.forward) * tanY * cur.aspect;
+    const float alongUp = dot(cur.up, prev.forward) * tanY;
+    const Float3 moved{cur.position.x - prev.position.x, cur.position.y - prev.position.y,
+                       cur.position.z - prev.position.z};
+    return {2.0f * alongRight, -2.0f * alongUp, dot(cur.forward, prev.forward) - alongRight + alongUp,
+            dot(moved, prev.forward)};
+}
+
 void temporalStabilizeResidualsCpu(
     const GbufferView& gbuf,
     std::span<const ResidualPacket> rawResiduals,
@@ -138,6 +166,11 @@ void temporalStabilizeResidualsCpu(
         std::copy(rawResiduals.begin(), rawResiduals.end(), stabilizedOut.begin());
         return;
     }
+
+    // The history was stored at the exposure of its frame
+    const float historyExposure = gbuf.exposureScale / history.prevExposureScale;
+    Float4 previousDepthM = gbuf.previousDepth; // depths in meters
+    previousDepthM.w *= gbuf.depthToMeters;
 
     cynnl::parallelFor(h, [&](uint32_t yBegin, uint32_t yEnd, uint32_t) {
         for (uint32_t y = yBegin; y < yEnd; ++y) {
@@ -173,13 +206,13 @@ void temporalStabilizeResidualsCpu(
                 }
 
                 // Depth disocclusion weight
-                const float currD = gbuf.depth[idx] * gbuf.depthToMeters;
+                const float currD = detail::depthMeters(gbuf.depth[idx], gbuf.depthToMeters);
                 const float prevD = history.prevDepth[prevIdx];
-                const float relDepthDiff = std::fabs(currD - prevD) / std::max(currD, 0.05f);
+                const float relDepthDiff = historyDepthDiff(currD, prevD, currU, currV, previousDepthM);
                 float depthW = 1.0f - std::clamp(relDepthDiff / std::max(cfg.depthRejectThreshold, 1e-4f), 0.0f, 1.0f);
 
                 // Normal disocclusion weight
-                const Float4& cn = gbuf.normalMetallic[idx];
+                const Float4 cn = detail::sanitizeNormalMetallic(gbuf.normalMetallic[idx]);
                 const Float4& pn = history.prevNormalMetallic[prevIdx];
                 const float ndot = cn.x * pn.x + cn.y * pn.y + cn.z * pn.z;
                 const float normRange = std::max(1.0f - cfg.normalRejectThreshold, 1e-4f);
@@ -218,6 +251,9 @@ void temporalStabilizeResidualsCpu(
 
                 float histV[kResidualDim];
                 sampleCatmullRom5Tap(history.prevResiduals, w, h, prevU, prevV, histV);
+                for (uint32_t k = 0u; k < kResidualDim; ++k) {
+                    if (isAdditiveChannel(k)) histV[k] *= historyExposure;
+                }
 
                 float curV[kResidualDim];
                 unpackPacket(curPkt, curV);
@@ -232,7 +268,8 @@ void temporalStabilizeResidualsCpu(
                     // mu can exceed nbMax (or fall below nbMin) by one rounding step on flat
                     // neighbourhoods, and gamma < 0 inverts the window: keep lo <= hi (std::clamp UB).
                     const float hi = std::max(lo, std::min(nbMax[k], mu + cfg.varianceClampGamma * sigma));
-                    const float clampedHist = std::clamp(histV[k], lo, hi);
+                    // A history that is not finite is ignored
+                    const float clampedHist = std::isfinite(histV[k]) ? std::clamp(histV[k], lo, hi) : curV[k];
                     outV[k] = curV[k] * (1.0f - alpha) + clampedHist * alpha;
                 }
 
@@ -251,9 +288,11 @@ void updateTemporalHistoryCpu(
     }
     std::copy(stabilizedResiduals.begin(), stabilizedResiduals.end(), history.prevResiduals.begin());
     std::transform(gbuf.depth.begin(), gbuf.depth.end(), history.prevDepth.begin(),
-                   [s = gbuf.depthToMeters](float d) noexcept { return d * s; }); // meters
-    std::copy(gbuf.normalMetallic.begin(), gbuf.normalMetallic.end(), history.prevNormalMetallic.begin());
+                   [s = gbuf.depthToMeters](float d) noexcept { return detail::depthMeters(d, s); });
+    std::transform(gbuf.normalMetallic.begin(), gbuf.normalMetallic.end(), history.prevNormalMetallic.begin(),
+                   detail::sanitizeNormalMetallic);
     std::copy(gbuf.materialClassId.begin(), gbuf.materialClassId.end(), history.prevMaterialClassId.begin());
+    history.prevExposureScale = gbuf.exposureScale;
     history.hasHistory = true;
 }
 

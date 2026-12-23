@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: MIT
 
 #include "cy3dgne/train/distiller.hpp"
+#include "cy3dgne/train/training_pair.hpp"
 
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -18,11 +22,18 @@ void printUsage() {
         "  --backend <auto|gpu|cpu>             Execution backend (default: auto)\n"
         "  --preset <tiny|balanced|ultra>       MLP preset: tiny(2x16), balanced(2x32), ultra(3x64)\n"
         "  --look <photoreal|cinematic|noir>    Target teacher look style (default: photoreal)\n"
-        "  --width <N>                          Scene width (default: 128)\n"
-        "  --height <N>                         Scene height (default: 96)\n"
-        "  --spp <N>                            Teacher path-tracing SPP (default: 128)\n"
-        "  --views <N>                          Training camera views (default: 3)\n"
-        "  --steps <N>                          Distillation optimizer steps (default: 250)\n"
+        "  --look-name <text>                   Name stored in the model (default: the look)\n"
+        "  --pairs <file|dir>                   Learn these .cy3pair files, written by an engine, instead of\n"
+        "                                       the built-in scene (repeatable)\n"
+        "  --val-pairs <file|dir>               Measure these files, never learned (repeatable; default: the\n"
+        "                                       last training pair is kept apart)\n"
+        "  --width <N>                          Built-in scene: width (default: 128)\n"
+        "  --height <N>                         Built-in scene: height (default: 96)\n"
+        "  --spp <N>                            Built-in scene: teacher path-tracing SPP (default: 128)\n"
+        "  --views <N>                          Built-in scene: training camera views (default: 3)\n"
+        "  --light-min <F>                      Darkest light learned, times the scene (default: 0.01)\n"
+        "  --light-max <F>                      Brightest light learned, times the scene (default: 100)\n"
+        "  --steps <N>                          Distillation optimizer steps (default: 2000)\n"
         "  --lr <F>                             Adam learning rate (default: 0.004)\n"
         "  --device <idx>                       Vulkan GPU index (default: -1 auto)\n"
         "  --spirv-dir <dir>                    GPU: Cy3DGNE SPIR-V folder (default: embedded SPIR-V)\n"
@@ -63,6 +74,7 @@ int main(int argc, char** argv) {
     cy3dgne::DistillConfig cfg{};
     cfg.verbose = true;
     std::string outPath = "model.cy3dgne";
+    std::vector<std::filesystem::path> pairPaths, valPairPaths;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -95,6 +107,19 @@ int main(int argc, char** argv) {
             else if (v == "cinematic") cfg.lookStyle = cy3dgne::LookStyle::CinematicWarm;
             else if (v == "noir") cfg.lookStyle = cy3dgne::LookStyle::MoodyNoir;
             else { std::fprintf(stderr, "Unknown look: %s\n", v.c_str()); return 2; }
+        } else if (arg == "--look-name") {
+            cfg.lookNameOverride = needVal("--look-name");
+        } else if (arg == "--pairs" || arg == "--val-pairs") {
+            const std::string v = needVal(arg.c_str());
+            if (v.empty()) {
+                std::fprintf(stderr, "Invalid value for %s: empty path\n", arg.c_str());
+                return 2;
+            }
+            (arg == "--pairs" ? pairPaths : valPairPaths).emplace_back(v);
+        } else if (arg == "--light-min") {
+            if (!parseFloat("--light-min", needVal("--light-min"), 0.0f, 1.0f, cfg.lightMin)) return 2;
+        } else if (arg == "--light-max") {
+            if (!parseFloat("--light-max", needVal("--light-max"), 0.0f, cy3dgne::kMaxTrainingLight, cfg.lightMax)) return 2;
         } else if (arg == "--width" || arg == "--height" || arg == "--spp" || arg == "--views" ||
                    arg == "--steps") {
             // Upper bounds keep the teacher render and the training buffers within reason.
@@ -135,7 +160,28 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto res = cy3dgne::distillModel(cfg);
+    std::vector<cy3dgne::SceneFrame> training, validation;
+    auto loadInto = [](const std::vector<std::filesystem::path>& paths, std::vector<cy3dgne::SceneFrame>& out) {
+        if (paths.empty()) return true;
+        auto frames = cy3dgne::loadTrainingPairs(paths);
+        if (!frames.ok()) {
+            std::fprintf(stderr, "%s\n", frames.status().message.c_str());
+            return false;
+        }
+        out = std::move(frames.value());
+        return true;
+    };
+    if (!loadInto(pairPaths, training) || !loadInto(valPairPaths, validation)) return 1;
+    if (validation.empty() && training.size() >= 2u) {
+        validation.push_back(std::move(training.back()));
+        training.pop_back();
+    }
+    if (!training.empty()) {
+        std::printf("Pairs          : %zu to learn, %zu to measure\n", training.size(), validation.size());
+    }
+
+    auto res = cy3dgne::distillModel(cfg, training.empty() ? nullptr : &training,
+                                     validation.empty() ? nullptr : &validation);
     if (!res.ok()) {
         std::fprintf(stderr, "Distillation failed: %s\n", res.status().message.c_str());
         return 1;
@@ -152,20 +198,26 @@ int main(int argc, char** argv) {
         "Backend        : %s\n"
         "Preset / Look  : %s / %s\n"
         "Loss           : %.5f -> %.5f (%.2f s)\n"
+        "Measured on    : %s\n"
         "Fast Raster    : PSNR=%.2f dB | SSIM=%.4f | SSS=%.2f dB | Contact=%.2f dB | Checker=%.3f\n"
         "Analytical     : PSNR=%.2f dB | SSIM=%.4f | SSS=%.2f dB | Contact=%.2f dB | Checker=%.3f\n"
         "Cy3DGNE Neural : PSNR=%.2f dB | SSIM=%.4f | SSS=%.2f dB | Contact=%.2f dB | Checker=%.3f\n"
+        "  (learned view: PSNR=%.2f dB | SSIM=%.4f)\n"
         "Saved          : %s\n",
         rep.activeBackendName.c_str(),
         cy3dgne::presetName(cfg.preset),
         cy3dgne::lookName(cfg.lookStyle),
         rep.initialLoss, rep.finalLoss, rep.elapsedSec,
+        rep.validationViewCount > 0u
+            ? (std::to_string(rep.validationViewCount) + " view(s) that were not learned").c_str()
+            : "a LEARNED view: these numbers say nothing about new images (give --val-pairs)",
         rep.baselineRaster.psnrGlobalDb, rep.baselineRaster.ssimGlobal,
         rep.baselineRaster.psnrSssDb, rep.baselineRaster.psnrContactDb, rep.baselineRaster.checkerSharpnessRatio,
         rep.analyticalBaseline.psnrGlobalDb, rep.analyticalBaseline.ssimGlobal,
         rep.analyticalBaseline.psnrSssDb, rep.analyticalBaseline.psnrContactDb, rep.analyticalBaseline.checkerSharpnessRatio,
         rep.neuralEnhanced.psnrGlobalDb, rep.neuralEnhanced.ssimGlobal,
         rep.neuralEnhanced.psnrSssDb, rep.neuralEnhanced.psnrContactDb, rep.neuralEnhanced.checkerSharpnessRatio,
+        rep.neuralTrainingView.psnrGlobalDb, rep.neuralTrainingView.ssimGlobal,
         outPath.c_str());
 
     return 0;

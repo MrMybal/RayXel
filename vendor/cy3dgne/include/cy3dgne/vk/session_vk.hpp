@@ -51,6 +51,14 @@ struct VkGbufferViews {
     // in the pyramid and the temporal rejection). 1 for meters, 0.01 for centimetres (Cyngine).
     // Must be finite and > 0.
     float depthToMeters = 1.0f;
+    // Multiplier that brings baseColorHDR (and teacherHDR) to the brightness the models are trained on:
+    // the exposure of the host before tone mapping (see GbufferView::exposureScale). The output stays in
+    // the units of baseColorHDR. The same value must be given to every pass of a frame; it may change
+    // every frame. Must satisfy isValidExposureScale().
+    float exposureScale = 1.0f;
+    // Motion of the camera since the previous frame (see GbufferView::previousDepth): only read by the
+    // temporal stabilization. Compute it with previousDepthTransform() (temporal.hpp).
+    Float4 previousDepth{0.0f, 0.0f, 1.0f, 0.0f};
 
     [[nodiscard]] bool valid() const noexcept {
         return width > 0u && height > 0u &&
@@ -225,6 +233,7 @@ public:
     [[nodiscard]] BufferSlice pyramidLevel1Buffer() const noexcept;
     [[nodiscard]] BufferSlice pyramidLevel2Buffer() const noexcept;
     [[nodiscard]] BufferSlice pyramidLevel3Buffer() const noexcept;
+    // PackedResidual per pixel (32 bytes, half floats): unpackResidual() / cy3dgneUnpackResidual()
     [[nodiscard]] BufferSlice rawResidualsBuffer() const noexcept;
     [[nodiscard]] BufferSlice stabilizedResidualsBuffer() const noexcept;
     [[nodiscard]] uint64_t allocatedDeviceMemoryBytes() const noexcept;

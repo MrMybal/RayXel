@@ -175,6 +175,8 @@ int vulkanBenchmark(int argc, char** argv) {
             } else
                 throw std::runtime_error("unknown Vulkan argument: " + a);
         }
+        if (!(alpha >= .25f && alpha <= .75f))
+            throw std::runtime_error("--alpha must be in [0.25, 0.75]");
         if (!size || !gtSpp || frames < 30 || trainSteps < 1 || trainSteps > 2 || !trainBatch)
             throw std::runtime_error("invalid benchmark dimensions, frames or training count");
         if (!dump.empty())
@@ -219,6 +221,8 @@ int vulkanBenchmark(int argc, char** argv) {
                        << "\nall_bounces=" << !firstOnly << "\nanalytic_light=" << analyticLight
                        << "\ngradient_clip=" << c.gradientClip
                        << "\nmax_training_weight=" << c.maxTrainingWeight
+                       << "\nnormalize_training_weight=" << c.normalizeTrainingWeight
+                       << "\ntraining_weight_decay=" << c.trainingWeightDecay
                        << "\nnetwork_seed=" << c.seed
                        << "\nreference_seed=9041\ndynamic_reference_seed=8903\nbaseline_seed=71"
                           "\nframe_seed=57+11*frame\ndoor_moves_at_frame=31\n";

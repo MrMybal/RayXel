@@ -135,29 +135,44 @@ template <Real T>
     return {yaw.cos * pitch.cos, yaw.sin * pitch.cos, pitch.sin};
 }
 
+namespace detail {
+
+/// Radians in [-pi, pi] to f32 degrees in (-180, 180]: atan2(-0, x < 0) is -pi, the same half turn.
+[[nodiscard]] constexpr f32 rotatorDegrees(f64 radiansValue) noexcept {
+    const f32 value = static_cast<f32>(degrees(radiansValue));
+    return -180.0f >= value ? 180.0f : value;
+}
+
+} // namespace detail
+
 /// Pitch / yaw / roll of a unit quaternion: pitch in [-90, 90], yaw and roll in (-180, 180].
-/// toQuat(toRotator(q)) is the rotation q (possibly as -q). Computed in f64.
+/// toQuat(toRotator(q)) is the rotation q (possibly as -q), to the rounding of the three angles up
+/// to the poles. Within 6e-6 degree of a pole for f64 and 6e-5 for f32, where the quaternion itself
+/// no longer tells yaw from roll, the pitch is +-90, the roll 0 and the yaw takes the whole turn.
+/// Computed in f64.
 template <Real T> [[nodiscard]] constexpr Rotator toRotator(const TQuat<T>& q) noexcept {
     const f64 x = static_cast<f64>(q.x);
     const f64 y = static_cast<f64>(q.y);
     const f64 z = static_cast<f64>(q.z);
     const f64 w = static_cast<f64>(q.w);
-    // Elements of the rotation matrix (row, column).
-    const f64 sinPitch = 2.0 * (x * z - w * y); // m20
-    constexpr f64 kSingular = 0.999999;         // within 0.08 degree of the poles
-    if (abs(sinPitch) > kSingular) {
+    // Elements of the rotation matrix (row, column), all times the squared length of q: every angle
+    // is that of a ratio, so the rounding of an f32 quaternion's length does not bend it.
+    const f64 m00 = (w * w + x * x) - (y * y + z * z);
+    const f64 m10 = 2.0 * (x * y + w * z);
+    const f64 m20 = 2.0 * (x * z - w * y); // the sine of the pitch
+    const f64 cosPitch = sqrt(m00 * m00 + m10 * m10);
+    constexpr f64 kSingular = std::is_same_v<T, f32> ? 1.0e-6 : 1.0e-7;
+    if (kSingular * ((x * x + y * y) + (z * z + w * w)) > cosPitch) {
         // Gimbal lock: only yaw -+ roll is defined. Roll is set to 0.
         const f64 m01 = 2.0 * (x * y - w * z);
-        const f64 m11 = 1.0 - 2.0 * (x * x + z * z);
-        return Rotator::fromDegrees(signBit(sinPitch) ? -90.0f : 90.0f, static_cast<f32>(degrees(atan2(-m01, m11))),
-                                    0.0f);
+        const f64 m11 = (w * w + y * y) - (x * x + z * z);
+        return Rotator::fromDegrees(signBit(m20) ? -90.0f : 90.0f, detail::rotatorDegrees(atan2(-m01, m11)), 0.0f);
     }
-    const f64 m00 = 1.0 - 2.0 * (y * y + z * z);
-    const f64 m10 = 2.0 * (x * y + w * z);
     const f64 m21 = 2.0 * (y * z + w * x);
-    const f64 m22 = 1.0 - 2.0 * (x * x + y * y);
-    return Rotator::fromDegrees(static_cast<f32>(degrees(asin(sinPitch))), static_cast<f32>(degrees(atan2(m10, m00))),
-                                static_cast<f32>(degrees(atan2(-m21, m22))));
+    const f64 m22 = (w * w + z * z) - (x * x + y * y);
+    // The arc tangent keeps its precision near the poles, where the arc sine loses half its digits.
+    return Rotator::fromDegrees(static_cast<f32>(degrees(atan2(m20, cosPitch))), detail::rotatorDegrees(atan2(m10, m00)),
+                                detail::rotatorDegrees(atan2(-m21, m22)));
 }
 
 /// Component-wise comparison of the angles in degrees (0 and 360 are not nearly equal).

@@ -2,7 +2,7 @@
   "project": "CySkalyr",
   "policy": "Normal math builds use C++20, compiler intrinsics and the first-party CySokl foundation only; no downloads by default. Explicit CYSKALYR_TRACE builds may resolve the optional shared CyInsightLib runtime or fetch its pinned source.",
   "first_party": [
-    "CySokl >= 0.3.1 (find_package, never vendored)"
+    "CySokl >= 0.4.0 (find_package, never vendored)"
   ],
   "dependencies": [],
   "documentation": {

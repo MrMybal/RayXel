@@ -26,12 +26,23 @@ inline constexpr usize kDefaultAlignment = CY_CACHELINE_SIZE > CY_SIMD_ALIGN ? C
 /// Releases memory from alignedAlloc(). nullptr is a no-op.
 CYSOKL_API void alignedFree(void* ptr) noexcept;
 
+/// Memory kept until the process ends, by design: the tables of the library that only grow (the
+/// Name table). Same contract as alignedAlloc(); what it returns is normally never freed, and
+/// alignedFree() takes it when it is (a block a thread made for nothing). It goes through
+/// AllocatorHooks::allocateForProcess when the installed hooks give one, so that whoever counts
+/// the memory can tell it from what must come back; through alignedAlloc() otherwise (the hooks'
+/// `allocate`, or the system).
+[[nodiscard]] CYSOKL_API void* processAlloc(usize size, usize alignment = kDefaultAlignment) noexcept;
+
 /// Optional global allocation hooks. `allocate` must honour `alignment` (power of two) and return
 /// nullptr on failure; `deallocate` receives pointers previously returned by `allocate`.
 struct AllocatorHooks {
     void* (*allocate)(usize size, usize alignment, void* user) = nullptr;
     void (*deallocate)(void* ptr, void* user) = nullptr;
     void* user = nullptr;
+    /// Optional, for processAlloc(). Same contract as `allocate`; `deallocate` must take
+    /// what it returns. Null: processAlloc() uses `allocate`.
+    void* (*allocateForProcess)(usize size, usize alignment, void* user) = nullptr;
 };
 
 /// Installs (or, with nullptr, removes) the hooks. Must be done at startup, BEFORE CySokl performs

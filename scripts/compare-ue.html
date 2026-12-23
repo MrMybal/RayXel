@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RayXel · Comparaison du viewport UE %%VERSION%%</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;width:min(95vw,960px);background:#121417;color:#f5f4ed;font:15px/1.48 system-ui,sans-serif;padding:24px 0}
+header,nav,.legend{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+h1{font-size:clamp(21px,4.1vw,30px);letter-spacing:-.035em;font-weight:600;margin:0}
+small{font-size:12px;letter-spacing:.07em;color:#adc5d8}
+p{margin:7px 0 15px;color:#c1c6cd}
+button{color:#ccc;border:1px solid #474c54;font:inherit;background:transparent;padding:.4em .8em;border-radius:6px;cursor:pointer}
+nav{gap:6px}button:hover{border-color:#e4e6ed}button[aria-pressed=true]{color:#10202b;background:#b9daef;border-color:#b9daef}
+figure{margin:0 auto;max-width:min(100%,%%WIDTH%%px)}
+#viewer{position:relative;overflow:hidden;--pct:50%;aspect-ratio:%%RATIO%%;isolation:isolate;border-radius:7px;background:#21252a}
+img{display:block;width:100%;height:auto;position:absolute;inset:0;pointer-events:none}
+#left{clip-path:inset(0 calc(100% - var(--pct)) 0 0)}
+.line{position:absolute;left:var(--pct);top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 5px #0007;transform:translateX(-1px)}
+.line::before{content:'‹  ›';position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);white-space:pre;font:600 19px/36px system-ui;color:white;border:2px solid white;text-align:center;width:36px;border-radius:50%;background:#1214179c}
+input{display:block;width:100%;height:100%;position:absolute;margin:0;inset:0;cursor:ew-resize;opacity:0}
+#viewer:focus-within{outline:2px solid #b9daef;outline-offset:3px}
+.legend{font-size:13px;font-weight:600;margin:7px 0}
+figure p{font-size:13px}a{color:inherit;text-decoration-color:#78818a;text-underline-offset:.2em}
+#viewer[data-end] .line{display:none}
+#viewer{touch-action:pan-y}
+.legend button{padding:4px 10px}
+footer{color:#a7afba;font-size:12px}
+</style>
+<main>
+<header>
+<div><small>RAYXEL LAB &nbsp; / &nbsp; UE %%VERSION%%</small>
+<h1>Comparaison en path tracing</h1></div>
+<nav aria-label="Scène">
+<button type="button" aria-pressed="true" id="studio">Studio</button>
+<button type="button" aria-pressed="false" id="outdoor">Terrain</button>
+</nav>
+</header>
+<p>64 échantillons par pixel · 6 rebonds · %%WIDTH%% × %%HEIGHT%% px</p>
+<figure>
+<div id="viewer">
+<img id="right" alt="Rendu RayXel Wavefront PT">
+<img id="left" alt="Rendu Unreal Path Tracer">
+<div class="line"></div>
+<input type="range" min="0" max="100" step="0.1" value="50" aria-label="Part de l’image Unreal à gauche" id="slider">
+</div>
+<figcaption>
+<div class="legend">
+<button type="button" id="unreal">Unreal Path Tracer</button>
+<button type="button" id="both">50 / 50</button>
+<button type="button" id="rayxel">RayXel Wavefront PT</button>
+</div>
+<p id="info" aria-live="polite"></p>
+</figcaption>
+<footer>Déplacez la séparation pour comparer une zone ou choisissez le nom d’un moteur pour voir toute son image. Les deux rendus utilisent leur propre débruitage et leur propre traitement des couleurs.</footer>
+</figure>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const courtyard = '%%SET%%' === 'Courtyard';
+if (courtyard) el('studio').textContent = 'Cour des arcades';
+const scenes = {
+  studio: ["%%%%SET%%Unreal%%", "%%%%SET%%RayXel%%",
+    courtyard ? "Cour des arcades · Exposition fixe à 2 EV. Comparez les motifs de pierre sur les deux piliers et le sol, les reflets dans le bassin, les rubans et les sprites bleus. RayXel estime les ombres des nuages à partir de deux captures du ciel." :
+    "Deux sources rectangulaires, exposition fixe à 5 EV. Observez les ombres sous les sphères, le reflet des sources dans le chrome et la lumière réfléchie sous l’arche."],
+  outdoor: ["%%RayXelOutdoorPT%%", "%%RayXelViewport%%",
+    "Même caméra, captures successives. Comparez les joints au loin, le flanc du cube rouge et les sprites et les rubans Niagara. RayXel réutilise le ciel capturé à la synchronisation."]
+};
+function show(scene) {
+  const [ue, rx, note] = scenes[scene];
+  el('left').src = 'data:image/png;base64,' + ue;
+  el('right').src = 'data:image/png;base64,' + rx;
+  el('info').textContent = note;
+  for (const id of Object.keys(scenes)) el(id).setAttribute('aria-pressed', String(scene === id));
+}
+function divide(value) {
+  el('slider').value = value;
+  el('viewer').style.setProperty('--pct', value + '%');
+  el('viewer').toggleAttribute('data-end', value === 0 || value === 100);
+}
+el('slider').oninput = e => divide(e.target.valueAsNumber);
+for (const id of Object.keys(scenes)) el(id).onclick = () => show(id);
+el('unreal').onclick = () => divide(100);
+el('rayxel').onclick = () => divide(0);
+el('both').onclick = () => divide(50);
+show('studio');
+divide(50);
+</script>
+</html>

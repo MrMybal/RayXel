@@ -14,6 +14,8 @@
 #include "cysokl/containers/Vector.h"
 #include "cysokl/types/Handle.h"
 
+#include <utility>
+
 namespace cysokl {
 
 template <typename HandleT, ContainerAllocator A = GlobalAllocator>
@@ -30,6 +32,24 @@ public:
         generations_.reserve(reserveSlots);
         freeList_.reserve(reserveSlots);
     }
+
+    HandlePool(const HandlePool&) = default;
+    HandlePool& operator=(const HandlePool&) = default;
+    /// Takes the slots and the allocator: handles now belong to this pool. `other` is left empty,
+    /// without any slot, and can be used again like a new pool.
+    HandlePool(HandlePool&& other) noexcept
+        : generations_(std::move(other.generations_)), freeList_(std::move(other.freeList_)),
+          alive_(std::exchange(other.alive_, 0)), retired_(std::exchange(other.retired_, 0)) {}
+    HandlePool& operator=(HandlePool&& other) noexcept {
+        if (this != &other) {
+            generations_ = std::move(other.generations_);
+            freeList_ = std::move(other.freeList_);
+            alive_ = std::exchange(other.alive_, 0);
+            retired_ = std::exchange(other.retired_, 0);
+        }
+        return *this;
+    }
+    ~HandlePool() = default;
 
     /// Returns an invalid handle when every index (kMaxIndex + 1 slots) is in use or retired.
     [[nodiscard]] Handle allocate() {

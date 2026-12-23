@@ -1,11 +1,6 @@
 #pragma once
 #include "CoreMinimal.h"
-#include "RayXelView.h"
-#include "Editor.h"
-#include "CineCameraComponent.h"
-#include "LevelEditorViewport.h"
-#include "Engine/Texture2D.h"
-#include "UObject/StrongObjectPtr.h"
+#include "RayXelSession.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SBorder.h"
@@ -27,16 +22,7 @@ class SRayXelPanel : public SCompoundWidget
     using FChoice=TSharedPtr<FString>;
     TArray<FChoice> Modes, Sizes, DofModes, LensBudgets;
     TSharedPtr<STextComboBox> ModePicker, LensPicker;
-    FOptions Options;
-    FView View;
-    FSlateBrush Brush;
-    TStrongObjectPtr<UTexture2D> Texture;
-    TSharedPtr<SImage> Image;
-    FString Status=TEXT("Select a perspective viewport, then render the level.");
-    FString Meter;
-    bool bPending=false, bSave=false, bSaving=false, bPaused=false;
-    double Start=0;
-    int32 Presents=0;
+    TSharedPtr<FSession> Session;
     static FText Txt(const TCHAR* T) { return FText::FromString(T); }
     TSharedRef<SWidget> Number(const TCHAR* Label,uint32& Value,int32 Lo,int32 Hi)
     {
@@ -60,108 +46,19 @@ class SRayXelPanel : public SCompoundWidget
             [SNew(SSpinBox<float>).MinValue(Lo).MaxValue(Hi).Value(Value)
                 .OnValueChanged_Lambda([&Value](float X){ Value=X; })];
     }
-    static FLevelEditorViewportClient* Camera()
-    {
-        return GCurrentLevelEditingViewportClient;
-    }
-    void Stop()
-    {
-        View.Close();
-        bPending=bSave=bSaving=bPaused=false;
-    }
     FReply Render()
     {
-        Stop();
-        if (!Camera() || !Camera()->IsPerspective())
-        {
-            Status=TEXT("Activate a perspective level viewport first.");
-            return FReply::Handled();
-        }
-        Meter.Reset();
-        if (!View.Start(GEditor->GetEditorWorldContext().World(), Options))
-        {
-            Status=View.Error;
-            Stop();
-            return FReply::Handled();
-        }
-        Texture.Reset(UTexture2D::CreateTransient(Options.Width,Options.Height,PF_R8G8B8A8));
-        Texture->SRGB=true;
-        Texture->NeverStream=true;
-        Texture->UpdateResource();
-        Brush.SetResourceObject(Texture.Get());
-        Brush.ImageSize=FVector2D(Options.Width,Options.Height);
-        Image->Invalidate(EInvalidateWidgetReason::Layout);
-        Status=TEXT("Starting Vulkan   /   ")+View.Summary;
-        Start=FPlatformTime::Seconds();
-        Presents=0;
+        Session->Render();
+        Invalidate(EInvalidateWidgetReason::Layout);
         return FReply::Handled();
-    }
-    void Upload()
-    {
-        const auto& C=*View.Control;
-        const uint32 Bytes=C.Width*C.Height*4;
-        auto* Dest=static_cast<uint8*>(FMemory::Malloc(Bytes));
-        FMemory::Memcpy(Dest, View.Pixels(), Bytes);
-        auto* R=new FUpdateTextureRegion2D(0,0,0,0,C.Width,C.Height);
-        Texture->UpdateTextureRegions(0,1,R,C.Width*4,4,Dest,
-            [](uint8* P, const FUpdateTextureRegion2D* Region){ FMemory::Free(P); delete Region; });
-        Image->Invalidate(EInvalidateWidgetReason::Paint);
-        Status=FString::Printf(TEXT("%s   /   %s"),UTF8_TO_TCHAR(C.Message),*View.Summary);
-        const double Now=FPlatformTime::Seconds();
-        ++Presents;
-        if (C.Frame>=C.Target || Now-Start>=.4 || Presents==1)
-        {
-            Meter=FString::Printf(TEXT("%u x %u    |    %u / %u %s    |    %.2f ms/step    |    %.1f FPS    |    %.1f ms total"),
-                C.Width,C.Height,C.Frame,C.Target,(C.Mode || C.Dof==4) ? TEXT("frames"):TEXT("spp"),C.Ms,Presents/FMath::Max(.001,Now-Start),C.TotalMs);
-            if (Now-Start>=.4) { Start=Now; Presents=0; }
-        }
-    }
-
-    EActiveTimerReturnType Pump(double, float)
-    {
-        if (!View.Control) return EActiveTimerReturnType::Continue;
-        const int32 State=View.Poll();
-        if (State<0)
-        {
-            Status=View.Error;
-            Stop();
-            return EActiveTimerReturnType::Continue;
-        }
-        if (State==1) return EActiveTimerReturnType::Continue;
-        if (bPending && State==2)
-        {
-            bPending=false;
-            if (bSaving) { bSaving=false; Status=FString(TEXT("Saved   /   "))+(View.Job/TEXT("RayXel.exr")); }
-            else Upload();
-        }
-        if (bSave && State==2)
-        {
-            bSave=false; bPending=bSaving=true;
-            View.Save();
-        }
-        else if (!bPaused && Camera() && Camera()->IsPerspective())
-        {
-            auto* V=Camera();
-            const auto* Locked=V->GetActiveActorLock().Get();
-            const auto* Cine=(Options.UseCine && Locked) ? Locked->FindComponentByClass<UCineCameraComponent>() : nullptr;
-            const float Lens=Cine ? Cine->CurrentFocalLength :
-                .5f*Options.SensorWidth / FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(V->ViewFOV,1.f,175.f)*.5f));
-            const float StopValue=Cine ? Cine->CurrentAperture : Options.FStop;
-            const float Focus=(Cine && Cine->CurrentFocusDistance>0) ? Cine->CurrentFocusDistance : Options.FocusCm;
-            const float Radius=.0005f*FMath::Max(.01f,Lens)/FMath::Max(.01f,StopValue);
-            bPending=View.Request(V->GetViewLocation(), V->GetViewRotation(), V->ViewFOV, Options.Exposure,
-                                  Options.Dof,Options.Dof ? Radius : 0,Options.Dof ? FMath::Max(.01f,Focus*.01f) : 0,
-                                  (Options.Dof==4 ? Options.LensSpp : 0u) |
-                                  (Options.Dof>=3 && !Options.LensTemporal ? 8u : 0u));
-        }
-        return EActiveTimerReturnType::Continue;
     }
 public:
     SLATE_BEGIN_ARGS(SRayXelPanel) {}
     SLATE_END_ARGS()
-    ~SRayXelPanel() { Stop(); }
-    void Construct(const FArguments&)
+    ~SRayXelPanel() { if (Session && !Session->InViewport()) Session->Stop(); }
+    void Construct(const FArguments&,TSharedRef<FSession> InSession)
     {
+        Session=InSession;
         for (auto S:{TEXT("Wavefront PT"),TEXT("ReSTIR DI / GI"),TEXT("ReSTIR PT"),TEXT("CyNDL Classic"),
                      TEXT("CyNDL Quality"),TEXT("CyNDL Split"),TEXT("CyNDL Game")}) Modes.Add(MakeShared<FString>(S));
         for (auto S:{TEXT("640 x 360"),TEXT("960 x 540"),TEXT("1280 x 720"),TEXT("1920 x 1080"),
@@ -170,108 +67,130 @@ public:
         for (auto S:{TEXT("DOF off"),TEXT("Physical DOF"),TEXT("Realtime DOF"),
                      TEXT("CyNDOF RT"),TEXT("CyNDOF PT (Wavefront)")})
             DofModes.Add(MakeShared<FString>(S));
-        Brush.DrawAs=ESlateBrushDrawType::Image;
-        Brush.TintColor=FSlateColor(FLinearColor::White);
+        Session->Brush.DrawAs=ESlateBrushDrawType::Image;
+        Session->Brush.TintColor=FSlateColor(FLinearColor::White);
         auto Visibility=[this](uint32 First,uint32 Last){
-            return Options.Mode>=First && Options.Mode<=Last ? EVisibility::Visible:EVisibility::Collapsed;
+            return Session->Options.Mode>=First && Session->Options.Mode<=Last ? EVisibility::Visible:EVisibility::Collapsed;
         };
         ChildSlot
         [SNew(SVerticalBox)
          +SVerticalBox::Slot().FillHeight(1)
          [SNew(SHorizontalBox)
           +SHorizontalBox::Slot().AutoWidth().Padding(10)
-          [SNew(SBox).WidthOverride(240)
+          [SNew(SBox).WidthOverride(258)
            [SNew(SScrollBox)
-            +SScrollBox::Slot().Padding(0,6)[SNew(STextBlock).Text(Txt(TEXT("RAYXEL    /    LEVEL PREVIEW"))).Font(FAppStyle::GetFontStyle("BoldFont"))]
+            +SScrollBox::Slot().Padding(0,6)[SNew(STextBlock).Text(Txt(TEXT("RAYXEL    /    RENDER SETTINGS"))).Font(FAppStyle::GetFontStyle("BoldFont"))]
             +SScrollBox::Slot().Padding(0,4)
-            [SAssignNew(ModePicker,STextComboBox).OptionsSource(&Modes).InitiallySelectedItem(Modes[2])
-             .OnSelectionChanged_Lambda([this](FChoice Choice,ESelectInfo::Type){Options.Mode=Modes.IndexOfByKey(Choice);
-                if (Options.Mode && Options.Dof==4) LensPicker->SetSelectedItem(DofModes[3]);
+            [SAssignNew(ModePicker,STextComboBox).OptionsSource(&Modes).InitiallySelectedItem(Modes[Session->Options.Mode])
+             .OnSelectionChanged_Lambda([this](FChoice Choice,ESelectInfo::Type){Session->Options.Mode=Modes.IndexOfByKey(Choice);
+                if (Session->Options.Mode && Session->Options.Dof==4) LensPicker->SetSelectedItem(DofModes[3]);
              })]
             +SScrollBox::Slot().Padding(0,4)
-            [SNew(STextComboBox).OptionsSource(&Sizes).InitiallySelectedItem(Sizes[1])
+            [SNew(SCheckBox).IsChecked_Lambda([this](){ return Session->bPanelOnly ? ECheckBoxState::Checked:ECheckBoxState::Unchecked; })
+             .OnCheckStateChanged_Lambda([this](ECheckBoxState State){
+                Session->Stop();
+                Session->bPanelOnly=State==ECheckBoxState::Checked;
+                Session->Status=TEXT("Click Render to start.");
+             })[SNew(STextBlock).Text(Txt(TEXT("Separate preview only")))]]
+            +SScrollBox::Slot().Padding(0,4)
+            [SNew(STextComboBox).OptionsSource(&Sizes)
+             .Visibility_Lambda([this](){return Session->bPanelOnly ? EVisibility::Visible:EVisibility::Collapsed;})
+             .InitiallySelectedItem(Sizes[FMath::Max(0,Sizes.IndexOfByPredicate([this](FChoice Size){
+                 return Size->StartsWith(FString::FromInt(Session->Options.Width)+TEXT(" x")); }))])
              .OnSelectionChanged_Lambda([this](FChoice Choice,ESelectInfo::Type){
                 static constexpr uint32 Widths[]={640,960,1280,1920,2560,3840};
                 const int32 Index=Sizes.IndexOfByKey(Choice);
-                if (Index!=INDEX_NONE) { Options.Width=Widths[Index]; Options.Height=Options.Width*9/16; }
+                if (Index!=INDEX_NONE) { Session->Options.Width=Widths[Index]; Session->Options.Height=Session->Options.Width*9/16; }
              })]
             +SScrollBox::Slot().Padding(0,4)
-            [SAssignNew(LensPicker,STextComboBox).OptionsSource(&DofModes).InitiallySelectedItem(DofModes[0])
+            [SAssignNew(LensPicker,STextComboBox).OptionsSource(&DofModes).InitiallySelectedItem(DofModes[Session->Options.Dof])
              .OnSelectionChanged_Lambda([this](FChoice Choice,ESelectInfo::Type){
-                Options.Dof=uint32(FMath::Max(0,DofModes.IndexOfByKey(Choice)));
-                if (Options.Dof==4) {
+                Session->Options.Dof=uint32(FMath::Max(0,DofModes.IndexOfByKey(Choice)));
+                if (Session->Options.Dof==4) {
                     ModePicker->SetSelectedItem(Modes[0]);
-                    if (View.Control && View.Control->Mode) {
-                        Stop();
-                        Status=TEXT("CyNDOF PT uses Wavefront. Click Render to start.");
+                    if (Session->View.Control && Session->View.Control->Mode) {
+                        Session->Stop();
+                        Session->Status=TEXT("CyNDOF PT uses Wavefront. Click Render to start.");
                     }
                 }
              })]
             +SScrollBox::Slot()
-            [SNew(SVerticalBox).Visibility_Lambda([this](){return Options.Dof>=3 ? EVisibility::Visible:EVisibility::Collapsed;})
-             +SVerticalBox::Slot().AutoHeight()[Flag(TEXT("CyNDOF temporal (experimental)"),Options.LensTemporal)]
+            [SNew(SVerticalBox).Visibility_Lambda([this](){return Session->Options.Dof>=3 ? EVisibility::Visible:EVisibility::Collapsed;})
+             +SVerticalBox::Slot().AutoHeight()[Flag(TEXT("CyNDOF temporal (experimental)"),Session->Options.LensTemporal)]
              +SVerticalBox::Slot().AutoHeight()[SNew(STextComboBox).OptionsSource(&LensBudgets)
-              .Visibility_Lambda([this](){return Options.Dof==4 ? EVisibility::Visible:EVisibility::Collapsed;})
-              .InitiallySelectedItem(LensBudgets[0])
+              .Visibility_Lambda([this](){return Session->Options.Dof==4 ? EVisibility::Visible:EVisibility::Collapsed;})
+              .InitiallySelectedItem(LensBudgets[FMath::FloorLog2(Session->Options.LensSpp)])
               .OnSelectionChanged_Lambda([this](FChoice Choice,ESelectInfo::Type){
-                  Options.LensSpp=1u<<FMath::Max(0,LensBudgets.IndexOfByKey(Choice));
+                  Session->Options.LensSpp=1u<<FMath::Max(0,LensBudgets.IndexOfByKey(Choice));
               })]]
             +SScrollBox::Slot()
-            [SNew(SVerticalBox).Visibility_Lambda([this](){ return Options.Dof ? EVisibility::Visible:EVisibility::Collapsed; })
-             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[Flag(TEXT("Use piloted Cine Camera"),Options.UseCine)]
-             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[LensValue(TEXT("Focus (cm)"),Options.FocusCm,1,10000000)]
-             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[LensValue(TEXT("Aperture f/"),Options.FStop,.1f,64)]
-             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[LensValue(TEXT("Sensor (mm)"),Options.SensorWidth,1,200)]]
-            +SScrollBox::Slot().Padding(0,4)[Number(TEXT("Samples / frames"),Options.Target,1,4096)]
-            +SScrollBox::Slot().Padding(0,4)[Number(TEXT("Bounces"),Options.Bounces,1,32)]
+            [SNew(SVerticalBox).Visibility_Lambda([this](){ return Session->Options.Dof ? EVisibility::Visible:EVisibility::Collapsed; })
+             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[Flag(TEXT("Use piloted Cine Camera"),Session->Options.UseCine)]
+             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[LensValue(TEXT("Focus (cm)"),Session->Options.FocusCm,1,10000000)]
+             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[LensValue(TEXT("Aperture f/"),Session->Options.FStop,.1f,64)]
+             +SVerticalBox::Slot().AutoHeight().Padding(0,3)[LensValue(TEXT("Sensor (mm)"),Session->Options.SensorWidth,1,200)]]
+            +SScrollBox::Slot().Padding(0,4)[Number(TEXT("Samples / frames"),Session->Options.Target,1,4096)]
+            +SScrollBox::Slot().Padding(0,4)[Number(TEXT("Bounces"),Session->Options.Bounces,1,32)]
             +SScrollBox::Slot().Padding(0,4)
             [SNew(STextBlock).Text(Txt(TEXT("Ambient light")))]
-            +SScrollBox::Slot()[SNew(SSpinBox<float>).MinValue(0).MaxValue(5).Value(Options.Sky)
-                .OnValueChanged_Lambda([this](float X){ Options.Sky=X; })]
+            +SScrollBox::Slot()[SNew(SSpinBox<float>).MinValue(0).MaxValue(5).Value(Session->Options.Sky)
+                .OnValueChanged_Lambda([this](float X){ Session->Options.Sky=X; })]
+            +SScrollBox::Slot().Padding(0,4)[Flag(TEXT("Use viewport exposure at start"),Session->Options.MatchExposure)]
             +SScrollBox::Slot().Padding(0,4)[SNew(STextBlock).Text(Txt(TEXT("Exposure multiplier")))]
-            +SScrollBox::Slot()[SNew(SSpinBox<float>).MinValue(.001f).MaxValue(32).Value(Options.Exposure)
-                .OnValueChanged_Lambda([this](float X){ Options.Exposure=X; })]
+            +SScrollBox::Slot()[SNew(SSpinBox<float>).MinValue(.001f).MaxValue(32).Value(Session->Options.Exposure)
+                .OnValueChanged_Lambda([this](float X){ Session->Options.Exposure=X; })]
             +SScrollBox::Slot().Padding(0,6)
-            [SNew(SBox).Visibility_Lambda([this,Visibility](){return Options.Dof==4 ? EVisibility::Collapsed : Visibility(0,0);})[Flag(TEXT("Open Image Denoise"),Options.Denoise)]]
+            [SNew(SBox).Visibility_Lambda([this,Visibility](){return Session->Options.Dof==4 ? EVisibility::Collapsed : Visibility(0,0);})[Flag(TEXT("Open Image Denoise"),Session->Options.Denoise)]]
             +SScrollBox::Slot().Padding(0,4)
-            [SNew(SBox).Visibility_Lambda([Visibility](){return Visibility(1,2);})[Flag(TEXT("CyNKP native (off = 2x)"),Options.Native)]]
+            [SNew(SBox).Visibility_Lambda([Visibility](){return Visibility(1,2);})[Flag(TEXT("CyNKP native (off = 2x)"),Session->Options.Native)]]
             +SScrollBox::Slot()
             [SNew(SVerticalBox).Visibility_Lambda([Visibility](){return Visibility(3,6);})
-             +SVerticalBox::Slot().AutoHeight().Padding(0,4)[Number(TEXT("Training points"),Options.Points,1,16384)]
-             +SVerticalBox::Slot().AutoHeight().Padding(0,4)[Number(TEXT("Samples / point"),Options.Spp,1,32)]
+             +SVerticalBox::Slot().AutoHeight().Padding(0,4)[Number(TEXT("Training points"),Session->Options.Points,1,16384)]
+             +SVerticalBox::Slot().AutoHeight().Padding(0,4)[Number(TEXT("Samples / point"),Session->Options.Spp,1,32)]
              +SVerticalBox::Slot().AutoHeight().Padding(0,4)
-             [SNew(SCheckBox).IsChecked(ECheckBoxState::Unchecked)
-               .OnCheckStateChanged_Lambda([this](ECheckBoxState S){Options.Scale=S==ECheckBoxState::Checked?1u:2u;})
+             [SNew(SCheckBox).IsChecked(Session->Options.Scale==1 ? ECheckBoxState::Checked:ECheckBoxState::Unchecked)
+               .OnCheckStateChanged_Lambda([this](ECheckBoxState S){Session->Options.Scale=S==ECheckBoxState::Checked?1u:2u;})
                [SNew(STextBlock).Text(Txt(TEXT("Native inference (off = 1/2)")))]]
-             +SVerticalBox::Slot().AutoHeight().Padding(0,4)[Flag(TEXT("Temporal stability"),Options.Temporal)]]
+             +SVerticalBox::Slot().AutoHeight().Padding(0,4)[Flag(TEXT("Temporal stability"),Session->Options.Temporal)]]
             +SScrollBox::Slot().Padding(0,4)
-            [SNew(SBox).Visibility_Lambda([Visibility](){return Visibility(1,6);})[Flag(TEXT("Cy3DGNE"),Options.Details)]]
+            [SNew(SBox).Visibility_Lambda([Visibility](){return Visibility(1,6);})[Flag(TEXT("Cy3DGNE"),Session->Options.Details)]]
+            +SScrollBox::Slot().Padding(0,4)
+            [SNew(SBox).Visibility_Lambda([this](){return Session->bPanelOnly ? EVisibility::Collapsed:EVisibility::Visible;})
+             [Flag(TEXT("Sync actor edits automatically"),Session->bAutoSync)]]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Bake complex materials"),Session->Options.Export.BakeMaterials)]
+            +SScrollBox::Slot().Padding(0,3)[Number(TEXT("Bake size (px)"),Session->Options.Export.BakeSize,64,2048)]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Landscape"),Session->Options.Export.Landscape)]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Filmic display (off = AgX)"),Session->Options.Filmic)]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Sky Atmosphere"),Session->Options.Export.Atmosphere)]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Volumetric cloud sky"),Session->Options.Export.Clouds)]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Animated skinned meshes"),Session->Options.Export.Skin)]
+            +SScrollBox::Slot().Padding(0,3)[Flag(TEXT("Niagara sprites and ribbons"),Session->Options.Export.Particles)]
             +SScrollBox::Slot().Padding(0,9)
             [SNew(SButton).Text(Txt(TEXT("Render / Sync level"))).HAlign(HAlign_Center)
               .ButtonStyle(FAppStyle::Get(),"PrimaryButton").OnClicked(this,&SRayXelPanel::Render)]
             +SScrollBox::Slot()
             [SNew(SHorizontalBox)
              +SHorizontalBox::Slot()[SNew(SButton).HAlign(HAlign_Center)
-               .Text_Lambda([this](){ return Txt(bPaused?TEXT("Resume"):TEXT("Pause")); })
-               .OnClicked_Lambda([this](){bPaused=!bPaused;return FReply::Handled();})]
+               .Text_Lambda([this](){ return Txt(Session->bPaused?TEXT("Resume"):TEXT("Pause")); })
+               .OnClicked_Lambda([this](){Session->bPaused=!Session->bPaused;return FReply::Handled();})]
              +SHorizontalBox::Slot()[SNew(SButton).HAlign(HAlign_Center).Text(Txt(TEXT("Stop")))
-               .OnClicked_Lambda([this](){Stop();Status=TEXT("Stopped");return FReply::Handled();})]]
+               .OnClicked_Lambda([this](){Session->Stop();Session->Status=TEXT("Stopped");return FReply::Handled();})]]
             +SScrollBox::Slot().Padding(0,4)
             [SNew(SButton).Text(Txt(TEXT("Save multilayer EXR"))).HAlign(HAlign_Center)
-             .IsEnabled_Lambda([this](){return View.Control && View.Control->Frame>0 && !bSaving;})
-             .OnClicked_Lambda([this](){bSave=true;return FReply::Handled();})]
+             .IsEnabled_Lambda([this](){return Session->View.Control && Session->View.Control->Frame>0 && !Session->bSaving;})
+             .OnClicked_Lambda([this](){Session->bSave=true;return FReply::Handled();})]
             +SScrollBox::Slot().Padding(0,10)
-            [SNew(STextBlock).AutoWrapText(true).Text(Txt(TEXT("Follows the perspective camera. Sync again after editing the level or changing settings.")))]
+            [SNew(STextBlock).AutoWrapText(true).Text(Txt(TEXT("Auto sync follows actor edits, skin poses and particles. Use Render / Sync level after changing import or render settings.")))]
            ]]
           +SHorizontalBox::Slot().FillWidth(1).Padding(4)
-          [SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush")).BorderBackgroundColor(FLinearColor(.009f,.009f,.009f))
+          [SNew(SBorder).Visibility_Lambda([this](){return Session->bPanelOnly ? EVisibility::Visible:EVisibility::Collapsed;})
+           .BorderImage(FAppStyle::GetBrush("WhiteBrush")).BorderBackgroundColor(FLinearColor(.009f,.009f,.009f))
            [SNew(SScaleBox).Stretch(EStretch::ScaleToFit)
-            [SAssignNew(Image,SImage).Image(&Brush)]]]]
+            [SNew(SImage).Image_Lambda([this](){return Session->PreviewBrush();})]]]]
          +SVerticalBox::Slot().AutoHeight().Padding(10,4)
-         [SNew(STextBlock).Text_Lambda([this](){return FText::FromString(Meter);})]
+         [SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return FText::FromString(Session->Meter);})]
          +SVerticalBox::Slot().AutoHeight().Padding(10,4)
-         [SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return FText::FromString(Status);})]];
-        RegisterActiveTimer(.016f,FWidgetActiveTimerDelegate::CreateSP(this,&SRayXelPanel::Pump));
+         [SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return FText::FromString(Session->Status);})]];
     }
 };
 }

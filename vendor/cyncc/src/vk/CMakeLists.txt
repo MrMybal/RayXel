@@ -12,6 +12,10 @@ set(CYNNL_SLANG_WARNINGS_AS_ERRORS ${CYNCC_WARNINGS_AS_ERRORS})
 
 file(GLOB CYNCC_PUBLIC_SLANG_DEPS CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/shaders/public/*.slang")
 list(SORT CYNCC_PUBLIC_SLANG_DEPS)
+set(CYNCC_KERNEL_SLANG_DEPS
+    ${CYNCC_PUBLIC_SLANG_DEPS}
+    "${PROJECT_SOURCE_DIR}/shaders/kernels/density_cells.slang"
+)
 set(CYNCC_PUBLIC_SLANG_DEPS "${CYNCC_PUBLIC_SLANG_DEPS}" CACHE INTERNAL "CyNCC public Slang modules")
 set(CYNCC_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public" CACHE INTERNAL "CyNCC public Slang modules (import cyncc;)")
 set(CYNCC_SCENE_SLANG_DEPS
@@ -92,7 +96,7 @@ file(MAKE_DIRECTORY "${CYNCC_SPIRV_OUTPUT_DIR}")
 
 cyncc_compile_program_list("${CMAKE_CURRENT_SOURCE_DIR}/programs.inc" "${CYNCC_SPIRV_OUTPUT_DIR}"
     "${CYNCC_SHADER_GEN_DIR}/cyncc_builtin_spirv.hpp" "cyncc::vk::detail"
-    CYNCC_SPIRV_FILES CYNCC_SPIRV_HEADERS DEPENDS ${CYNCC_PUBLIC_SLANG_DEPS})
+    CYNCC_SPIRV_FILES CYNCC_SPIRV_HEADERS DEPENDS ${CYNCC_KERNEL_SLANG_DEPS})
 list(LENGTH CYNCC_SPIRV_FILES _cyncc_program_count)
 message(STATUS "CyNCC: ${_cyncc_program_count} compute programs (embedded SPIR-V: ${CYNCC_EMBED_SPIRV})")
 add_custom_target(cyncc_spirv ALL DEPENDS ${CYNCC_SPIRV_FILES})

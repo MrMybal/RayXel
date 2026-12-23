@@ -51,8 +51,11 @@ SvtTranslation svtTranslate(float2 uv, uint mip, GpuSvtTextureDesc desc,
     // Re-derive the in-tile position at the (possibly coarser) mip held by the slot.
     float2 heldSize = float2(float(max(desc.virtualWidth >> heldMip, 1u)),
                              float(max(desc.virtualHeight >> heldMip, 1u)));
-    float2 heldTexel = saturate(uv) * heldSize;
-    float2 inTile = heldTexel - floor(heldTexel / float(desc.tileSize)) * float(desc.tileSize);
+    // Measured from the ancestor of `tile`, the one the entry names. In a mip of odd size the UV can
+    // fall up to one texel before it: that texel is in the border of the slot.
+    GpuSvtMipInfo heldInfo = mipInfos[heldMip];
+    uint2 heldTile = min(tile >> (heldMip - mip), uint2(heldInfo.tilesX - 1u, heldInfo.tilesY - 1u));
+    float2 inTile = saturate(uv) * heldSize - float2(heldTile) * float(desc.tileSize);
     float2 slot = float2(float(svtPageEntrySlotX(entry)), float(svtPageEntrySlotY(entry)));
     float2 physTexel = slot * float(desc.tilePayloadSize) + float(desc.borderSize) + inTile;
     r.physicalUv = physTexel * float2(desc.invPhysicalWidth, desc.invPhysicalHeight);

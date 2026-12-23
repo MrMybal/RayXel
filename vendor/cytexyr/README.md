@@ -13,7 +13,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.1.1</strong></a><br>Source distribution</p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.1.2</strong></a><br>Source distribution</p>
       <p><sub>Windows x64<br>Android ARM64 cross-build</sub></p>
     </td>
   </tr>
@@ -28,12 +28,12 @@ Metal or GL headers): CyTexyr produces and consumes upload-ready bytes. It serve
 developers, asset tools, material editors and image viewers. The host renderer creates
 GPU resources, uploads data and renders feedback.
 
-> **0.1.1 · Source distribution**
+> **0.1.2 · Source distribution**
 >
 > The `.cytex` format is version 1.0. Read the [version notes and limitations](VERSION.md)
 > and report reproducible problems in the [issue tracker](https://github.com/MrMybal/CyTexyr/issues).
-> Linux/macOS presets are provided; builds on those platforms and ARM64 execution
-> still need target validation.
+> Linux x64 is validated (Clang 23.1.7); macOS presets are provided, and macOS builds
+> and ARM64 execution still need target validation.
 
 The [English and French manual](Documentation/Documentation.html#/en/overview) includes
 guides, troubleshooting and public API contracts. After cloning or downloading the repository,
@@ -133,9 +133,10 @@ cytexyr_cli inspect terrain.cytex
 
 ## Status
 
-Version 0.1.1 (`.cytex` 1.0). Validated on Windows x64 (MSVC 19.44, Release and Debug, scalar and
-SIMD builds, AVX-512 host) and cross-compiled for Android ARM64 (NDK 27 clang, NEON + SVE).
-Linux / macOS builds use the `portable*` presets but were not run on this machine. See
+Version 0.1.2 (`.cytex` 1.0). Validated on Windows x64 (MSVC 19.44, Release and Debug, scalar and
+SIMD builds, AVX-512 host; Clang 23.1.7 `clang-cl`, warnings as errors), on Linux x64 (Ubuntu 24.04
+under WSL, Clang 23.1.7) and cross-compiled for Android ARM64 (NDK 27 clang, NEON + SVE). macOS
+builds use the `portable*` presets but were not run on this machine. See
 [docs/Validation.md](docs/Validation.md).
 
 ---

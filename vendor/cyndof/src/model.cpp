@@ -2,7 +2,7 @@
 #include <bit>
 #include <cynnl/version.hpp>
 static_assert(CYNNL_VERSION_MAJOR == 0 && CYNNL_VERSION_MINOR == 4, "CyNDOF requires CyNNL 0.4.x");
-#include <fstream>
+#include "files.hpp"
 namespace cyndof {
 cynnl::CpuNetwork makeNetwork(U width) {
     cynnl::NetworkConfig c;
@@ -37,10 +37,9 @@ U checksum(std::span<const float> data, U mode) {
 void saveModel(const std::filesystem::path &path, Mode m, const cynnl::CpuNetwork &net) {
     auto &p = net.mlpMasterParams();
     Header h{0x46444e43, 1, U(m), net.config().mlp.hiddenWidth, U(p.size()), checksum(p, U(m))};
-    std::ofstream out(path, std::ios::binary);
-    out.write((const char *)&h, sizeof(h)).write((const char *)p.data(), p.size() * 4);
-    if (!out.flush())
-        throw std::runtime_error("model write");
+    detail::replaceFile(path, "model", [&](std::ofstream &out) {
+        out.write((const char *)&h, sizeof(h)).write((const char *)p.data(), p.size() * 4);
+    });
 }
 cynnl::CpuNetwork loadModel(const std::filesystem::path &path, Mode m) {
     std::ifstream in(path, std::ios::binary);
@@ -59,4 +58,3 @@ cynnl::CpuNetwork loadModel(const std::filesystem::path &path, Mode m) {
     return net;
 }
 } // namespace cyndof
-

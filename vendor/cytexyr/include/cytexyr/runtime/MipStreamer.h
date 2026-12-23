@@ -7,12 +7,18 @@
 
 namespace cytexyr {
 
+/// Small and dense: usable as an index by the host. A handle is given again after removeTexture().
 using StreamHandle = std::uint32_t;
 inline constexpr StreamHandle kInvalidStreamHandle = 0xFFFFFFFFu;
 
 struct MipStreamerConfig {
     std::uint64_t budgetBytes = 256ull << 20; ///< GPU memory budget (mip tails included).
     std::uint32_t maxLoadsPerUpdate = 16;
+    /// A mip stays resident until the desired LOD is this much coarser than the level that needs it,
+    /// so that an LOD hovering around an integer does not read it again and again. Memory is taken
+    /// back from such mips first. Only fractional LODs have a margin: an integral one is taken as a
+    /// decision of the host and applied as is.
+    float releaseMargin = 0.25f;
 };
 
 /// Exact byte range of one layer of a mip inside the `.cytex` (feed it to CyPakyr::ReadRange).
@@ -41,16 +47,21 @@ struct MipEviction {
 ///   texture is always drawable.
 /// * Detail is streamed one level at a time, coarse to fine, keeping a contiguous resident
 ///   chain [residentFirstMip, mipCount) (min-LOD clamp friendly).
-/// * Under budget pressure, finer mips of lower-priority textures are evicted first.
+/// * Under budget pressure, finer mips of lower-priority textures are evicted first, and only when
+///   that makes enough room for the load that needs it.
 /// Fully deterministic: the same call sequence always yields the same requests.
 class MipStreamer {
 public:
     explicit MipStreamer(const MipStreamerConfig& config = {});
 
     [[nodiscard]] StreamHandle addTexture(const TextureAsset& asset);
+    /// Report the end of a load of this texture even after its removal (onMipLoaded() or
+    /// onMipLoadFailed(), both ignored but for this): the handle is not given again before, so that a
+    /// late read never counts for another texture. A load never reported leaves its handle unused.
     void removeTexture(StreamHandle handle);
 
-    /// Desired LOD (0 = full resolution; fractional values round down) and priority (higher first).
+    /// Desired LOD (0 = full resolution) and priority (higher first). Fractional values round down for
+    /// loads; for releases see MipStreamerConfig::releaseMargin.
     void setDesiredMip(StreamHandle handle, float desiredMip, float priority = 1.0f);
 
     /// LOD needed to display a `texWidth x texHeight` texture over `screenWidth x screenHeight`
@@ -81,18 +92,24 @@ public:
     }
 
 private:
+    static constexpr std::uint32_t kNoMip = 0xFFFFFFFFu;
+
     struct Texture {
         bool alive = false;
         std::uint32_t mipCount = 0;
         std::uint32_t tailFirst = 0;
         std::uint32_t residentFirst = 0;
-        std::uint32_t desired = 0;
-        std::uint32_t pendingMip = 0xFFFFFFFFu;
+        std::uint32_t desired = 0; // finest mip to load
+        std::uint32_t kept = 0;    // finest mip not to release: desired, or finer within the margin
+        std::uint32_t pendingMip = kNoMip; // kept after the removal, until the load is reported
         float priority = 1.0f;
         std::vector<std::uint64_t> mipBytes;             // raw bytes, all layers
         std::vector<std::vector<MipByteRange>> ranges;  // per mip, per layer
     };
 
+    /// Texture whose finest mip leaves first to make room for `forTexture`: one kept by the margin
+    /// only, else one of strictly lower priority. kInvalidStreamHandle: only the former.
+    [[nodiscard]] StreamHandle findVictim(StreamHandle forTexture) const noexcept;
     void evictFinest(StreamHandle h, std::vector<MipEviction>& evictions);
 
     MipStreamerConfig m_config;

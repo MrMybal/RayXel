@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 #include "cy3dgne/train/distiller.hpp"
-#include "cy3dgne/core/session_cpu.hpp"
 #include "cy3dgne/vk/session_vk.hpp"
 #include "cy3dgne/vk/shader_programs.hpp"
 
 #include "cynnl/vk/submit.hpp"
+
+#include "distiller_common.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -190,6 +191,8 @@ struct StandaloneVkDevice {
 struct GpuTrainingView {
     uint32_t width = 0u;
     uint32_t height = 0u;
+    float depthToMeters = 1.0f;
+    float exposureScale = 1.0f;
     cynnl::vk::GpuBuffer baseColor;
     cynnl::vk::GpuBuffer albedoRough;
     cynnl::vk::GpuBuffer normalMetal;
@@ -197,13 +200,13 @@ struct GpuTrainingView {
     cynnl::vk::GpuBuffer motion;
     cynnl::vk::GpuBuffer matId;
     cynnl::vk::GpuBuffer teacher;
-    cynnl::vk::GpuBuffer features;
 
-    [[nodiscard]] vk::VkGbufferViews gbufViews() const noexcept {
+    [[nodiscard]] vk::VkGbufferViews gbufViews(float light) const noexcept {
         return vk::VkGbufferViews{
             width, height,
             baseColor.slice(), albedoRough.slice(), normalMetal.slice(),
-            depth.slice(), motion.slice(), matId.slice()
+            depth.slice(), motion.slice(), matId.slice(),
+            depthToMeters, exposureScale * light
         };
     }
 };
@@ -237,46 +240,23 @@ Status uploadBufferSync(
     return Status::success();
 }
 
-std::vector<SceneFrame> generateGpuTrainingFrames(const DistillConfig& cfg) {
-    const uint32_t views = std::max(cfg.viewCount, 1u);
-    std::vector<SceneFrame> frames;
-    frames.reserve(views);
-    for (uint32_t v = 0u; v < views; ++v) {
-        SceneRenderConfig sc{};
-        sc.width = cfg.width;
-        sc.height = cfg.height;
-        sc.teacherSpp = cfg.teacherSpp;
-        sc.maxBounces = 4u;
-        sc.lookStyle = cfg.lookStyle;
-        sc.seed = cfg.seed + static_cast<uint64_t>(v) * 10007ull;
-        sc.timeSec = (views == 1u) ? 0.0f : (static_cast<float>(v) * 0.85f);
-        sc.prevTimeSec = std::max(0.0f, sc.timeSec - 0.05f);
-        sc.renderTeacher = true;
-        frames.push_back(renderShowcaseScene(sc));
-    }
-    return frames;
-}
-
 } // namespace
 
 Result<DistillReport> distillOnGpu(
     const DistillConfig& cfg,
-    const std::vector<SceneFrame>* precomputedFrames) {
+    const std::vector<SceneFrame>* precomputedFrames,
+    const std::vector<SceneFrame>* validationFrames) {
     const auto tStart = std::chrono::steady_clock::now();
     if (auto st = validateDistillConfig(cfg); !st.ok()) return st;
-    if (precomputedFrames != nullptr) {
-        if (auto st = validateTrainingFrames(*precomputedFrames); !st.ok()) return st;
-    }
 
     auto devRes = StandaloneVkDevice::create(cfg.gpuDeviceIndex);
     if (!devRes.ok()) return devRes.status();
     auto dev = std::move(devRes.value());
 
-    std::vector<SceneFrame> ownedFrames;
-    const std::vector<SceneFrame>& frames = precomputedFrames
-        ? *precomputedFrames
-        : (ownedFrames = generateGpuTrainingFrames(cfg));
-    if (auto st = validateTrainingFrames(frames); !st.ok()) return st;
+    // After the device: `auto` falls back to the CPU without rendering the scene twice.
+    detail::TrainingSet set;
+    if (auto st = detail::prepareTrainingSet(cfg, precomputedFrames, validationFrames, set); !st.ok()) return st;
+    const std::vector<SceneFrame>& frames = *set.training;
 
     const std::string resolvedLook = cfg.lookNameOverride.empty()
         ? std::string(lookName(cfg.lookStyle))
@@ -321,7 +301,7 @@ Result<DistillReport> distillOnGpu(
     auto vkNet = std::move(netRes.value());
     if (auto st = vkNet.uploadFromCpu(dev.queue, dev.cmdPool, model.network); !st.ok()) return st;
 
-    // Upload all training views to VRAM and extract 48-D features on GPU once
+    // Upload all training views to VRAM
     std::vector<GpuTrainingView> gpuViews(frames.size());
     for (size_t v = 0; v < frames.size(); ++v) {
         const auto& f = frames[v];
@@ -330,6 +310,8 @@ Result<DistillReport> distillOnGpu(
         auto& dst = gpuViews[v];
         dst.width = f.width;
         dst.height = f.height;
+        dst.depthToMeters = gv.depthToMeters;
+        dst.exposureScale = gv.exposureScale;
         if (auto st = uploadBufferSync(dev.ctx, dev.queue, dev.cmdPool, gv.baseColorHDR.data(), nPix * sizeof(Float4), dst.baseColor); !st.ok()) return st;
         if (auto st = uploadBufferSync(dev.ctx, dev.queue, dev.cmdPool, gv.albedoRoughness.data(), nPix * sizeof(Float4), dst.albedoRough); !st.ok()) return st;
         if (auto st = uploadBufferSync(dev.ctx, dev.queue, dev.cmdPool, gv.normalMetallic.data(), nPix * sizeof(Float4), dst.normalMetal); !st.ok()) return st;
@@ -337,20 +319,14 @@ Result<DistillReport> distillOnGpu(
         if (auto st = uploadBufferSync(dev.ctx, dev.queue, dev.cmdPool, gv.motionVectors.data(), nPix * sizeof(Float2), dst.motion); !st.ok()) return st;
         if (auto st = uploadBufferSync(dev.ctx, dev.queue, dev.cmdPool, gv.materialClassId.data(), nPix * sizeof(uint32_t), dst.matId); !st.ok()) return st;
         if (auto st = uploadBufferSync(dev.ctx, dev.queue, dev.cmdPool, f.teacherHDR.data(), nPix * sizeof(Float4), dst.teacher); !st.ok()) return st;
-
-        auto featRes = cynnl::vk::GpuBuffer::create(
-            dev.ctx, nPix * kFeatureDim * sizeof(float),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!featRes.ok()) return featRes.status();
-        dst.features = std::move(featRes.value());
-
-        Status recSt = Status::success();
-        if (auto st = cynnl::vk::submitOneShot(dev.ctx, dev.queue, dev.cmdPool, [&](VkCommandBuffer cmd) {
-            recSt = vkSess.recordBuildGbufferPyramid(cmd, dst.gbufViews());
-            if (recSt.ok()) recSt = vkSess.recordExtractFeatures(cmd, dst.gbufViews(), dst.features.slice());
-        }); !st.ok()) return st;
-        if (!recSt.ok()) return recSt;
     }
+
+    // 48-D features of the current step: they depend on its view and on its light
+    auto featRes = cynnl::vk::GpuBuffer::create(
+        dev.ctx, static_cast<VkDeviceSize>(maxPixels) * kFeatureDim * sizeof(float),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!featRes.ok()) return featRes.status();
+    auto features = std::move(featRes.value());
 
     // dL/dOutput written by Cy3DGNE's loss kernel (TrainSignal::OutputGradient)
     auto gradRes = cynnl::vk::GpuBuffer::create(
@@ -379,7 +355,7 @@ Result<DistillReport> distillOnGpu(
     // Check every training call once, outside the loop (CyNNL 0.3 validateTrainStep).
     for (const auto& gv : gpuViews) {
         const uint32_t nPix = gv.width * gv.height;
-        if (auto st = vkNet.validateTrainStep(gv.features.slice(), gradBuf.slice(), nPix, 0u); !st.ok()) return st;
+        if (auto st = vkNet.validateTrainStep(features.slice(), gradBuf.slice(), nPix, 0u); !st.ok()) return st;
     }
 
     cynnl::vk::SubmitContextDesc sdesc{};
@@ -393,36 +369,43 @@ Result<DistillReport> distillOnGpu(
     // Several training steps per command buffer, up to ringSize submissions in flight.
     constexpr uint32_t kStepsPerSubmit = 25u;
     uint32_t step = 0u;
+    size_t featuresView = gpuViews.size(); // none yet
+    float featuresLight = 0.0f;
     while (step < cfg.trainSteps) {
         const uint32_t chunk = std::min(kStepsPerSubmit, cfg.trainSteps - step);
         Status recSt = Status::success();
         auto ticket = submit.submitAsync([&](VkCommandBuffer cmd) {
             for (uint32_t k = 0u; k < chunk && recSt.ok(); ++k) {
                 const uint32_t curStep = step + k;
-                const auto& gv = gpuViews[curStep % gpuViews.size()];
+                const size_t vIdx = curStep % gpuViews.size();
+                const auto& gv = gpuViews[vIdx];
                 const uint32_t nPix = gv.width * gv.height;
-                const auto views = gv.gbufViews();
+                const float light = detail::trainingLight(cfg, curStep);
+                const auto views = gv.gbufViews(light);
                 const cynnl::vk::BufferSlice outputs = vkNet.trainOutputsBuffer();
 
-                // Level-0 pyramid (contact weighting of the loss) of the current view
-                if (gpuViews.size() > 1u || curStep == 0u) {
+                // Pyramid (also read by the loss: contact weighting) and features of the current step
+                if (vIdx != featuresView || light != featuresLight) {
                     recSt = vkSess.recordBuildGbufferPyramid(cmd, views);
+                    if (recSt.ok()) recSt = vkSess.recordExtractFeatures(cmd, views, features.slice());
                     if (!recSt.ok()) break;
+                    featuresView = vIdx;
+                    featuresLight = light;
                 }
                 // 1. Forward pass (master weights) -> raw residual logits z in trainOutputsBuffer()
-                recSt = vkNet.recordTrainForward(cmd, gv.features.slice(), cynnl::vk::BufferSlice{}, nPix, 0u);
+                recSt = vkNet.recordTrainForward(cmd, features.slice(), cynnl::vk::BufferSlice{}, nPix, 0u);
                 if (!recSt.ok()) break;
                 dev.ctx.barrierComputeToCompute(cmd);
                 // 2. Exact analytic output gradient d(N*L)/dz + mean loss of the step
                 recSt = vkSess.recordComputePseudoTargets(
                     cmd, views, gv.teacher.slice(), outputs, gradBuf.slice(), lossBuf.slice(),
-                    model.bounds, cfg.loss, vk::TrainSignal::OutputGradient);
+                    model.bounds, detail::lossAtLight(cfg.loss, light), vk::TrainSignal::OutputGradient);
                 if (!recSt.ok()) break;
                 dev.ctx.barrierComputeToTransfer(cmd);
                 const VkBufferCopy cp{lossBuf.slice().offset, static_cast<VkDeviceSize>(curStep) * sizeof(float), sizeof(float)};
                 dev.ctx.table().vkCmdCopyBuffer(cmd, lossBuf.handle(), lossHistory.handle(), 1u, &cp);
                 // 3. Backward + Adam + EMA with dL/dz = g / N (CyNNL applies no 1/N itself)
-                recSt = vkNet.recordTrainBackward(cmd, gv.features.slice(), gradBuf.slice(), nPix, 0u,
+                recSt = vkNet.recordTrainBackward(cmd, features.slice(), gradBuf.slice(), nPix, 0u,
                                                   1.0f / static_cast<float>(nPix));
             }
             dev.ctx.barrierToHost(cmd);
@@ -459,51 +442,10 @@ Result<DistillReport> distillOnGpu(
     // Download trained weights back to CPU model
     if (auto st = vkNet.downloadToCpu(dev.queue, dev.cmdPool, model.network); !st.ok()) return st;
 
-    // Evaluate metrics cleanly on frame[0]
-    const SceneFrame& evalFrame = frames[0];
-    const auto evalView = evalFrame.gbuffer.view();
-    const size_t evalN = evalView.pixelCount();
-
     DistillReport report{};
-    report.baselineRaster = evaluateQualityMetrics(
-        evalView.baseColorHDR, evalFrame.teacherHDR, evalFrame.width, evalFrame.height,
-        evalFrame.sssMask, evalFrame.contactMask, evalFrame.checkerMask);
-
-    CpuEnhancerSession evalSess;
-    if (auto st = evalSess.setModel(0u, std::move(model)); !st.ok()) return st;
-
-    std::vector<Float4> analyticalOut(evalN);
-    EnhanceParams epAnalytic{};
-    epAnalytic.backend = EnhancerBackend::Analytical;
-    epAnalytic.temporal.enabled = false;
-    if (auto st = evalSess.enhance(evalView, analyticalOut, epAnalytic); !st.ok()) return st;
-    report.analyticalBaseline = evaluateQualityMetrics(
-        analyticalOut, evalFrame.teacherHDR, evalFrame.width, evalFrame.height,
-        evalFrame.sssMask, evalFrame.contactMask, evalFrame.checkerMask);
-
-    std::vector<Float4> neuralOut(evalN);
-    EnhanceParams epNeural{};
-    epNeural.backend = EnhancerBackend::CpuRef;
-    epNeural.modelA = 0u;
-    epNeural.useEmaWeights = true;
-    epNeural.temporal.enabled = false;
-    if (auto st = evalSess.enhance(evalView, neuralOut, epNeural); !st.ok()) return st;
-    report.neuralEnhanced = evaluateQualityMetrics(
-        neuralOut, evalFrame.teacherHDR, evalFrame.width, evalFrame.height,
-        evalFrame.sssMask, evalFrame.contactMask, evalFrame.checkerMask);
-
-    model = std::move(*evalSess.takeModel(0u));
-    model.metrics.trainSteps = appliedSteps;
-    model.metrics.finalLoss = static_cast<float>(finalLoss);
-    model.metrics.psnrGlobalDb = static_cast<float>(report.neuralEnhanced.psnrGlobalDb);
-    model.metrics.ssimGlobal = static_cast<float>(report.neuralEnhanced.ssimGlobal);
-    model.metrics.psnrSssDb = static_cast<float>(report.neuralEnhanced.psnrSssDb);
-    model.metrics.psnrContactDb = static_cast<float>(report.neuralEnhanced.psnrContactDb);
-    model.metrics.checkerSharpnessRatio = static_cast<float>(report.neuralEnhanced.checkerSharpnessRatio);
-
-    report.model = std::move(model);
-    report.initialLoss = initialLoss;
-    report.finalLoss = finalLoss;
+    if (auto st = detail::evaluateTraining(set, std::move(model), appliedSteps, initialLoss, finalLoss, report); !st.ok()) {
+        return st;
+    }
     report.elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
     report.activeBackendName = "Vulkan GPU (" + dev.ctx.capabilities().deviceName + ")";
     return report;

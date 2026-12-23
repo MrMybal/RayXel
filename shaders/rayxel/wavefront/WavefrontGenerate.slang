@@ -62,7 +62,7 @@ void csWavefrontGenerate(uint3 tid : SV_DispatchThreadID) {
     float2 uv = (float2(pix) + jitter) / float2(float(p.width), float(p.height));
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    float3 rayOrigin = cam.originAndNear.xyz;
+    float3 rayOrigin = float3(0.0);
     float3 rayDir = normalize(
         cam.forwardAndFar.xyz +
         cam.rightAndTanHalfX.xyz * (ndc.x * cam.rightAndTanHalfX.w) +
@@ -77,7 +77,7 @@ void csWavefrontGenerate(uint3 tid : SV_DispatchThreadID) {
         uint lensFrame = p.ndlCount != 0 ? p.lensFrame : (replay || (p.flags & 1u) != 0u ? p.frameIndex : draw);
         focusRay(cam, pix, lensFrame, rayOrigin, rayDir);
         if(p.lensSamples != nullptr){
-            float3 offset=rayOrigin-cam.originAndNear.xyz;
+            float3 offset=rayOrigin;
             RxLensSample s={};
             s.lens=float2(dot(offset,cam.rightAndTanHalfX.xyz),dot(offset,cam.upAndTanHalfY.xyz))/cam.dofParams.x;
             s.subpixel=jitter;
@@ -103,8 +103,11 @@ void csWavefrontGenerate(uint3 tid : SV_DispatchThreadID) {
     WavefrontNeuralParams* np = p.neural;
     if (np != nullptr && ((np.flags & (kNeuralNrcTrain | kNeuralNpgTrain)) != 0u) &&
         np.trainStride > 0u && np.trainHistory != nullptr && np.trainHistoryCount != nullptr) {
+        // The history holds maxTrainPaths. Spread them over the image instead of filling it from the
+        // first pixels dispatched.
+        uint stride = max(np.trainStride, (p.width * p.height + np.maxTrainPaths - 1u) / max(np.maxTrainPaths, 1u));
         uint key = pcgHash(pathIdx ^ pcgHash(p.sampleIndex * 104729u + np.frameSeed * 7919u + 31u));
-        if ((key % np.trainStride) == 0u) {
+        if ((key % stride) == 0u) {
             uint slot = 0u;
             InterlockedAdd(np.trainHistoryCount[0], 1u, slot);
             if (slot < np.maxTrainPaths) {
@@ -148,6 +151,7 @@ void csWavefrontGenerate(uint3 tid : SV_DispatchThreadID) {
     st.primaryFlags = 0u;
     st.primaryEmission = float3(0.0);
     st.padPath0 = 0.0;
+    st.rayTMin = (p.ndlRays != 0u && pathIdx >= p.ndlCount) ? 1e-4 : cam.originAndNear.w;
 
     p.pathStates[pathIdx] = st;
     uint activeSlot = 0u;

@@ -160,8 +160,32 @@ Status Thread::start(Entry entry, const Desc& desc) noexcept {
     if (!entry) {
         return Status(ErrorCode::InvalidArgument, "a Thread needs something to run");
     }
+
+    // A stack size the system cannot give is refused here: a thread that runs with another one than
+    // the caller asked for overflows much later, or wastes memory in silence.
+#if CYSOKL_OS_WINDOWS
+    if (static_cast<u64>(desc.stackSize) > 0xFFFFFFFFull) {
+        return Status(ErrorCode::InvalidArgument, "the stack size does not fit in 32 bits");
+    }
+#else
+    pthread_attr_t attributes;
+    ::pthread_attr_init(&attributes);
+    if (desc.stackSize != 0) {
+        // Some systems only take whole pages. A size that wraps around gives 0, which is refused.
+        const auto page = static_cast<usize>(::sysconf(_SC_PAGESIZE));
+        const usize rounded = (desc.stackSize + page - 1) / page * page;
+        if (::pthread_attr_setstacksize(&attributes, rounded) != 0) {
+            ::pthread_attr_destroy(&attributes);
+            return Status(ErrorCode::InvalidArgument, "the system does not accept this stack size");
+        }
+    }
+#endif
+
     ThreadStart* start = allocatorNew<ThreadStart>(GlobalAllocator{});
     if (start == nullptr) {
+#if !CYSOKL_OS_WINDOWS
+        ::pthread_attr_destroy(&attributes);
+#endif
         return Status(ErrorCode::OutOfMemory);
     }
     start->entry = std::move(entry);
@@ -169,8 +193,10 @@ Status Thread::start(Entry entry, const Desc& desc) noexcept {
 
 #if CYSOKL_OS_WINDOWS
     unsigned identifier = 0;
-    const uintptr_t handle =
-        ::_beginthreadex(nullptr, static_cast<unsigned>(desc.stackSize), &threadMain, start, 0, &identifier);
+    // Without the flag the size is what Windows commits at once, and the reserve, which is the real
+    // limit, stays the one of the executable.
+    const uintptr_t handle = ::_beginthreadex(nullptr, static_cast<unsigned>(desc.stackSize), &threadMain, start,
+                                              STACK_SIZE_PARAM_IS_A_RESERVATION, &identifier);
     if (handle == 0) {
         allocatorDelete(GlobalAllocator{}, start);
         return Status(ErrorCode::Unavailable, "the system refused to create a thread");
@@ -178,17 +204,14 @@ Status Thread::start(Entry entry, const Desc& desc) noexcept {
     native_ = static_cast<uptr>(handle);
     id_ = identifier;
 #else
-    pthread_attr_t attributes;
-    ::pthread_attr_init(&attributes);
-    if (desc.stackSize != 0) {
-        ::pthread_attr_setstacksize(&attributes, desc.stackSize);
-    }
     pthread_t thread{};
     const int created = ::pthread_create(&thread, &attributes, &threadMain, start);
     ::pthread_attr_destroy(&attributes);
     if (created != 0) {
         allocatorDelete(GlobalAllocator{}, start);
-        return Status(ErrorCode::Unavailable, "the system refused to create a thread");
+        // The size is the only attribute: EINVAL means that it does not even hold the thread's own data.
+        return created == EINVAL ? Status(ErrorCode::InvalidArgument, "the stack size is too small")
+                                 : Status(ErrorCode::Unavailable, "the system refused to create a thread");
     }
     static_assert(sizeof(pthread_t) <= sizeof(uptr));
     native_ = static_cast<uptr>(thread);
@@ -247,8 +270,51 @@ void yield() noexcept {
 #endif
 }
 
+#if CYSOKL_OS_WINDOWS
+namespace {
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002 // Windows 10 1803 and later
+#endif
+
+/// The high-resolution timer of the calling thread, made at its first sleep. Sleep() wakes on the
+/// system's timer tick, 15.6 ms unless some program asked for less: a sleep of one millisecond
+/// lasted sixteen. This timer is good to about half a millisecond and changes nothing for the
+/// rest of the system (timeBeginPeriod would).
+struct SleepTimer {
+    HANDLE handle = nullptr;
+    bool tried = false;
+    ~SleepTimer() {
+        if (handle != nullptr) {
+            ::CloseHandle(handle);
+        }
+    }
+};
+thread_local SleepTimer tSleepTimer;
+
+} // namespace
+#endif
+
 void sleepFor(u64 nanoseconds) noexcept {
 #if CYSOKL_OS_WINDOWS
+    if (nanoseconds != 0) {
+        SleepTimer& timer = tSleepTimer;
+        if (!timer.tried) {
+            timer.tried = true;
+            timer.handle = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                    TIMER_ALL_ACCESS);
+        }
+        if (timer.handle != nullptr) {
+            LARGE_INTEGER due{};
+            const u64 ticks = nanoseconds / 100 + (nanoseconds % 100 != 0 ? 1 : 0); // 100 ns each
+            due.QuadPart = ticks > static_cast<u64>(INT64_MAX) ? -INT64_MAX : -static_cast<LONGLONG>(ticks); // relative
+            if (::SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) != 0 &&
+                ::WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0) {
+                return;
+            }
+        }
+    }
+    // An older Windows, or the timer could not be made: the system's sleep.
     const u64 milliseconds = (nanoseconds + kNanosecondsPerMillisecond - 1) / kNanosecondsPerMillisecond;
     ::Sleep(milliseconds >= INFINITE ? INFINITE - 1 : static_cast<DWORD>(milliseconds));
 #else

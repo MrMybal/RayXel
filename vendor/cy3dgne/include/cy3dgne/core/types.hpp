@@ -177,6 +177,19 @@ struct alignas(16) ResidualPacket {
 static_assert(sizeof(ResidualPacket) == 64);
 
 // ---------------------------------------------------------------------------
+// The same residuals in half floats: the storage of the GPU session (32 bytes, layout of
+// Cy3dgnePackedResidual in cy3dgne.slang). Two values per word, the first in the low bits:
+//   (cAo - 1, dStruct.r) (dStruct.g, dStruct.b) (dBounce.r, dBounce.g) (dBounce.b, gTone.r - 1)
+//   (dSss.r, dSss.g) (dSss.b, gTone.g - 1) (gTone.b - 1, validMask) (0, 0)
+// The factors are stored as their distance to 1, where half floats are the most precise. Values beyond
+// the range of a half float (65504) are clamped. See packResidual() / unpackResidual().
+// ---------------------------------------------------------------------------
+struct alignas(16) PackedResidual {
+    std::array<uint32_t, 8> words{};
+};
+static_assert(sizeof(PackedResidual) == 32);
+
+// ---------------------------------------------------------------------------
 // Temporal stabilization parameters (residuals only, zero blur on baseColorHDR)
 // ---------------------------------------------------------------------------
 struct TemporalConfig {
@@ -217,8 +230,26 @@ struct DistillationMetrics {
 };
 static_assert(sizeof(DistillationMetrics) == 32);
 
+// An exposure scale and its inverse must both be finite and > 0.
+[[nodiscard]] constexpr bool isValidExposureScale(float e) noexcept {
+    return e > 0.0f && e < std::numeric_limits<float>::infinity() &&
+           1.0f / e < std::numeric_limits<float>::infinity();
+}
+
+// Largest absolute value accepted in GbufferView::previousDepth: products with a depth stay finite.
+inline constexpr float kMaxPreviousDepthTerm = 1.0e12f;
+
+[[nodiscard]] constexpr bool isValidPreviousDepth(const Float4& t) noexcept {
+    auto ok = [](float v) { return v >= -kMaxPreviousDepthTerm && v <= kMaxPreviousDepthTerm; }; // false for NaN
+    return ok(t.x) && ok(t.y) && ok(t.z) && ok(t.w);
+}
+
 // ---------------------------------------------------------------------------
 // Non-owning CPU G-Buffer frame view (width * height row-major pixels)
+// Values that are not finite are accepted and replaced when they are read, on the CPU and on the GPU:
+// colour and albedo by 0, depth by a far sky (an infinite sky depth is normal), normal by one that faces
+// the camera, roughness by 1, metallic by 0; an invalid motion vector rejects the history. Such a pixel
+// cannot spread to the following frames.
 // ---------------------------------------------------------------------------
 struct GbufferView {
     uint32_t width = 0u;
@@ -232,6 +263,18 @@ struct GbufferView {
     // Meters per depth unit: the models are trained on depth in meters. 1 for meters, 0.01 for
     // centimetres (Cyngine). Must be finite and > 0.
     float depthToMeters = 1.0f;
+    // Multiplier that brings baseColorHDR (and the training reference) to the brightness the models
+    // are trained on, where a well exposed surface is around 0.1 to 1: the exposure of the host before
+    // tone mapping. The residuals are absolute amounts at that brightness, so a scene ten times darker
+    // needs a scale ten times larger. The output stays in the units of baseColorHDR. The scale may
+    // change every frame. Must satisfy isValidExposureScale().
+    float exposureScale = 1.0f;
+    // Motion of the camera since the previous frame, for the temporal stabilization: a still point seen at
+    // (u, v) and at this depth was at depth * (x * u + y * v + z) + w in the previous camera, in host units.
+    // Compute it with previousDepthTransform() (temporal.hpp). The default is a camera that did not
+    // move: when it moves fast near a surface, the depths differ and the history is rejected. Must satisfy
+    // isValidPreviousDepth().
+    Float4 previousDepth{0.0f, 0.0f, 1.0f, 0.0f};
 
     [[nodiscard]] size_t pixelCount() const noexcept {
         return static_cast<size_t>(width) * static_cast<size_t>(height);
@@ -246,7 +289,8 @@ struct GbufferView {
                depth.size() == n &&
                motionVectors.size() == n &&
                materialClassId.size() == n &&
-               depthToMeters > 0.0f && depthToMeters < std::numeric_limits<float>::infinity();
+               depthToMeters > 0.0f && depthToMeters < std::numeric_limits<float>::infinity() &&
+               isValidExposureScale(exposureScale) && isValidPreviousDepth(previousDepth);
     }
 };
 
@@ -260,6 +304,8 @@ struct GbufferStorage {
     std::vector<float>  depth;
     std::vector<Float2> motionVectors;
     std::vector<uint32_t> materialClassId;
+    float depthToMeters = 1.0f; // see GbufferView
+    float exposureScale = 1.0f; // see GbufferView
 
     void resize(uint32_t w, uint32_t h) {
         width = w;
@@ -277,7 +323,8 @@ struct GbufferStorage {
         return GbufferView{
             width, height,
             baseColorHDR, albedoRoughness, normalMetallic,
-            depth, motionVectors, materialClassId
+            depth, motionVectors, materialClassId,
+            depthToMeters, exposureScale
         };
     }
 };

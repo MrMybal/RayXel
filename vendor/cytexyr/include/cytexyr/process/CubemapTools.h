@@ -33,17 +33,17 @@ struct CubemapConversionOptions {
 };
 
 /// Equirectangular HDRI (any uncompressed 2D image, converted to rgba32f) -> rgba32Float cubemap
-/// (`faceSize` x `faceSize`, 6 layers, 1 mip). Filtering happens in the source values' space,
-/// which should be linear (HDR environments always are).
+/// (`faceSize` x `faceSize`, 6 layers, 1 mip), in the color space of the source. Filtering happens in
+/// linear light: values with the sRGB curve are decoded, filtered and encoded again.
 [[nodiscard]] Status equirectToCubemap(const Image& equirect, std::uint32_t faceSize, Image& cube,
                                        const CubemapConversionOptions& options = {});
 
-/// Cubemap (mip 0 of the first cube) -> rgba32Float equirectangular image.
+/// Cubemap (mip 0 of the first cube) -> rgba32Float equirectangular image, filtered likewise.
 [[nodiscard]] Status cubemapToEquirect(const Image& cube, std::uint32_t width, std::uint32_t height,
                                        Image& equirect, const CubemapConversionOptions& options = {});
 
 /// Seam fix: texels on each face edge are replaced by the average of the texels that meet at the
-/// same cube edge (2 faces) or corner (3 faces), so bilinear / anisotropic sampling across faces is
+/// same cube edge (2 faces) or corner (3 faces), in linear light, so bilinear / anisotropic sampling across faces is
 /// seamless. Applies to every mip of every cube of an rgba32Float cube / cube-array image.
 [[nodiscard]] Status fixCubemapEdges(Image& cube);
 /// Same for a single mip level.

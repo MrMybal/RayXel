@@ -2,7 +2,7 @@
 // Diagnostic only. Prefer the nearest of four surfaces for the low-resolution guide.
 // Reconstruct with a depth- and CoC-weighted tent, falling back to sharp on missing support.
 void compareHalf(){
-    std::ofstream csv("results/half.csv");
+    std::ofstream csv("results/half.csv", std::ios::binary);
     csv<<"scene,frame,focus,full_log_mae,half_log_mae,full_edge,half_edge\n";
     for(U scene:{4u,5u})for(U t:{1u,3u,5u}){
         auto a=miniature(scene,t,1,512);CpuSession session;

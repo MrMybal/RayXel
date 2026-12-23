@@ -31,9 +31,9 @@ RayXel is a Windows renderer for comparing progressive path tracing, ReSTIR and 
 | Finish a still | `RayXel-Studios.cmd` | Compare a progressive Wavefront image before and after Open Image Denoise. |
 | Move through the scene | `RayXel-Live.cmd` | Switch between ReSTIR DI/GI and ReSTIR PT. Press **Tab** to compare raw and reconstructed pixels. |
 | Tune neural lighting | `RayXel-CyNDL-Jeu.cmd` | Change the probe budget, then press **8** for diffuse, **9** for reflections or **1** for the combined result. |
-| Compare lenses | **Mods → CyNDOF-RT** or **CyNDOF-PT** | Rack focus between two subjects. Use **Diagnostic CyNDOF → A/B** to inspect the experimental reconstruction. |
+| Compare lenses | **Préréglages → CyNDOF-RT** or **CyNDOF-PT** | Rack focus between two subjects. Use **CyNDOF / diagnostic → Avant / après** to inspect the experimental reconstruction. |
 
-The **Pipeline** menu selects how light is traced. **Presets** load defaults. **Mods** load editable [configurations](mods), including neural caches, CyNKP denoising, Cy3DGNE enhancement and CyNFI interpolation. The available modules depend on the pipeline.
+The **Rendu** menu selects how light is traced. **Préréglages** loads defaults and editable [configurations](mods), including neural caches, CyNKP denoising, Cy3DGNE enhancement and CyNFI interpolation. The available modules depend on the pipeline.
 
 [![Depth of field in the Focus scene with a sharp foreground pawn](Documentation/DocData/assets/focus.png)](Documentation/DocData/assets/focus.png)
 

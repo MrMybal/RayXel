@@ -96,4 +96,3 @@ int main() {
     CHECK(settings.cyndofWeights == 0x1000ull);
     std::cout << "RayXel mods and Cyveyl settings OK\n";
 }
-

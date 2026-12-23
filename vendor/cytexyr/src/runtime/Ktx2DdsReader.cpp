@@ -44,6 +44,9 @@ Status validateCommon(const ContainerInfo& info) {
     if (info.layers == 0 || info.layers > kMaxLayers) {
         return corrupt("invalid layer count");
     }
+    if (!dimensionAgrees(info.dimension, info.extent, info.layers)) {
+        return corrupt("texture dimension, extent and layers do not agree");
+    }
     if (info.mipLevels == 0 || info.mipLevels > kMaxMips ||
         info.mipLevels > fullMipCount(info.extent.width, info.extent.height, info.extent.depth)) {
         return corrupt("invalid mip count");
@@ -62,8 +65,9 @@ ColorSpace defaultColorSpaceForFormat(PixelFormat f) noexcept {
     return isSrgbFormat(f) ? ColorSpace::srgb : ColorSpace::linear;
 }
 
-PixelFormat ddsLegacyFormat(const std::uint8_t* pf, bool& ok) noexcept {
+PixelFormat ddsLegacyFormat(const std::uint8_t* pf, bool& ok, bool& opaqueAlpha) noexcept {
     ok = true;
+    opaqueAlpha = false;
     const std::uint32_t flags = loadU32(pf + 4);
     const std::uint32_t four = loadU32(pf + 8);
     const std::uint32_t bits = loadU32(pf + 12);
@@ -107,6 +111,7 @@ PixelFormat ddsLegacyFormat(const std::uint8_t* pf, bool& ok) noexcept {
         }
     }
     if ((flags & kDdpfRgb) != 0 && bits == 32) {
+        opaqueAlpha = a == 0; // X8R8G8B8, X8B8G8R8
         if (r == 0x000000FFu && g == 0x0000FF00u && b == 0x00FF0000u) {
             return PixelFormat::rgba8Unorm;
         }
@@ -222,10 +227,11 @@ Status readDdsInfo(IReadSource& source, ContainerInfo& out) {
         }
     } else {
         bool ok = false;
-        info.format = ddsLegacyFormat(pf, ok);
+        info.format = ddsLegacyFormat(pf, ok, info.opaqueAlpha);
         if (!ok) {
             return Status(StatusCode::unsupported, "unsupported legacy DDS pixel format");
         }
+        info.colorSpaceStated = false; // only the DX10 header has sRGB formats
         if ((caps2 & kDdsCaps2Volume) != 0) {
             info.dimension = TextureDimension::texture3D;
             info.extent.depth = depth == 0 ? 1u : depth;
@@ -330,7 +336,8 @@ Status readKtx2Info(IReadSource& source, ContainerInfo& out) {
         CYTEXYR_RETURN_IF_ERROR(source.read(dfdOffset, dfd, sizeof(dfd)));
         const std::uint8_t primaries = dfd[4 + 9];
         const std::uint8_t transfer = dfd[4 + 10];
-        const bool srgbTf = transfer == kDfTransferSrgb;
+        // An _SRGB format is decoded by the GPU, whatever the descriptor says.
+        const bool srgbTf = transfer == kDfTransferSrgb || isSrgbFormat(info.format);
         switch (primaries) {
         case kDfPrimariesBt2020:
             info.colorSpace = ColorSpace::rec2020;
@@ -342,7 +349,8 @@ Status readKtx2Info(IReadSource& source, ContainerInfo& out) {
             info.colorSpace = srgbTf ? ColorSpace::displayP3 : ColorSpace::displayP3Linear;
             break;
         case kDfPrimariesUnspecified:
-            info.colorSpace = ColorSpace::data;
+            // The curve makes it a color; Rec.709 is then the usual meaning.
+            info.colorSpace = srgbTf ? ColorSpace::srgb : ColorSpace::data;
             break;
         default:
             info.colorSpace = srgbTf ? ColorSpace::srgb : ColorSpace::linear;
@@ -411,7 +419,11 @@ Status readContainerSubresource(IReadSource& source, const ContainerInfo& info,
     }
     const ContainerSubresource& s = info.subresource(layer, mip);
     out.resize(static_cast<std::size_t>(s.size));
-    return source.read(s.offset, out.data(), s.size);
+    CYTEXYR_RETURN_IF_ERROR(source.read(s.offset, out.data(), s.size));
+    if (info.opaqueAlpha) {
+        setOpaqueAlpha8(out.data(), out.size());
+    }
+    return Status::success();
 }
 
 } // namespace cytexyr

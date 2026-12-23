@@ -63,7 +63,12 @@ struct MaterialDesc {
     f32 alphaCutoff = 0.5f;
     f32 normalScale = 1.0f;
     bool alphaMasked = false;
-    u16 neuralMaterialId = 0u; // Reserved for CyNM / ShaderGraph binding
+    bool transmissionFromAlpha = false;
+    bool straightTransmission = false;
+    bool singleSidedTransmission = false;
+    bool particleSprite = false;
+    bool filteredTile = false;
+    u16 neuralMaterialId = 0u; // Scene::addNeuralMaterial, 0 = OpenPBR only
 };
 
 [[nodiscard]] inline GpuMaterial toGpuMaterial(const MaterialDesc& d) noexcept {
@@ -87,7 +92,10 @@ struct MaterialDesc {
     g.samplerIndex = d.samplerIndex;
     g.alphaCutoff = d.alphaCutoff;
     g.normalScale = d.normalScale;
-    g.surfaceFlags = (d.alphaMasked ? (1u << 1u) : 0u) | (static_cast<u32>(d.neuralMaterialId) << 16u);
+    g.surfaceFlags = (d.alphaMasked ? 2u : 0u) | (d.transmissionFromAlpha ? 4u : 0u) |
+                     (d.straightTransmission ? 8u : 0u) | (d.singleSidedTransmission ? 16u : 0u) |
+                     (d.particleSprite ? 32u : 0u) | (d.filteredTile ? 64u : 0u) |
+                     (static_cast<u32>(d.neuralMaterialId) << 16u);
     return g;
 }
 

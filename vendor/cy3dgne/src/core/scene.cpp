@@ -636,7 +636,9 @@ SceneFrame renderShowcaseScene(const SceneRenderConfig& cfg) {
 
                 frame.gbuffer.baseColorHDR[idx] = {fastCol.x, fastCol.y, fastCol.z, validMask};
                 frame.gbuffer.albedoRoughness[idx] = {h.albedo.x, h.albedo.y, h.albedo.z, h.roughness};
-                frame.gbuffer.normalMetallic[idx] = {h.normal.x, h.normal.y, h.normal.z, h.metallic};
+                // View space: +x right, +y up, +z towards the camera (the contract of the G-buffer)
+                frame.gbuffer.normalMetallic[idx] = {dot(h.normal, currCam.right), dot(h.normal, currCam.up),
+                                                     -dot(h.normal, currCam.forward), h.metallic};
                 frame.gbuffer.depth[idx] = viewDepth;
                 frame.gbuffer.motionVectors[idx] = mv;
                 frame.gbuffer.materialClassId[idx] = static_cast<uint32_t>(h.matClass);
@@ -683,7 +685,8 @@ QualityMetrics evaluateQualityMetrics(
     uint32_t height,
     std::span<const uint8_t> sssMask,
     std::span<const uint8_t> contactMask,
-    std::span<const uint8_t> checkerMask) {
+    std::span<const uint8_t> checkerMask,
+    float exposureScale) {
     const size_t n = static_cast<size_t>(width) * height;
     if (n == 0u || predHDR.size() != n || teacherHDR.size() != n) {
         return {};
@@ -703,8 +706,9 @@ QualityMetrics evaluateQualityMetrics(
 
     for (size_t i = 0; i < n; ++i) {
         if (teacherHDR[i].w <= 0.0f) continue;
-        const double pr = predHDR[i].x, pg = predHDR[i].y, pb = predHDR[i].z;
-        const double tr = teacherHDR[i].x, tg = teacherHDR[i].y, tb = teacherHDR[i].z;
+        const double e = exposureScale;
+        const double pr = predHDR[i].x * e, pg = predHDR[i].y * e, pb = predHDR[i].z * e;
+        const double tr = teacherHDR[i].x * e, tg = teacherHDR[i].y * e, tb = teacherHDR[i].z * e;
 
         const double dr = pr - tr, dg = pg - tg, db = pb - tb;
         const double msePix = (dr * dr + dg * dg + db * db) / 3.0;

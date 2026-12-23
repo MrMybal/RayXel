@@ -68,6 +68,9 @@ public:
     [[nodiscard]] const cynnl::vk::InlineEvalDescBuffer& inlineDescBuffer() const noexcept { return inlineDesc_; }
     [[nodiscard]] Result<cynnl::vk::InlineInferAddresses> inlineAddresses() const;
     [[nodiscard]] cynnl::vk::InlineInferBindings inlineBindings() const;
+    // Constants of the last uploaded model. An external shader must fill CyBssrdfDecodeConstants with them, as
+    // cybssrdfDefaultDecodeConstants() only suits models baked with the default ones.
+    [[nodiscard]] const DecodeConstants& decodeConstants() const noexcept { return decode_; }
 
     // Batch inference via VkNetwork::recordInfer (supports FP16, DP4a, CoopMat, CoopVec).
     Status recordInferBatch(VkCommandBuffer cmd,
@@ -76,7 +79,11 @@ public:
                             uint32_t sampleCount);
 
     // Inline inference via cynnlEvalInline using CynnlInlineAddresses (BDA) or CynnlInlineBuffers.
-    // When `useCoopVec` is true and supported, dispatches the CoopVec SPIR-V variant; else FP16.
+    // When `preferCoopVec` is true and supported, dispatches the CoopVec SPIR-V variant; else FP16.
+    // `outputDecoded` writes, for each sample, 16 floats that hold every decoded parameter:
+    //   lobe0 weight, sigmaX, sigmaY, deltaX | far fraction green, lobe1 sigmaX, sigmaY, deltaX |
+    //   front reflectance RGB | backlit transmittance RGB | far fraction red, blue
+    // The weight of lobe1 is 1 - that of lobe0.
     Status recordEvalInline(VkCommandBuffer cmd,
                             cynnl::vk::BufferSlice inFeatures,
                             cynnl::vk::BufferSlice outBuffer,
@@ -96,6 +103,11 @@ public:
                              bool preferCoopVec = true);
 
 private:
+    // Builds a pipeline on first use
+    Status ensureKernel(cynnl::vk::ComputeKernel& slot,
+                        const char* programName,
+                        uint32_t storageBufferCount,
+                        uint32_t pushConstantBytes);
     bool ensureCoopVecKernel(cynnl::vk::ComputeKernel& slot,
                              const char* programName,
                              uint32_t storageBufferCount,
@@ -110,6 +122,7 @@ private:
     cynnl::vk::VkNetwork net_;
     cynnl::vk::InlineEvalDescBuffer inlineDesc_;
     cynnl::vk::InlineInferAddresses bdaAddrs_{};
+    DecodeConstants decode_{};
     cynnl::vk::DescriptorArena arena_;
     cynnl::vk::GpuBuffer dummyPreEval_;
 

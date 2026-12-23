@@ -13,7 +13,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.1.1</strong></a><br>Distribution des sources</p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.1.2</strong></a><br>Distribution des sources</p>
       <p><sub>Windows x64<br>Compilation croisée Android ARM64</sub></p>
     </td>
   </tr>
@@ -29,12 +29,12 @@ l'upload. Elle s'adresse aux développeurs de moteurs, outils d'assets, éditeur
 matériaux et visionneuses. Le moteur crée les ressources GPU, transfère les données
 et produit le feedback.
 
-> **0.1.1 · Distribution des sources**
+> **0.1.2 · Distribution des sources**
 >
 > Le format `.cytex` est en version 1.0. Consultez les [changements et limites](VERSION.fr.md)
 > et signalez les problèmes reproductibles dans le [suivi des problèmes](https://github.com/MrMybal/CyTexyr/issues).
-> Les presets Linux/macOS sont fournis ; leurs builds et l'exécution ARM64 restent
-> à valider sur cible.
+> Linux x64 est validé (Clang 23.1.7) ; les presets macOS sont fournis, et les builds
+> macOS et l'exécution ARM64 restent à valider sur cible.
 
 Le [manuel anglais et français](Documentation/Documentation.html#/fr/overview) contient
 guides, dépannage et contrats d'API publique. Après clonage ou téléchargement du dépôt,
@@ -135,8 +135,9 @@ cytexyr_cli inspect terrain.cytex
 
 ## État
 
-Version 0.1.1 (`.cytex` 1.0). Validée sur Windows x64 (MSVC 19.44, Release et Debug, builds scalaire
-et SIMD, hôte AVX-512) et compilée pour Android ARM64 (clang NDK 27, NEON + SVE). Les builds Linux /
+Version 0.1.2 (`.cytex` 1.0). Validée sur Windows x64 (MSVC 19.44, Release et Debug, builds scalaire
+et SIMD, hôte AVX-512 ; Clang 23.1.7 `clang-cl`, avertissements en erreurs), sur Linux x64 (Ubuntu
+24.04 sous WSL, Clang 23.1.7) et compilée pour Android ARM64 (clang NDK 27, NEON + SVE). Les builds
 macOS passent par les presets `portable*` mais n'ont pas été exécutés sur cette machine. Voir
 [docs/Validation.md](docs/Validation.md).
 

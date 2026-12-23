@@ -22,9 +22,9 @@ ConstantBuffer<PrepareQueriesPC> pc;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainPrepareQueries(uint3 dtid : SV_DispatchThreadID) {
+public void mainPrepareQueries(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint count = min(gQueryCount[0], pc.maxQueries);
-    uint idx = dtid.x;
+    uint idx = cynnlLinearThreadIndex(gid, gtid, 64u); // the groups may be folded into (x, y)
     if (idx >= count) {
         return;
     }

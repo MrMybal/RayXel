@@ -55,13 +55,39 @@ public float3 linearToSrgb(float3 lin) {
                   lin.b <= 0.0031308 ? lo.b : hi.b);
 }
 
-// toneMapOp: 0 = AgX, 1 = ACES (Narkowicz), 2 = None (linear clamp). Output is LINEAR [0,1].
+// SDR film response for a metered editor view. Work in AP1 to roll off
+// saturated highlights before converting back to linear sRGB. This only
+// affects presentation, never the scene-linear EXR or lighting history.
+public float3 toneMapFilmic(float3 rgb) {
+    float3 c = float3(dot(rgb, float3(.6131, .3395, .0474)),
+                      dot(rgb, float3(.0702, .9164, .0134)),
+                      dot(rgb, float3(.0206, .1096, .8698)));
+    const float3 y = float3(.27223, .67408, .05369);
+    c = lerp(c, float3(dot(c, y)), .04);
+    // Log-linear midtones joined to two tanh curves with unit derivative
+    // at both joins. Grey point and contrast calibrated on the indoor and
+    // outdoor UE path-traced SDR references at matched camera exposure.
+    const float low = .45, high = .74;
+    float3 line = low * (1.0 - log(2.0)) + .78 * log10(max(c, float3(1e-8)) / .215);
+    float3 toe = low * tanh(min(line - low, float3(0.0)) / low);
+    float3 shoulder = (1.0 - high) * tanh(max(line - high, float3(0.0)) / (1.0 - high));
+    c = clamp(line, float3(low), float3(high)) + toe + shoulder;
+    c = lerp(c, float3(dot(c, y)), .04);
+    return saturate(float3(dot(c, float3(1.70505, -.62179, -.08326)),
+                           dot(c, float3(-.13026, 1.14080, -.01054)),
+                           dot(c, float3(-.02400, -.12897, 1.15297))));
+}
+
+// toneMapOp: 0 = AgX, 1 = ACES, 2 = linear clamp, 3 = filmic. Output is LINEAR [0,1].
 public float3 applyToneMapOperator(float3 exposed, uint toneMapOp) {
     if (toneMapOp == 0u) {
         return toneMapAgX(exposed);
     }
     if (toneMapOp == 1u) {
         return toneMapAces(exposed);
+    }
+    if (toneMapOp == 3u) {
+        return toneMapFilmic(exposed);
     }
     return clamp(exposed, float3(0.0), float3(1.0));
 }

@@ -67,6 +67,9 @@ struct NrcConfig {
 };
 
 [[nodiscard]] Status validateNrcConfig(const NrcConfig& cfg);
+// The rules of the fields of NrcSpaceParams (finite, non-empty scene box, known mapping mode, positive
+// radius, epsilon and radiance limit): part of validateNrcConfig, and checked by setSpaceParams.
+[[nodiscard]] Status validateSpaceParams(const NrcSpaceParams& space);
 [[nodiscard]] cynnl::NetworkConfig buildCynnlNetworkConfig(const NrcConfig& cfg);
 
 } // namespace cynrc

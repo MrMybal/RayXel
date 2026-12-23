@@ -46,15 +46,16 @@ struct PredictPC {
     float gToneMin;
     float gToneMax;
     float depthToMeters; // host depth unit -> meters
+    float exposureScale; // host radiance -> brightness of the models
 };
 
 [[vk::push_constant]]
 ConstantBuffer<PredictPC> pc;
 
 #if defined(CY3DGNE_MODE_BLEND)
-[[vk::binding(0, 0)]] StructuredBuffer<Cy3dgneResidualPacket>   gInResA;
-[[vk::binding(1, 0)]] StructuredBuffer<Cy3dgneResidualPacket>   gInResB;
-[[vk::binding(2, 0)]] RWStructuredBuffer<Cy3dgneResidualPacket> gOutResBlend;
+[[vk::binding(0, 0)]] StructuredBuffer<Cy3dgnePackedResidual>   gInResA;
+[[vk::binding(1, 0)]] StructuredBuffer<Cy3dgnePackedResidual>   gInResB;
+[[vk::binding(2, 0)]] RWStructuredBuffer<Cy3dgnePackedResidual> gOutResBlend;
 #else
 // Common G-Buffer + 4-level Pyramid bindings [0..8]
 [[vk::binding(0, 0)]] StructuredBuffer<float4>              gBaseColorHDR;
@@ -71,7 +72,7 @@ ConstantBuffer<PredictPC> pc;
 [[vk::binding(9, 0)]] RWStructuredBuffer<float>             gOutFeatures;
 #else
 // Output residuals [9]
-[[vk::binding(9, 0)]] RWStructuredBuffer<Cy3dgneResidualPacket> gOutResiduals;
+[[vk::binding(9, 0)]] RWStructuredBuffer<Cy3dgnePackedResidual> gOutResiduals;
 #endif
 
 // CyNNL inline contract [10..]: descriptor, then InlineInferBindings::forPath(<path>) in order.
@@ -108,6 +109,14 @@ ConstantBuffer<PredictPC> pc;
 #endif
 #endif
 
+#if !defined(CY3DGNE_MODE_BLEND)
+// G-buffer without invalid values (see cy3dgne.slang): the 48 features are finite for every backend
+float4 loadBaseColor(uint idx) { return cy3dgneExposed(gBaseColorHDR[idx], pc.exposureScale); }
+float4 loadAlbedoRoughness(uint idx) { return cy3dgneSanitizeAlbedoRoughness(gAlbedoRoughness[idx]); }
+float4 loadNormalMetallic(uint idx) { return cy3dgneSanitizeNormalMetallic(gNormalMetallic[idx]); }
+float loadDepth(uint idx) { return cy3dgneDepthMeters(gDepth[idx], pc.depthToMeters); }
+#endif
+
 Cy3dgneResidualBounds loadBounds() {
     Cy3dgneResidualBounds b;
     b.cAoMin = pc.cAoMin;
@@ -135,18 +144,18 @@ CynnlActivationParams loadActParams() {
 bool loadNetworkInput(uint idx, out float4 col, out uint matId, out float inVec[CYNNL_MAX_HIDDEN]) {
     uint y = idx / pc.width;
     uint x = idx - y * pc.width;
-    col = gBaseColorHDR[idx];
+    col = loadBaseColor(idx);
     matId = gMaterialClassId[idx];
     [ForceUnroll]
     for (uint i = 0u; i < CYNNL_MAX_HIDDEN; ++i) inVec[i] = 0.0;
     if (col.w <= 0.0) {
-        gOutResiduals[idx] = cy3dgneIdentityResidual(0.0);
+        gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneIdentityResidual(0.0));
         return false;
     }
     float feat[CY3DGNE_FEATURE_DIM];
     cy3dgneExtractPixelFeatures(
         x, y, pc.width, pc.height, pc.w1, pc.h1, pc.w2, pc.h2, pc.w3, pc.h3,
-        col, gAlbedoRoughness[idx], gNormalMetallic[idx], gDepth[idx] * pc.depthToMeters, matId,
+        col, loadAlbedoRoughness(idx), loadNormalMetallic(idx), loadDepth(idx), matId,
         gPyr0[idx], gPyr1, gPyr2, gPyr3, feat);
     [ForceUnroll]
     for (uint i = 0u; i < CY3DGNE_FEATURE_DIM; ++i) inVec[i] = feat[i];
@@ -157,7 +166,7 @@ void storeNetworkOutput(uint idx, float4 col, uint matId, float outVec[CYNNL_MAX
     float rawZ[CY3DGNE_RESIDUAL_DIM];
     [ForceUnroll]
     for (uint k = 0u; k < CY3DGNE_RESIDUAL_DIM; ++k) rawZ[k] = outVec[k];
-    gOutResiduals[idx] = cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds());
+    gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds()));
 }
 #endif
 
@@ -248,17 +257,17 @@ public void mainPredictResidualsDp4a48(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 
     uint y = idx / pc.width;
     uint x = idx - y * pc.width;
-    float4 col = gBaseColorHDR[idx];
+    float4 col = loadBaseColor(idx);
     uint matId = gMaterialClassId[idx];
     if (col.w <= 0.0) {
-        gOutResiduals[idx] = cy3dgneIdentityResidual(0.0);
+        gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneIdentityResidual(0.0));
         return;
     }
 
     float feat[CY3DGNE_FEATURE_DIM];
     cy3dgneExtractPixelFeatures(
         x, y, pc.width, pc.height, pc.w1, pc.h1, pc.w2, pc.h2, pc.w3, pc.h3,
-        col, gAlbedoRoughness[idx], gNormalMetallic[idx], gDepth[idx] * pc.depthToMeters, matId,
+        col, loadAlbedoRoughness(idx), loadNormalMetallic(idx), loadDepth(idx), matId,
         gPyr0[idx], gPyr1, gPyr2, gPyr3, feat);
     // Identity encoding: same sanitisation as CyNNL (non-finite inputs -> 0)
     [ForceUnroll]
@@ -282,7 +291,7 @@ public void mainPredictResidualsDp4a48(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     float sOut = cy3dgnePackActivations<DP4A_W>(h, xH);
     float rawZ[13];
     cy3dgneDp4aLayer<DP4A_W, 13>(gLayers[numLayers - 1u], ap, xH, sOut, rawZ);
-    gOutResiduals[idx] = cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds());
+    gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds()));
 }
 #elif defined(CY3DGNE_MODE_DP4A)
 [shader("compute")]
@@ -329,17 +338,17 @@ public void mainPredictResidualsCoopVec(uint3 gid : SV_GroupID, uint3 ltid : SV_
 
     uint y = idx / pc.width;
     uint x = idx - y * pc.width;
-    float4 col = gBaseColorHDR[idx];
+    float4 col = loadBaseColor(idx);
     uint matId = gMaterialClassId[idx];
     if (col.w <= 0.0) {
-        gOutResiduals[idx] = cy3dgneIdentityResidual(0.0);
+        gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneIdentityResidual(0.0));
         return;
     }
 
     float feat[CY3DGNE_FEATURE_DIM];
     cy3dgneExtractPixelFeatures(
         x, y, pc.width, pc.height, pc.w1, pc.h1, pc.w2, pc.h2, pc.w3, pc.h3,
-        col, gAlbedoRoughness[idx], gNormalMetallic[idx], gDepth[idx] * pc.depthToMeters, matId,
+        col, loadAlbedoRoughness(idx), loadNormalMetallic(idx), loadDepth(idx), matId,
         gPyr0[idx], gPyr1, gPyr2, gPyr3, feat);
 
     // Identity encoding, same sanitisation as CyNNL (non-finite inputs -> 0)
@@ -364,7 +373,7 @@ public void mainPredictResidualsCoopVec(uint3 gid : SV_GroupID, uint3 ltid : SV_
     float rawZ[CY3DGNE_RESIDUAL_DIM];
     [ForceUnroll]
     for (int k = 0; k < CY3DGNE_RESIDUAL_DIM; ++k) rawZ[k] = float(outV[k]);
-    gOutResiduals[idx] = cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds());
+    gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds()));
 }
 #endif
 
@@ -443,12 +452,12 @@ public void mainPredictResidualsCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_
     if (idx < total) {
         uint y = idx / pc.width;
         uint x = idx - y * pc.width;
-        col = gBaseColorHDR[idx];
+        col = loadBaseColor(idx);
         matId = gMaterialClassId[idx];
         float feat[CY3DGNE_FEATURE_DIM];
         cy3dgneExtractPixelFeatures(
             x, y, pc.width, pc.height, pc.w1, pc.h1, pc.w2, pc.h2, pc.w3, pc.h3,
-            col, gAlbedoRoughness[idx], gNormalMetallic[idx], gDepth[idx] * pc.depthToMeters, matId,
+            col, loadAlbedoRoughness(idx), loadNormalMetallic(idx), loadDepth(idx), matId,
             gPyr0[idx], gPyr1, gPyr2, gPyr3, feat);
         for (uint i = 0u; i < 48u; ++i) sBuf[rowBase + i] = half(feat[i]);
         for (uint i = 48u; i < stride; ++i) sBuf[rowBase + i] = half(0.0);
@@ -476,14 +485,14 @@ public void mainPredictResidualsCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_
 
     if (idx < total) {
         if (col.w <= 0.0) {
-            gOutResiduals[idx] = cy3dgneIdentityResidual(0.0);
+            gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneIdentityResidual(0.0));
         } else {
             float rawZ[CY3DGNE_RESIDUAL_DIM];
             [ForceUnroll]
             for (uint k = 0u; k < CY3DGNE_RESIDUAL_DIM; ++k) {
                 rawZ[k] = float(sBuf[rowBase + k]);
             }
-            gOutResiduals[idx] = cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds());
+            gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneDecodeBoundedResiduals(rawZ, matId, col.w, loadBounds()));
         }
     }
 }
@@ -499,18 +508,18 @@ public void mainPredictResidualsAnalytical(uint3 gid : SV_GroupID, uint3 ltid : 
 
     uint y = idx / pc.width;
     uint x = idx - y * pc.width;
-    float4 col = gBaseColorHDR[idx];
-    float4 albR = gAlbedoRoughness[idx];
-    float4 normM = gNormalMetallic[idx];
+    float4 col = loadBaseColor(idx);
+    float4 albR = loadAlbedoRoughness(idx);
+    float4 normM = loadNormalMetallic(idx);
     uint matId = gMaterialClassId[idx];
 
     float feat[CY3DGNE_FEATURE_DIM];
     cy3dgneExtractPixelFeatures(
         x, y, pc.width, pc.height, pc.w1, pc.h1, pc.w2, pc.h2, pc.w3, pc.h3,
-        col, albR, normM, gDepth[idx] * pc.depthToMeters, matId,
+        col, albR, normM, loadDepth(idx), matId,
         gPyr0[idx], gPyr1, gPyr2, gPyr3, feat);
 
-    gOutResiduals[idx] = cy3dgneComputeAnalyticalResiduals(feat, col, albR, normM, matId, loadBounds());
+    gOutResiduals[idx] = cy3dgnePackResidual(cy3dgneComputeAnalyticalResiduals(feat, col, albR, normM, matId, loadBounds()));
 }
 #endif
 
@@ -527,7 +536,7 @@ public void mainExtractFeaturesOnly(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
     float feat[CY3DGNE_FEATURE_DIM];
     cy3dgneExtractPixelFeatures(
         x, y, pc.width, pc.height, pc.w1, pc.h1, pc.w2, pc.h2, pc.w3, pc.h3,
-        gBaseColorHDR[idx], gAlbedoRoughness[idx], gNormalMetallic[idx], gDepth[idx] * pc.depthToMeters,
+        loadBaseColor(idx), loadAlbedoRoughness(idx), loadNormalMetallic(idx), loadDepth(idx),
         gMaterialClassId[idx], gPyr0[idx], gPyr1, gPyr2, gPyr3, feat);
 
     uint base = idx * CY3DGNE_FEATURE_DIM;
@@ -546,6 +555,7 @@ public void mainBlendResiduals(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThre
     uint idx = cynnlLinearThreadIndex(gid, ltid, 64u);
     if (idx >= total) return;
 
-    gOutResBlend[idx] = cy3dgneBlendResiduals(gInResA[idx], gInResB[idx], pc.blendAlpha);
+    gOutResBlend[idx] = cy3dgnePackResidual(cy3dgneBlendResiduals(
+        cy3dgneUnpackResidual(gInResA[idx]), cy3dgneUnpackResidual(gInResB[idx]), pc.blendAlpha));
 }
 #endif

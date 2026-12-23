@@ -116,6 +116,33 @@ int main() try {
     edge[6].normal = {1, 0, 0};
     auto normalEdge = reconstruct({7, 1}, edge, low, {Resolution::Quarter, true});
     check(normalEdge.split[4].diffuseIncident.x > 1.97f, "normal discontinuity");
+    // An object thinner than the gap between the low-resolution points, in front of
+    // the sky: its pixels may find no surface among their four points.
+    {
+        const Extent view{64, 48};
+        const CpuNdlSession session({Preset::Lite});
+        const GBuffer pole{{}, 5, {0, 0, 1}, .5f, {0, 0, 1}, 0, {.5f, .5f, .5f}};
+        for (auto r : {Resolution::Half, Resolution::Quarter})
+            for (uint width : {1u, 2u, 3u}) {
+                uint pixels = 0, dark = 0;
+                for (uint first = 8; first < 16; ++first) {
+                    Vector<GBuffer> sky(view.count());
+                    for (uint i = 0; i < view.count(); ++i)
+                        if (i % view.width - first < width)
+                            sky[i] = pole;
+                    const auto full = session.renderLighting(view, sky, {}, {});
+                    const auto low = session.renderLighting(view, sky, {}, {r});
+                    for (uint i = 0; i < view.count(); ++i)
+                        if (sky[i].depth > 0) {
+                            ++pixels;
+                            dark += low.pixels[i].litHDR.x < .5f * full.pixels[i].litHDR.x;
+                        }
+                }
+                std::cout << "pole of " << width << " px at 1/" << uint(r) << ": " << 100 * dark / pixels
+                          << " % dark" << std::endl;
+                check(!dark, "thin object against the sky");
+            }
+    }
     p.depth = 0;
     check(compose(p, l).litHDR == p.emissive, "background");
     for (auto preset : {Preset::Lite, Preset::Balanced, Preset::Ultra}) {

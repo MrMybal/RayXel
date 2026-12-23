@@ -92,14 +92,14 @@ configuration. La révision de CyNNL doit contenir la version 0.4 ou ultérieure
 ### Entraîner un premier modèle
 
 ```sh
-./build/cpu-release/cy3dgne-train --backend cpu --preset tiny --look photoreal --width 48 --height 36 --spp 16 --views 3 --steps 40 --out model.cy3dgne
+./build/cpu-release/cy3dgne-train --backend cpu --preset tiny --look photoreal --width 48 --height 36 --spp 16 --views 3 --out model.cy3dgne
 ```
 
 Sous Windows, ajoutez `.exe` aux noms d'exécutables. La CLI entraîne la scène
-incluse ; les données personnalisées passent par `distillModel` avec des
-`SceneFrame` précalculées en C++. Les mesures du bilan portent sur la première
-vue d'entraînement. Le SSIM utilise des blocs de luminance 4×4 et n'est pas
-standard. Évaluez les vues inédites séparément avant de conclure sur la généralisation.
+incluse, ou des images capturées par votre moteur avec `--pairs` (fichiers
+`.cy3pair` écrits par `saveTrainingPair`). Les mesures du bilan portent sur une vue
+qui n'est pas apprise. Leur SSIM utilise des blocs de luminance 4×4 et n'est pas
+standard.
 
 <details>
 <summary>Compilation Vulkan, benchmarks et intégration CMake</summary>

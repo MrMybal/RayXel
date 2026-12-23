@@ -34,8 +34,12 @@ Vec3 directLight(const DoorScene& scene, const Hit& hit, const VmfMixture* guide
     if (scene.analyticLight)
         return hit.albedo * scene.emission * (cos * (-wi.x) / (float(pi) * dist * dist));
     float p = cosineHemispherePdf(hit.normal, wi);
-    if (guide)
+    if (guide) {
+        // The alpha that cynpgSampleGuidedMis uses, or the two halves of the MIS disagree on the
+        // density.
+        alpha = defensiveAlpha(alpha);
         p = (1 - alpha) * p + alpha * float(cynpgEvalVmfMixturePdf(*guide, wi));
+    }
     return hit.albedo * scene.emission * (cos / float(pi) / (pLight + p));
 }
 Vec3 trace(const DoorScene& scene, Vec3 origin, Vec3 direction, Rng& rng, uint32_t depth,

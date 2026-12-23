@@ -87,8 +87,13 @@ struct KpnFilterPC {
     float    safeExpMaxLog;
     uint32_t rowBase;  // mainExtractFeatures / mainApplyKpnLogits: first output row of the chunk
     uint32_t rowCount; // mainExtractFeatures / mainApplyKpnLogits: rows in the chunk
+    float    jitterX;  // fused kernels, with the 4 fields below: inputs of the reprojection
+    float    jitterY;
+    uint32_t hasHistory;
+    uint32_t hasCamera;
+    uint32_t hasReactive;
 };
-static_assert(sizeof(KpnFilterPC) == 80);
+static_assert(sizeof(KpnFilterPC) == 100);
 
 struct KpnCoopVecPC {
     uint32_t inWidth;
@@ -99,11 +104,8 @@ struct KpnCoopVecPC {
     uint32_t pyr1Height;
     uint32_t pyr2Width;
     uint32_t pyr2Height;
-    uint32_t hiddenWidth;
     uint32_t numLayers;
     uint32_t useOptimalLayout;
-    uint32_t isPtMode;
-    uint32_t isSpecular;
     uint32_t writeDebugAux;
     float    gammaMin;
     float    gammaMax;
@@ -111,8 +113,13 @@ struct KpnCoopVecPC {
     float    leakyAlpha;
     float    softplusBeta;
     float    safeExpMaxLog;
+    float    jitterX; // with the 4 fields below: inputs of the reprojection
+    float    jitterY;
+    uint32_t hasHistory;
+    uint32_t hasCamera;
+    uint32_t hasReactive;
 };
-static_assert(sizeof(KpnCoopVecPC) == 80);
+static_assert(sizeof(KpnCoopVecPC) == 88);
 
 struct ATrousPC {
     uint32_t width;

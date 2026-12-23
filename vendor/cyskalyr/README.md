@@ -11,7 +11,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.12.0</strong></a><br><strong>SOURCE DISTRIBUTION</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.12.1</strong></a><br><strong>SOURCE DISTRIBUTION</strong></p>
     </td>
   </tr>
 </table>
@@ -22,7 +22,7 @@ A C++20 SIMD 3D/4D mathematics library for engine developers in the **Cyngine** 
 Built on [CySokl](https://github.com/MrMybal/CySokl), it supplies the shared types, conversions
 and reproducible calculations used across engine modules.
 
-> **0.12.0 · Source distribution**
+> **0.12.1 · Source distribution**
 >
 > This version adds vectors that compute in SIMD registers (`Vec3A`, `Vec3Wide`, `Mat3Wide`).
 > No result of 0.11 changes: read the [version history](VERSION.md) before updating. The
@@ -87,7 +87,7 @@ displays the HTML as source; open the reader from your local checkout.
 ## Source, build and required libraries
 
 Requirements: a **C++20** compiler, **CMake 3.24+**, **Python 3.10+** for helper scripts and
-[CySokl 0.3.1+](https://github.com/MrMybal/CySokl). Ninja is used when available.
+[CySokl 0.4.0+](https://github.com/MrMybal/CySokl). Ninja is used when available.
 
 ```sh
 git clone https://github.com/MrMybal/CySokl.git
@@ -151,7 +151,7 @@ See the [tracing guide](.CyDocBuild/manual/en/tracing.md) or the
 
 | Library · source | License · terms | Use / scope |
 | --- | --- | --- |
-| [CySokl 0.3.1+](https://github.com/MrMybal/CySokl) | [MIT](Documentation/DocData/assets/notices/CySokl-MIT.txt) | Required first-party C++ foundation; installed separately. |
+| [CySokl 0.4.0+](https://github.com/MrMybal/CySokl) | [MIT](Documentation/DocData/assets/notices/CySokl-MIT.txt) | Required first-party C++ foundation; installed separately. |
 | [CyInsightLib 0.1.1](https://github.com/MrMybal/CyInsightLib) | [MIT](Documentation/DocData/assets/notices/CyInsightLib-MIT.txt) | Optional shared runtime when `CYSKALYR_TRACE=ON`. |
 | [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](Documentation/DocData/assets/notices/CyDoc-MIT.txt) | Manual reader and generation; independent of the C++ runtime. |
 | [marked](https://github.com/markedjs/marked) | [MIT](Documentation/DocData/assets/notices/marked-LICENSE.md) | Build-time Markdown compilation only. |

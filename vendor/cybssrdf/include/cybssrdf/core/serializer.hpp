@@ -39,6 +39,8 @@ static_assert(sizeof(CybssrdfFileHeader) == 64, "CybssrdfFileHeader must be 64 b
 [[nodiscard]] Result<BssrdfModel> deserializeModel(std::span<const uint8_t> bytes);
 
 // Atomic file save (writes "<path>.tmp", checks stream, renames over `path`).
+// Writes a temporary file beside `path`, then renames it. On failure (file in use, read-only, disk full...) the
+// previous file keeps its content and the temporary one is removed.
 [[nodiscard]] Status saveModelToFile(const BssrdfModel& model,
                                      const std::filesystem::path& path,
                                      cynnl::SaveFlags cynnlFlags = cynnl::SaveFlags::Default);

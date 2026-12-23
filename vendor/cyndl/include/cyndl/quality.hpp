@@ -37,6 +37,15 @@ struct QualityConfig {
     uint seed = 42;
     bool guided = false; // split only, network 0 predicts direct and indirect separately
     bool stableDiffuse = false; // guided only, omit the view from the diffuse encoder
+    bool emaWarmup = true; // optimizer only, not part of the inference snapshot
+    // Optimizer only. The MLP is shared by every position, so its updates on one
+    // view change the lighting of all the others. 0 trains the hash grids alone.
+    float mlpRate = .006f;
+    float gridRate = .008f; // optimizer only
+    // Optimizer only. Hand the optimizer the gradient of the raw output instead
+    // of the Softplus one, which fades with the prediction: an overshoot on a
+    // dark view left the output black for good.
+    bool rawGradient = true;
     uint count() const { return separate ? 2 : 1; }
     bool operator==(const QualityConfig&) const = default;
 };
@@ -56,6 +65,29 @@ struct QualityModel {
     Vector<Radiance> infer(std::span<const QualitySurface>, std::span<const IndirectGuide> guide = {}) const;
     void save(const std::filesystem::path&) const;
     static QualityModel load(const std::filesystem::path&, const QualityConfig& expected);
+    // Position bounds the snapshot was trained with. A large scene is trained
+    // on the played area only: pass these to the configuration instead of the
+    // scene bounds, otherwise the grid cells are far too coarse and load() refuses.
+    static Bounds snapshotBounds(const std::filesystem::path&);
+    // Warm start for Hybrid. Initialize both master and EMA from the snapshot,
+    // with fresh optimizer state and full EMA decay from step one. Create the
+    // VkQualitySession with the returned model.config(). load() stays frozen.
+    // The pre-trained MLP stays fixed by default and only the grids adapt, so
+    // learning one view cannot shift the brightness of the next one. The grids
+    // learn at half the cold rate: with one noisy path per pixel a faster rate
+    // wore a converged view down. The returned configuration also has
+    // rawGradient off.
+    static constexpr float hybridMlpRate = 0.f, hybridGridRate = .004f;
+    static QualityModel loadHybrid(const std::filesystem::path&, const QualityConfig& expected,
+                                   float mlpRate = hybridMlpRate, float gridRate = hybridGridRate);
+    // Start in a scene the snapshot was not trained on. Keeps its MLPs and
+    // starts the grids untrained over the bounds of `expected`, whatever those
+    // of the snapshot: the grids hold the scene, the MLPs only decode them.
+    // The optimizer settings of `expected` apply as given, as in a cold start.
+    // Leave the MLP rate on: a fixed decoder measured 1 to 3 dB lower. Train the
+    // snapshot with tools/decoder.py, since the MLPs of a per-scene snapshot
+    // have never read untrained grids.
+    static QualityModel loadDecoder(const std::filesystem::path&, const QualityConfig& expected);
     bool frozen() const { return frozen_; }
 
   private:

@@ -3,6 +3,7 @@
 
 #include "cyncc/core/config.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace cyncc {
@@ -81,12 +82,30 @@ NccConfig makePresetConfig(NccPreset preset, const NccSpaceParams& space) noexce
         break;
     }
 
+    cfg.density.fineTableSize = std::max(65536u, recommendedTableSize(space, cfg.density.fineCellSize));
+    cfg.density.coarseTableSize = recommendedTableSize(space, cfg.density.fineCellSize * 2.0f);
     return cfg;
+}
+
+uint32_t recommendedTableSize(const NccSpaceParams& space, float cellSize) noexcept {
+    const Vec3 e = space.aabbMax - space.aabbMin;
+    const double face = std::max({double(e.x) * e.y, double(e.y) * e.z, double(e.z) * e.x});
+    const double slots = face / (double(cellSize) * cellSize) / 0.6;
+    uint32_t size = 32768u;
+    while (size < 262144u && double(size) < slots) {
+        size *= 2u;
+    }
+    return size;
 }
 
 static bool isPowerOfTwo(uint32_t v) noexcept {
     return v != 0u && (v & (v - 1u)) == 0u;
 }
+
+// Beyond these a setting is a mistake, and costs an overflow or a shader loop that the driver stops
+static constexpr uint32_t kMaxTrainPool = 1u << 24;
+static constexpr uint32_t kMaxMinFinePhotons = 1u << 20;
+static constexpr uint32_t kMaxBoundaryNegatives = 256u;
 
 Status validateNccConfig(const NccConfig& cfg) {
     if (!isFiniteVec3(cfg.space.aabbMin) || !isFiniteVec3(cfg.space.aabbMax)) {
@@ -100,6 +119,13 @@ Status validateNccConfig(const NccConfig& cfg) {
     if (!std::isfinite(cfg.space.maxCausticIrradiance) || cfg.space.maxCausticIrradiance <= 0.0f) {
         return Status::error(StatusCode::InvalidArgument, "NccConfig: maxCausticIrradiance must be finite and > 0");
     }
+    const auto finiteNotNegative = [](float v) { return std::isfinite(v) && v >= 0.0f; };
+    if (!finiteNotNegative(cfg.space.causticScale)) { // 0 turns the caustics off
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: causticScale must be finite and >= 0");
+    }
+    if (!finiteNotNegative(cfg.space.irradianceFloor)) {
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: irradianceFloor must be finite and >= 0");
+    }
     if (!isPowerOfTwo(cfg.density.fineTableSize) || cfg.density.fineTableSize < 256u) {
         return Status::error(StatusCode::InvalidArgument, "NccConfig: fineTableSize must be a power of two >= 256");
     }
@@ -109,8 +135,23 @@ Status validateNccConfig(const NccConfig& cfg) {
     if (!std::isfinite(cfg.density.fineCellSize) || cfg.density.fineCellSize <= 0.0f) {
         return Status::error(StatusCode::InvalidArgument, "NccConfig: fineCellSize must be > 0");
     }
-    if (cfg.density.maxTrainSamples == 0u) {
-        return Status::error(StatusCode::InvalidArgument, "NccConfig: maxTrainSamples must be > 0");
+    if (cfg.density.maxTrainSamples == 0u || cfg.density.maxTrainSamples > kMaxTrainPool) {
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: maxTrainSamples must be in [1, 2^24]");
+    }
+    if (cfg.density.targetNegativeSamples > cfg.density.maxTrainSamples) {
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: targetNegativeSamples must not exceed maxTrainSamples");
+    }
+    if (cfg.density.minFinePhotons > kMaxMinFinePhotons) {
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: minFinePhotons must not exceed 2^20");
+    }
+    if (cfg.density.boundaryNegativesPerCell > kMaxBoundaryNegatives) {
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: boundaryNegativesPerCell must not exceed 256");
+    }
+    if (!(cfg.density.maxIrradianceClamp > 0.0f)) { // infinity leaves maxCausticIrradiance alone
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: maxIrradianceClamp must be > 0");
+    }
+    if (!finiteNotNegative(cfg.density.negativeTargetFloor)) {
+        return Status::error(StatusCode::InvalidArgument, "NccConfig: negativeTargetFloor must be finite and >= 0");
     }
     if (cfg.trainBatchSize == 0u) {
         return Status::error(StatusCode::InvalidArgument, "NccConfig: trainBatchSize must be > 0");

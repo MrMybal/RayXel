@@ -20,6 +20,7 @@ struct TemporalHistoryCpu {
     std::vector<float> prevDepth;
     std::vector<Float4> prevNormalMetallic;
     std::vector<uint32_t> prevMaterialClassId;
+    float prevExposureScale = 1.0f; // GbufferView::exposureScale of prevResiduals
 
     void resize(uint32_t w, uint32_t h) {
         width = w;
@@ -34,6 +35,20 @@ struct TemporalHistoryCpu {
 
     void reset() noexcept { hasHistory = false; }
 };
+
+// Camera of a frame. Positions are in the units of GbufferView::depth; with a large world, give them
+// relative to a common origin near the camera.
+struct CameraPose {
+    Float3 position{};
+    Float3 forward{0.0f, 0.0f, -1.0f}; // unit vectors
+    Float3 right{1.0f, 0.0f, 0.0f};
+    Float3 up{0.0f, 1.0f, 0.0f};
+    float fovYRad = 1.0f;
+    float aspect = 16.0f / 9.0f; // width / height
+};
+
+// GbufferView::previousDepth for a perspective camera that moved from `previous` to `current`.
+[[nodiscard]] Float4 previousDepthTransform(const CameraPose& current, const CameraPose& previous) noexcept;
 
 // Temporal stabilization of predicted residuals ONLY (Catmull-Rom reprojection +
 // depth/normal/material disocclusion rejection + 3x3 variance clamp).

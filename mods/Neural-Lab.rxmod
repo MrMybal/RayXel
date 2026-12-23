@@ -1,5 +1,6 @@
 # Experimental. The five Wavefront modules plus the three post passes.
+# 3dgne-model (the network) is left out: it was trained on another renderer and tints dark areas.
 preset=neural
-modules=nrc,npg,nvc,ncc,bssrdf,nkp,3dgne-model,nfi
+modules=nrc,npg,nvc,ncc,bssrdf,nkp,3dgne,nfi
 bounces=12
 samples=128

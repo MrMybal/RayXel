@@ -1,184 +1,111 @@
-# CyBSSRDF — Neural Shape-Adaptive Subsurface Scattering
+<table width="100%">
+  <tr>
+    <td width="300" align="left" valign="top">
+      <a href="Documentation/Documentation.html#/en/overview">Manual (open locally)</a><br>
+      <a href="https://github.com/MrMybal/CyBSSRDF">Repository</a><br><br>
+      <sub>README</sub><br>
+      <a href="README.md">English</a> · <a href="README.fr.md">Français</a>
+    </td>
+    <td width="400" align="center" valign="middle">
+      <strong>CyBSSRDF</strong><br>Subsurface scattering
+    </td>
+    <td width="300" align="right" valign="top">
+      <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.1.0</strong></a><br>Source distribution</p>
+    </td>
+  </tr>
+</table>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">CyBSSRDF</h1>
 
-**CyBSSRDF** is a standalone, engine-agnostic, real-time **Neural BSSRDF** library built on [**CyNNL 0.4.0**](../CyNNL) in **100% C++20 + Slang + Vulkan 1.3/1.4** (zero Python, zero PyTorch, zero CUDA), with an integrated exact CPU & GPU volumetric Random-Walk baker and headless CPU CI.
+CyBSSRDF is a C++20 library for modelling how light travels through translucent objects. It learns from volumetric random walks and uses local curvature, thickness and viewing direction to estimate the light that emerges. Use it in a path tracer or a real-time raster renderer with [CyNNL 0.4.0](https://github.com/MrMybal/CyNNL).
 
-Inspired by Vicini et al. (SIGGRAPH 2019, *A Learned Shape-Adaptive Subsurface Scattering Model*) adapted for modern real-time GPU rendering, CyBSSRDF replaces 10–20 expensive internal Random-Walk bounces with **1 tiny MLP evaluation (`cynnlEvalInline`) + 1 geometric probe**, preserving local curvature, local thin-geometry backlit translucency (ears, noses, fingers, candles, leaves), and strict energy conservation.
+> **0.1.0 · Source distribution**
+>
+> Build from source. Read the [version notes and limitations](VERSION.md) before choosing a GPU backend.
 
----
+<p align="center">
+  <img src="Documentation/DocData/assets/renders/cybssrdf_pt.png" width="640" alt="Backlit skin sphere, tapered sheet and wax cylinder rendered with the Balanced network"><br>
+  <sub>Balanced · PathTraceSurrogate · 32 samples per pixel</sub>
+</p>
 
-## Highlights
+## Choose a rendering mode
 
-- **Strict MIT Clean-Room License**: Zero proprietary or GPL/LGPL dependencies.
-- **Zero-Duplication CyNNL 0.4.0 Integration**: Consumes `cynnl::core` and `cynnl::vk` via `add_subdirectory(${CYNNL_DIR} ...)` or `find_package(CyNNL 0.4 CONFIG)`.
-  - Uses CyNNL 0.4.0 **Split Forward / Backward** (`recordTrainForward` / `recordTrainBackward`, `trainStepFromOutputGrad`) with custom exact host/GPU gradients: spatial mixture **NLL** + **RelativeL2** (chromatic front reflectance, backlit transmittance, near/far spectral split) + **energy conservation penalty**.
-  - Uses **`cynnlEvalInline`** (`CynnlInlineAddresses` BDA & `CynnlInlineBuffers`, FP16 and `VK_NV_cooperative_vector` CoopVec) for direct inline evaluation inside Path Tracing or Raster shaders.
-  - Full Cyngine non-blocking conventions: `ExternalVkContext`, `IParallelExecutor`, `setHostAllocator` (`cynnl::Vector<T>`), `StagingRange`, `SpirvLibrary` (`CYBSSRDF_EMBED_SPIRV=OFF` supported), Slang flags `-profile spirv_1_6 -fvk-use-scalar-layout -fvk-use-entrypoint-name`.
-- **Two Real-Time Modes + Analytical Fallback**:
-  - **Mode 1 (`PathTraceSurrogate`)**: 2-lobe anisotropic shifted tangent mixture $(\pi_k, \sigma_{k,x}, \sigma_{k,y}, \delta_k)$, exact MIS-compatible PDF ($\iint p = 1.0$), chromatic transmittance $T_{\mathrm{rgb}}(\mathbf{x}_o, \mathbf{x}_i)$, and backlit transmission.
-  - **Mode 2 (`RealTimeEval`)**: Single-pass inline backlit translucency + curvature/thickness-adaptive multi-radius chromatic filter weights for Raster / low-budget Path Tracing.
-  - **Fallback (`Backend::AnalyticalBurley`)**: Exact Christensen-Burley Normalized Diffusion for ARM64-Low fallback and baseline comparison.
-- **Strict Structural Energy Conservation**: $R_c = \sigma(z_R) \in (0, 1)$, $T_{\mathrm{back},c} = (1 - R_c)\,\sigma(z_T) \in (0, 1 - R_c) \implies R_c + T_{\mathrm{back},c} < 1.0$ by construction (verified by white-furnace tests).
-- **Exact Volumetric Random-Walk Baker (CPU & GPU Slang)**: Hero-wavelength spectral MIS tracking, Henyey-Greenstein phase function, exact dielectric Fresnel refraction & Total Internal Reflection across 5 analytical calibration geometries (semi-infinite slab, thin slab, sphere, thin wedge/ear, cylinder) and 5 built-in material presets (`HumanSkin`, `CandleWax`, `WhiteMarble`, `Jade`, `PlantLeaf` + `Universal`).
-- **Versioned `.cybssrdf` Binary Format**: IEEE 802.3 CRC32 header + payload verification, zero Vulkan dependency in `cybssrdf::core`.
+The image above comes from the Vulkan benchmark. Compare the light passing through the thin sheet in the centre with the edge of the solid sphere. The [interactive comparison](Documentation/Documentation.html#/en/compare/reference) uses the same scene for the random walk, Burley and the neural model.
 
----
+| Mode | What the library returns | What the renderer does |
+| --- | --- | --- |
+| `PathTraceSurrogate` | Tangent-plane offset, density and RGB weights from two anisotropic lobes | Probe the surface and combine samples |
+| `RealTimeEval` | Two filter footprints, colour weights and backlit transmission | Filter incident light and account for visibility |
+| `AnalyticalBurley` | Analytical baseline without trained weights | Evaluate the same queries without a model file |
 
-## CMake Targets & Architecture
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical specification (16-float local geometric descriptor, 16-float output decoding, loss derivatives, and `.cybssrdf` wire format).
-
-| Target | Alias | Dependencies | Purpose |
-|--------|-------|--------------|---------|
-| `cybssrdf_core` | `cybssrdf::core` | `cynnl::core` (0 Vulkan) | `.cybssrdf` + CRC32, CPU Random-Walk, Burley fallback, lobes/PDF/sampling, exact loss+grad & finite-diff check, `CpuBssrdfSession`, backlit scene |
-| `cybssrdf_vk` | `cybssrdf::vk` | `cybssrdf::core`, `cynnl::vk` | `VkBssrdfSession`, GPU Random-Walk, GPU loss/grad, `SpirvLibrary`, public `shaders/public/cybssrdf.slang` & `cybssrdf_coopvec.slang` |
-| `cybssrdf_bake` | `cybssrdf::bake` | `cybssrdf::core` (+ `cybssrdf::vk`) | CPU & GPU Random-Walk bakers using CyNNL 0.4.0 split forward/backward |
-| `cybssrdf-bake` | — | `cybssrdf::bake` | Standalone baking CLI (`--backend auto\|gpu\|cpu`, `--preset tiny\|balanced\|ultra`, `--material skin\|wax\|marble\|jade\|leaf\|universal`) |
-| `cybssrdf-tests-cpu` | — | `cybssrdf::core`, `cybssrdf::bake` | Headless CI test suite (CRC32, PDF integral, finite-diff grads, white furnace, Cyngine hooks, CPU convergence) |
-| `cybssrdf-tests-vulkan` | — | `cybssrdf::vk`, `cybssrdf::bake` | Cross-vendor Vulkan test suite (FP16/DP4a/CoopMat/CoopVec + inline BDA/Buffers parity, GPU RW & loss parity, backlit scene accuracy & speedup) |
-| `cybssrdf-bench` | — | `cybssrdf::core`, `cybssrdf::vk` | 1080p/1440p GPU benchmarks + `.ppm` image dumps |
-
----
-
-## Building & Testing
-
-### Headless CPU-Only (CI Mode, Zero Vulkan)
-```bash
-cmake -S . -B build/cpu-release -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCYBSSRDF_ENABLE_VULKAN=OFF \
-  -DCYBSSRDF_WARNINGS_AS_ERRORS=ON \
-  -DCYNNL_DIR=../CyNNL
-cmake --build build/cpu-release --parallel
-ctest --test-dir build/cpu-release --output-on-failure
-```
-
-### Vulkan 1.3/1.4 + Slang (Desktop GPUs)
-```bash
-cmake -S . -B build/vk-release -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCYBSSRDF_ENABLE_VULKAN=ON \
-  -DCYBSSRDF_WARNINGS_AS_ERRORS=ON \
-  -DCYNNL_DIR=../CyNNL
-cmake --build build/vk-release --parallel
-ctest --test-dir build/vk-release --output-on-failure
-
-# Run Vulkan tests on a specific GPU (e.g., AMD Radeon):
-CYNNL_VK_DEVICE=AMD ./build/vk-release/cybssrdf-tests-vulkan
-```
-
-### External SPIR-V Mode (`CYBSSRDF_EMBED_SPIRV=OFF`)
-```bash
-cmake -S . -B build/vk-noembed -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCYBSSRDF_ENABLE_VULKAN=ON \
-  -DCYBSSRDF_EMBED_SPIRV=OFF \
-  -DCYNNL_DIR=../CyNNL
-cmake --build build/vk-noembed --parallel
-./build/vk-noembed/cybssrdf-tests-vulkan
-```
-
-### Baking a Model via `cybssrdf-bake`
-```bash
-./build/vk-release/cybssrdf-bake \
-  --backend gpu \
-  --preset balanced \
-  --material skin \
-  --steps 400 --batch 4096 --walks 32 \
-  --output skin_balanced.cybssrdf
-```
-
-### Running Benchmarks & Dumping `.ppm` Images
-```bash
-./build/vk-release/cybssrdf-bench --dump-images results --spp 4
-```
-Produces 5 ACES-tonemapped `.ppm` comparisons in `results/`:
-- `gt_random_walk.ppm` — 16-bounce volumetric Random-Walk (512 SPP) Ground Truth
-- `burley_dipole.ppm` — Christensen-Burley analytical dipole baseline
-- `cybssrdf_pt.ppm` — CyBSSRDF Mode 1 (`PathTraceSurrogate`, 1 probe)
-- `cybssrdf_backlit_ear.ppm` — Closeup of the strongly backlit thin ear wedge
-- `error_vs_gt.ppm` — False-color relative error heatmap vs Ground Truth
+The baker trains Tiny (2 × 16), Balanced (2 × 32) or Ultra (3 × 48) networks on five calibration shapes. Select skin, wax, marble, jade, leaf or the Universal material distribution. The resulting `.cybssrdf` file stores the network and metadata with CRC32 checks. CPU training and inference require no Vulkan, CUDA or Python.
 
 ---
 
-## Benchmarks & Validation Results
+## Installation
 
-Measured on real hardware (`Vulkan 1.4`, `DEVICE_LOCAL` buffers, `4 SPP` backlit closeup SSS workload, 600-step Universal models baked on GPU):
+Start with CMake 3.23 or newer, Ninja, a C compiler and a C++20 compiler. On Windows use the x64 Visual Studio developer shell. Clone both projects side by side in a fresh directory. The pinned CyNNL revision matches CI.
 
-### 1. Visual Accuracy vs 16-Bounce Random-Walk (512 SPP) Ground Truth (`640×360`)
+```sh
+git clone https://github.com/MrMybal/CyNNL.git
+git -C CyNNL checkout --detach e2d1a90b2505ab5409361ef04d010060493e0131
+git clone https://github.com/MrMybal/CyBSSRDF.git
+cd CyBSSRDF
+cmake --preset cpu-release
+cmake --build --preset cpu-release --parallel
+ctest --preset cpu-release
+./build/cpu-release/cybssrdf-bake --backend cpu --preset tiny --material skin --steps 8 --batch 64 --output build/cpu-release/smoke.cybssrdf
+```
 
-| Method | Full Scene PSNR | Full Scene RelMSE | Thin Backlit Zone PSNR | Thin Backlit Zone RelMSE |
-|--------|----------------:|------------------:|-----------------------:|-------------------------:|
-| Analytical Christensen-Burley (dipole) | 13.13 dB | 1.6251 | 12.28 dB | 0.5237 |
-| **CyBSSRDF Tiny (2×16) — Mode 1** | **18.66 dB (+5.53 dB)** | **0.2157 (7.5× lower)** | **18.76 dB (+6.48 dB)** | **0.2702 (1.94× lower)** |
-| **CyBSSRDF Balanced (2×32) — Mode 1** | **18.99 dB (+5.86 dB)** | **0.1951 (8.3× lower)** | **18.81 dB (+6.53 dB)** | **0.2979** |
-| **CyBSSRDF Balanced (2×32) — Mode 2** | **18.91 dB (+5.78 dB)** | **0.1993 (8.2× lower)** | **18.61 dB (+6.33 dB)** | **0.3128** |
-| **CyBSSRDF Ultra (3×48) — Mode 1** | **19.18 dB (+6.05 dB)** | **0.1874 (8.7× lower)** | **18.70 dB (+6.42 dB)** | **0.3109** |
+The last command writes a small skin model after eight updates. Use it with the [C++ example](Documentation/Documentation.html#/en/cpu/example). For a meaningful visual comparison, train longer or run the benchmark.
 
-### 2. GPU Frame Time — NVIDIA GeForce RTX 3090 (CoopVec + CoopMat + DP4a + BDA)
+### Read the manual offline
 
-Baker throughput: **73.6 – 93.7 M Random-Walks/s** (~0.85–1.07s for 78.6M walks / 600 steps).
+Keep the full `Documentation/` folder together and open [Documentation.html](Documentation/Documentation.html#/en/overview) in a browser after cloning. GitHub displays the HTML source. Use the language selector to switch between English and French.
 
-| Method / Preset × Backend | 1080p (`1920×1080`) | Speedup vs RW | 1440p (`2560×1440`) | Speedup vs RW |
-|---------------------------|--------------------:|--------------:|--------------------:|--------------:|
-| Random-Walk 16-bounce (GT) | 3.520 ms | 1.00× | 5.324 ms | 1.00× |
-| Analytical Burley (dipole) | 0.256 ms | 13.74× | 0.254 ms | 20.94× |
-| **CyBSSRDF Tiny × CoopVec (Inline M2)** | **0.331 ms** | **10.63×** | **0.780 ms** | **6.83×** |
-| **CyBSSRDF Tiny × CoopVec (Inline M1)** | **0.406 ms** | **8.66×** | **0.902 ms** | **5.90×** |
-| **CyBSSRDF Balanced × CoopVec (Inline M2)** | **0.517 ms** | **6.81×** | **0.842 ms** | **6.32×** |
-| **CyBSSRDF Balanced × CoopVec (Inline M1)** | **0.591 ms** | **5.96×** | **0.966 ms** | **5.51×** |
-| CyBSSRDF Tiny × CoopMat (Batch+M1) | 1.160 ms | 3.04× | 2.420 ms | 2.20× |
-| CyBSSRDF Tiny × DP4a (Batch+M1) | 1.693 ms | 2.08× | 3.466 ms | 1.54× |
-| CyBSSRDF Balanced × CoopMat (Batch+M1) | 2.030 ms | 1.73× | 3.251 ms | 1.64× |
-| CyBSSRDF Balanced × DP4a (Batch+M1) | 2.798 ms | 1.26× | 4.130 ms | 1.29× |
-| CyBSSRDF Tiny × FP16 (Inline M1) | 2.847 ms | 1.24× | 5.014 ms | 1.06× |
-| CyBSSRDF Ultra × CoopMat (Batch+M1) | 3.693 ms | 0.95× | 6.653 ms | 0.80× |
+### Integrate with CMake
 
-### 3. GPU Frame Time — AMD Radeon(TM) Graphics (Integrated iGPU, CoopMat + DP4a + BDA)
+Configure `CYNNL_DIR` if the dependency lives outside `../CyNNL`. When the source directory is absent, CMake looks for `find_package(CyNNL 0.4 CONFIG)`. Add CyBSSRDF with `add_subdirectory` and link the targets you use.
 
-Baker throughput: **9.4 – 11.0 M Random-Walks/s** (3.5× faster than CPU).
+- [`cybssrdf::core`](Documentation/Documentation.html#/en/cpu) — CPU sessions, geometry, sampling, random walks and model I/O.
+- [`cybssrdf::bake`](Documentation/Documentation.html#/en/bake) — CPU and optional Vulkan training with CyNNL output gradients.
+- [`cybssrdf::vk`](Documentation/Documentation.html#/en/vulkan) — Vulkan sessions, command recording and inline Slang evaluation.
 
-| Method / Preset × Backend | 1080p (`1920×1080`) | Speedup vs RW | 1440p (`2560×1440`) | Speedup vs RW |
-|---------------------------|--------------------:|--------------:|--------------------:|--------------:|
-| Random-Walk 16-bounce (GT) | 140.234 ms | 1.00× | 248.600 ms | 1.00× |
-| Analytical Burley (dipole) | 8.903 ms | 15.75× | 15.777 ms | 15.76× |
-| **CyBSSRDF Tiny × CoopMat (Batch+M1)** | **79.203 ms** | **1.77×** | **139.498 ms** | **1.78×** |
-| **CyBSSRDF Balanced × CoopMat (Batch+M1)** | **114.960 ms** | **1.22×** | **228.576 ms** | **1.09×** |
-| CyBSSRDF Tiny × DP4a (Batch+M1) | 121.184 ms | 1.16× | 241.327 ms | 1.03× |
-| CyBSSRDF Tiny × FP16 (Inline M2) | 124.303 ms | 1.13× | 220.110 ms | 1.13× |
+<details>
+<summary>Build for Vulkan, train skin and render the benchmark</summary>
 
-### 4. Numerical & Physical Verification Summary
+Use Vulkan 1.3 or 1.4 and Slang. CyNNL resolves `slangc` from PATH, a configured `CYNNL_SLANGC_PATH` or its pinned download on supported platforms. The scene benchmark needs buffer device addresses. It trains its own Universal models.
 
-- **2D Mixture PDF Integral**: `1.000000` (tolerance `±1e-3`)
-- **Burley Radial Integral**: `0.829999` vs `rho = 0.830000`
-- **Analytical vs Central Finite-Diff Gradient**: `maxRelErr = 8.75e-4` (full loss), `2.45e-3` (energy penalty active)
-- **GPU vs CPU `dL/dOutput` Parity**: `maxAbsErr = 2.98e-8`
-- **CPU vs GPU Inference Parity**: FP16 / Inline BDA / Inline Buffers `0.00029`, CoopVec / CoopMat `0.00064` (RTX 3090) / `0.00169` (AMD), DP4a `0.01172`
-- **White Furnace Conservation**: `max(R + T_back) <= 0.995 < 1.0` across neural Mode 1, Mode 2, Analytical Burley, and Random-Walk
+```sh
+cmake --preset vk-release
+cmake --build --preset vk-release --parallel
+ctest --preset vk-release
+./build/vk-release/cybssrdf-bake --backend gpu --preset balanced --material skin --steps 400 --batch 4096 --walks 32 --output skin.cybssrdf
+./build/vk-release/cybssrdf-bench --dump-images build/manual-renders --spp 4 --dump-width 640
+```
+
+The benchmark writes five PPM files under `build/manual-renders`. Read the [measurements and hardware context](docs/BENCHMARKS.md). To distribute external SPIR-V, use [`vk-noembed`](Documentation/Documentation.html#/en/vulkan/external).
+
+</details>
 
 ---
 
-## Inline Slang Integration Example
+## License
 
-```slang
-import cybssrdf;
-#if defined(CYBSSRDF_COOPVEC)
-import cybssrdf_coopvec;
-#endif
+CyBSSRDF uses the [MIT license](LICENSE). Keep applicable notices when distributing components.
 
-// Inside any Wavefront Path Tracing / RayGen / ClosestHit / Compute shader:
-CyBssrdfSurfaceQuery q;
-q.optical = cybssrdfGetMaterialPreset(CYBSSRDF_MAT_SKIN);
-q.geom = localGeom; // kappa1, kappa2, thickness, thicknessAvg
-q.viewLocal = viewInTangentSpace;
+| Library and source | License and notices | Use |
+| --- | --- | --- |
+| [CyNNL 0.4.0](https://github.com/MrMybal/CyNNL/tree/e2d1a90b2505ab5409361ef04d010060493e0131) | [MIT](https://github.com/MrMybal/CyNNL/blob/e2d1a90b2505ab5409361ef04d010060493e0131/LICENSE) | Neural runtime and training |
+| [Vulkan-Headers 1.4.350](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 / MIT](https://github.com/MrMybal/CyNNL/blob/e2d1a90b2505ab5409361ef04d010060493e0131/third_party/vulkan-headers/LICENSE.md) | Optional headers via CyNNL |
+| [volk 1.4.350](https://github.com/zeux/volk) | [MIT](https://github.com/MrMybal/CyNNL/blob/e2d1a90b2505ab5409361ef04d010060493e0131/third_party/volk/LICENSE.md) | Optional Vulkan loader via CyNNL |
+| [Slang 2026.23.1](https://github.com/shader-slang/slang/releases/tag/v2026.23.1) | [Apache-2.0 WITH LLVM-exception](https://github.com/shader-slang/slang/blob/v2026.23.1/LICENSE) | Shader compilation only |
+| [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc/tree/v0.2.0) | [MIT](Documentation/DocData/assets/licenses/CyDoc.txt) | Manual generation and offline reader |
+| [marked](https://github.com/markedjs/marked), [Prism](https://github.com/PrismJS/prism), [esbuild](https://github.com/evanw/esbuild) | MIT · [marked and Markdown notice](Documentation/DocData/assets/licenses/marked.txt) · [Prism](Documentation/DocData/assets/licenses/prismjs.txt) · [esbuild](Documentation/DocData/assets/licenses/esbuild.txt) | Markdown, highlighting and bundling for documentation only |
 
-// 1 single inline MLP evaluation via CyNNL 0.4.0 BDA (CynnlInlineAddresses):
-CyBssrdfDecodedParams dec = cybssrdfEvalInline(desc, 0u, bdaNet, q, cybssrdfDefaultDecodeConstants());
+## References
 
-// Mode 1 (PathTraceSurrogate): sample candidate entry offset + exact MIS PDF + chromatic T_rgb
-CyBssrdfPathTraceSample s = cybssrdfSamplePathTrace(dec, cybssrdfReferenceMfp(q.optical), u0, u1, u2, u3);
-
-// Mode 2 (RealTimeEval): direct backlit translucency + adaptive multi-radius filter weights
-CyBssrdfRealTimeResult rt = cybssrdfEvalRealTime(dec, cybssrdfReferenceMfp(q.optical));
-```
+- [Manual](Documentation/Documentation.html#/en/overview) · [Architecture and file format](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md)
+- [Slang modules](shaders/public) · [C++ headers](include/cybssrdf) · [Report an issue](https://github.com/MrMybal/CyBSSRDF/issues)
+- Vicini et al., *A Learned Shape-Adaptive Subsurface Scattering Model*, SIGGRAPH 2019.

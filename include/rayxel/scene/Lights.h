@@ -26,9 +26,14 @@ struct LightDesc {
     f32 spotOuterCos = 0.75f;
     u32 lightGroup = 0u;
     bool twoSided = false;
+    f32 indirectScale = 1.0f;
+    f32 attenuationRadius = 0.0f; // metres, 0 = unlimited
+    bool castShadows = true;
+    bool visibleToCamera = true;
+    [[nodiscard]] bool operator==(const LightDesc&) const noexcept = default;
 };
 
-// Matches shaders/rayxel/common/RayXelScene.slang GpuLight (96 bytes).
+// Matches shaders/rayxel/common/RayXelScene.slang GpuLight.
 struct alignas(16) GpuLight {
     Vec4f posAndType{0.0f, 0.0f, 0.0f, 0.0f};       // xyz = camera-relative pos (m), w = asfloat(type)
     Vec4f dirAndRadius{0.0f, -1.0f, 0.0f, 0.05f};   // xyz = unit direction, w = radius / angularRadius
@@ -36,8 +41,9 @@ struct alignas(16) GpuLight {
     Vec4f tangentAndWidth{1.0f, 0.0f, 0.0f, 0.5f};  // xyz = AreaRect U axis, w = width (m)
     Vec4f bitangentAndHeight{0.0f, 0.0f, 1.0f, 0.5f}; // xyz = AreaRect V axis, w = height (m)
     Vec4f extra{0.9f, 0.75f, 0.0f, 0.0f};           // x = spotInnerCos, y = spotOuterCos, z = flags, w = lightGroup
+    Vec4f transport{1.0f, 0.0f, 1.0f, 1.0f}; // indirect scale, inverse range squared, shadows, camera visibility
 };
-static_assert(sizeof(GpuLight) == 96, "GpuLight must be 96 bytes");
+static_assert(sizeof(GpuLight) == 112, "GpuLight must be 112 bytes");
 
 struct EnvironmentDesc {
     Vec3f zenithColor{0.18f, 0.30f, 0.55f};
@@ -47,6 +53,9 @@ struct EnvironmentDesc {
     u32 hdriTexIndex = kInvalidBindlessIndex;
     u32 hdriSamplerIndex = kInvalidBindlessIndex;
     f32 rotationRad = 0.0f;
+    Vec3f hdriLightingScale{1.f,1.f,1.f}; // independent of the visible sky
+    Vec3f capturePosition{}; // HDRI observer in metres
+    float cloudBase=0, cloudThickness=0, cloudShadowStrength=0;
 };
 
 // Matches shaders/rayxel/common/RayXelScene.slang GpuEnvironment (64 bytes).

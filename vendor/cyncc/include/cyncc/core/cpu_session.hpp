@@ -64,19 +64,28 @@ public:
     // (0 = keep config.seed). Resets frameIndex and totalTrainSteps to 0.
     [[nodiscard]] Status resetCache(uint64_t newSeed = 0ull);
 
+    // Taken as they are: validateNccConfig() tells whether a configuration with them is usable.
     void setSpaceParams(const NccSpaceParams& space) noexcept { config_.space = space; }
     void setWeightsFrozen(bool frozen) noexcept { weightsFrozen_ = frozen; }
     [[nodiscard]] bool weightsFrozen() const noexcept { return weightsFrozen_; }
 
-    // Serialization
+    // Files: the weights with the scene box and the configuration they were learned with (config()).
+    //  * loadNetwork() refuses a file from another scene box, another network or a damaged one, and then
+    //    changes nothing. It keeps the other settings of the session; a session without a configuration
+    //    (default constructor) takes all of them from the file.
+    //  * Files of CyNCC 0.1.0 (plain .cynnl) are still read, but do not tell their box: it is not checked.
+    //  * readSavedConfig() reads the configuration alone, to create a session (or a VkNccSession) that fits.
     [[nodiscard]] Status saveNetwork(const std::filesystem::path& path) const;
     [[nodiscard]] Status loadNetwork(const std::filesystem::path& path);
+    [[nodiscard]] static Result<NccConfig> readSavedConfig(const std::filesystem::path& path);
 
     // Inspection & accessors (for Vulkan upload/download parity)
     [[nodiscard]] const NccConfig& config() const noexcept { return config_; }
     [[nodiscard]] const NccSpaceParams& spaceParams() const noexcept { return config_.space; }
     [[nodiscard]] uint64_t frameIndex() const noexcept { return frameIndex_; }
     [[nodiscard]] uint64_t totalTrainSteps() const noexcept { return totalTrainSteps_; }
+    // Training samples of the last trainFrame() (positives first)
+    [[nodiscard]] const DensityResolveOutput& resolvedTrainingPool() const noexcept { return resolvedScratch_; }
     [[nodiscard]] const cynnl::CpuNetwork& network() const noexcept { return *network_; }
     [[nodiscard]] cynnl::CpuNetwork& network() noexcept { return *network_; }
 

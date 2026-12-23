@@ -12,6 +12,10 @@
 // - The default value is the EMPTY box (lower = +infinity, upper = -infinity): the neutral
 //   element of expand() / merged(). An empty box contains nothing and overlaps nothing.
 // - NaN coordinates are not supported.
+// - Bounds are computed like any other value, rounded to nearest: after transformed(), toAabb() or
+//   fromCenterExtents(), a point of the shape that lies on its border may be a few ulps out of the
+//   box. Where that would lose an object (the boxes of a tree, a culling test), use
+//   transformedBounds(), which contains every transformed point, or inflated().
 //
 // Copyright (c) 2026 MrMybal CyberAlien - MIT License
 #pragma once
@@ -250,7 +254,8 @@ template <Real T>
 
 } // namespace detail
 
-/// Axis-aligned bounds of the box transformed by an affine matrix (tight for a box).
+/// Axis-aligned bounds of the box transformed by an affine matrix (tight for a box, rounded to
+/// nearest: see transformedBounds() below for bounds that contain every transformed point).
 template <Real T> [[nodiscard]] constexpr TAabb<T> transformed(const TMat3x4<T>& m, const TAabb<T>& box) noexcept {
     return detail::transformAabb(m.column(0), m.column(1), m.column(2), m.translation(), box);
 }
@@ -269,6 +274,57 @@ template <Real T>
 [[nodiscard]] constexpr TAabb<T> transformed(const TRigidTransform<T>& t, const TAabb<T>& box) noexcept {
     const TMat3<T> r = TMat3<T>::fromQuat(t.rotation);
     return detail::transformAabb(r.c0, r.c1, r.c2, t.translation, box);
+}
+
+namespace detail {
+
+/// transformAabb grown by the rounding of the box and of the points: 8 epsilons of the reach of the
+/// turned box (summed over the axes: a rotation computed from the quaternion mixes them) and 2 of
+/// the distance to the origin along each axis.
+template <Real T>
+[[nodiscard]] constexpr TAabb<T> transformAabbOutward(const TVec3<T>& c0, const TVec3<T>& c1, const TVec3<T>& c2,
+                                                      const TVec3<T>& t, const TAabb<T>& box) noexcept {
+    if (box.isEmpty()) {
+        return box;
+    }
+    const TVec3<T> center = box.center();
+    const TVec3<T> extents = box.extents();
+    const TVec3<T> farthest = (max)(abs(box.lower), abs(box.upper));
+    const TVec3<T> reach = (abs(c0) * farthest.x + abs(c1) * farthest.y) + abs(c2) * farthest.z;
+    const T turned = (reach.x + reach.y) + reach.z;
+    const TVec3<T> padding = TVec3<T>(T(8) * Constants<T>::epsilon * turned) +
+                             (abs(t) + TVec3<T>(turned)) * (T(2) * Constants<T>::epsilon);
+    const TVec3<T> newCenter = ((c0 * center.x + c1 * center.y) + c2 * center.z) + t;
+    const TVec3<T> newExtents = ((abs(c0) * extents.x + abs(c1) * extents.y) + abs(c2) * extents.z) + padding;
+    return {newCenter - newExtents, newCenter + newExtents};
+}
+
+} // namespace detail
+
+/// Bounds that CONTAIN transformPoint(m, p) for every point p of the box, as contains() tells: the
+/// box of transformed(), grown by the rounding of both (in f32, 0.0004 cm for a box of 2 m near the
+/// origin and 0.02 cm when it is 1 km away). For the boxes of a tree or a culling test, which must not
+/// lose an object that only just touches. An empty box stays empty.
+template <Real T>
+[[nodiscard]] constexpr TAabb<T> transformedBounds(const TMat3x4<T>& m, const TAabb<T>& box) noexcept {
+    return detail::transformAabbOutward(m.column(0), m.column(1), m.column(2), m.translation(), box);
+}
+/// Same for an affine Mat4 (the last row is ignored).
+template <Real T>
+[[nodiscard]] constexpr TAabb<T> transformedBounds(const TMat4<T>& m, const TAabb<T>& box) noexcept {
+    return detail::transformAabbOutward(m.c0.xyz(), m.c1.xyz(), m.c2.xyz(), m.translation(), box);
+}
+/// Same for a Transform, whether the points are moved by it or by its matrix.
+template <Real T>
+[[nodiscard]] constexpr TAabb<T> transformedBounds(const TTransform<T>& t, const TAabb<T>& box) noexcept {
+    const TMat3<T> r = TMat3<T>::fromQuat(t.rotation);
+    return detail::transformAabbOutward(r.c0 * t.scale.x, r.c1 * t.scale.y, r.c2 * t.scale.z, t.translation, box);
+}
+/// Same for a rigid transform. For a world pose, transformed(WorldRigidTransform, Aabb) does it.
+template <Real T>
+[[nodiscard]] constexpr TAabb<T> transformedBounds(const TRigidTransform<T>& t, const TAabb<T>& box) noexcept {
+    const TMat3<T> r = TMat3<T>::fromQuat(t.rotation);
+    return detail::transformAabbOutward(r.c0, r.c1, r.c2, t.translation, box);
 }
 
 template <Real T>

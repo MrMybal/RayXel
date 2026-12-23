@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -31,6 +32,12 @@ enum class StatusCode : std::uint32_t {
     InternalError,
     Timeout, // a bounded wait ended before its condition (e.g. Swapchain::waitForPresent)
 };
+
+// UTF-8 text of a path. path::string() throws on Windows when the ANSI code page lacks a character.
+[[nodiscard]] inline std::string pathText(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+}
 
 [[nodiscard]] constexpr const char* statusCodeName(StatusCode code) noexcept {
     switch (code) {

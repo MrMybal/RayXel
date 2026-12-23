@@ -65,15 +65,9 @@ include(FetchDeps)
 function(cynkp_configure_target target_name)
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W4 /permissive- /Zc:__cplusplus)
-        if(CMAKE_GENERATOR MATCHES "Visual Studio")
-            target_compile_options(${target_name} PRIVATE /MP)
-        endif()
-        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
-        endif()
         target_compile_definitions(${target_name} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     else()
-        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endfunction()
 
@@ -149,6 +143,7 @@ if(CYNKP_BUILD_TESTS)
         tests/cpu/test_kpn_grad_check.cpp
         tests/cpu/test_cpu_convergence.cpp
         tests/cpu/test_robustness.cpp
+        tests/cpu/test_temporal_robustness.cpp
     )
     target_link_libraries(cynkp-tests-cpu PRIVATE cynkp::train doctest::doctest)
     cynkp_configure_target(cynkp-tests-cpu)

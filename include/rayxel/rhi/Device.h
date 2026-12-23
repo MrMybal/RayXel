@@ -346,12 +346,13 @@ public:
     resolveTimestampQueries(QueryPoolHandle handle, u32 firstQuery, u32 queryCount) = 0;
 
     // Ray Tracing Acceleration Structures (VK_KHR_acceleration_structure / VK_KHR_ray_query / CLAS / OMM)
-    [[nodiscard]] virtual Result<AccelerationStructureHandle> createBlas(const BlasDesc& desc) = 0;
+    [[nodiscard]] virtual Result<AccelerationStructureHandle> createBlas(const BlasDesc& desc, BlasBuildStats* stats = nullptr) = 0;
     [[nodiscard]] virtual Result<AccelerationStructureHandle>
     createClasBlas(const ClasBlasDesc& desc) = 0;
     [[nodiscard]] virtual Status refitBlas(AccelerationStructureHandle blas,
                                            const BlasDesc& desc) = 0;
     [[nodiscard]] virtual Result<AccelerationStructureHandle> createTlas(const TlasDesc& desc) = 0;
+    [[nodiscard]] virtual Status refitTlas(AccelerationStructureHandle tlas, const TlasDesc& desc) = 0;
     virtual void destroyAccelerationStructure(AccelerationStructureHandle handle) = 0;
     [[nodiscard]] virtual u32
     getAccelerationStructureBindlessIndex(AccelerationStructureHandle handle) const noexcept = 0;

@@ -64,11 +64,7 @@ public:
 
     FixedVector(const FixedVector& other) { assign(other.begin(), other.end()); }
     FixedVector(FixedVector&& other) noexcept(std::is_nothrow_move_constructible_v<T>) {
-        for (usize i = 0; i < other.size_; ++i) {
-            std::construct_at(data() + i, std::move(other.data()[i]));
-            ++size_;
-        }
-        other.clear();
+        takeFrom(other);
     }
 
     FixedVector& operator=(const FixedVector& other) {
@@ -80,11 +76,7 @@ public:
     FixedVector& operator=(FixedVector&& other) noexcept(std::is_nothrow_move_constructible_v<T>) {
         if (this != &other) {
             clear();
-            for (usize i = 0; i < other.size_; ++i) {
-                std::construct_at(data() + i, std::move(other.data()[i]));
-                ++size_;
-            }
-            other.clear();
+            takeFrom(other);
         }
         return *this;
     }
@@ -199,28 +191,20 @@ public:
             size_ = count;
             return;
         }
-        while (size_ < count) {
-            std::construct_at(data() + size_, value);
-            ++size_;
-        }
+        appendCopies(count - size_, value);
     }
 
     void assign(usize count, const T& value) {
         requireCapacity(count);
         const T copy(value);
         clear();
-        while (size_ < count) {
-            std::construct_at(data() + size_, copy);
-            ++size_;
-        }
+        appendCopies(count, copy);
     }
 
     template <std::input_iterator It>
     void assign(It first, It last) {
         clear();
-        for (; first != last; ++first) {
-            emplace_back(*first);
-        }
+        appendRange(first, last);
     }
 
     template <typename... Args>
@@ -240,13 +224,11 @@ public:
 
     iterator insert(const_iterator pos, usize count, const T& value) {
         const usize index = indexOf(pos);
+        requireCapacity(count); // alone first: size_ + count could wrap around
         requireCapacity(size_ + count);
         const T copy(value);
         const usize oldSize = size_;
-        for (usize i = 0; i < count; ++i) {
-            std::construct_at(data() + size_, copy);
-            ++size_;
-        }
+        appendCopies(count, copy);
         std::rotate(data() + index, data() + oldSize, data() + size_);
         return data() + index;
     }
@@ -255,9 +237,7 @@ public:
     iterator insert(const_iterator pos, It first, It last) {
         const usize index = indexOf(pos);
         const usize oldSize = size_;
-        for (; first != last; ++first) {
-            emplace_back(*first);
-        }
+        appendRange(first, last);
         std::rotate(data() + index, data() + oldSize, data() + size_);
         return data() + index;
     }
@@ -297,6 +277,49 @@ private:
         if (CY_UNLIKELY(count > N)) {
             detail::fixedVectorOverflow(count, N);
         }
+    }
+
+    /// Precondition: remaining() >= count.
+    void appendCopies(usize count, const T& value) {
+        if constexpr (detail::kBulkFillable<T>) {
+            std::uninitialized_fill_n(data() + size_, count, value);
+            size_ += count;
+        } else {
+            for (usize i = 0; i < count; ++i) {
+                std::construct_at(data() + size_, value);
+                ++size_;
+            }
+        }
+    }
+
+    /// Fatal when the range does not fit.
+    template <typename It>
+    void appendRange(It first, It last) {
+        if constexpr (detail::BulkCopySource<It, T>) {
+            const auto count = static_cast<usize>(last - first);
+            requireCapacity(count);
+            requireCapacity(size_ + count);
+            detail::bulkCopy(first, count, data() + size_);
+            size_ += count;
+        } else {
+            for (; first != last; ++first) {
+                emplace_back(*first);
+            }
+        }
+    }
+
+    /// Moves the elements of `other` in and leaves it empty. Precondition: this vector is empty.
+    void takeFrom(FixedVector& other) noexcept(std::is_nothrow_move_constructible_v<T>) {
+        if constexpr (detail::BulkCopySource<T*, T>) {
+            detail::bulkCopy(other.data(), other.size_, data());
+            size_ = other.size_;
+        } else {
+            for (usize i = 0; i < other.size_; ++i) {
+                std::construct_at(data() + i, std::move(other.data()[i]));
+                ++size_;
+            }
+        }
+        other.clear();
     }
 
     alignas(T) unsigned char storage_[N * sizeof(T)];

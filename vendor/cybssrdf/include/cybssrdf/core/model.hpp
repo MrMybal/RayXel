@@ -28,8 +28,9 @@ struct CybssrdfMetadata {
     float finalFrontRelL2 = 0.0f;
     float finalBackRelL2 = 0.0f;
 
-    OpticalParams referenceMaterial{};
-    uint32_t reserved[4] = {};
+    OpticalParams referenceMaterial{};            // information only, not used by the evaluation
+    float unitsPerMeter = kDefaultUnitsPerMeter;  // unit of referenceMaterial; 0 in older files, read as metres
+    uint32_t reserved[3] = {};
 };
 static_assert(sizeof(CybssrdfMetadata) == 96, "CybssrdfMetadata must be 96 bytes");
 
@@ -39,6 +40,11 @@ static_assert(sizeof(CybssrdfMetadata) == 96, "CybssrdfMetadata must be 96 bytes
 [[nodiscard]] cynnl::NetworkConfig makePresetNetworkConfig(ModelPreset preset,
                                                            uint64_t seed = 42ull,
                                                            float learningRate = 3e-3f) noexcept;
+
+// Accepts the networks every backend can evaluate: Identity encoding of the 16 features, hidden width 16, 32
+// or 48, 16 outputs. The inline Slang evaluator works in 48-wide arrays and would write past them otherwise.
+// BssrdfModel::fromNetwork, deserializeModel and vk::VkBssrdfSession::create apply it.
+[[nodiscard]] Status validateBssrdfNetwork(const cynnl::NetworkConfig& cfg);
 
 // Owns a trained (or freshly initialized) CyBSSRDF neural model + metadata.
 class BssrdfModel {

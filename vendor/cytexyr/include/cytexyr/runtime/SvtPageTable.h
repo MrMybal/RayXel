@@ -28,6 +28,9 @@ struct SvtTileRequest {
     std::uint32_t slotY = 0;
     std::uint64_t offset = 0;
     std::uint32_t storedSize = 0;
+    /// The init() this request belongs to (unique in the process). Give the request back unchanged:
+    /// one of a previous init(), or of another table, is ignored. 0 = not checked.
+    std::uint32_t generation = 0;
 };
 
 /// CPU side of Sparse Virtual Texturing for one virtual texture:
@@ -106,6 +109,8 @@ private:
     [[nodiscard]] std::uint32_t tileNode(std::uint32_t mip, std::uint32_t x, std::uint32_t y) const noexcept {
         return m_mipInfos[mip].entryOffset + y * m_mipInfos[mip].tilesX + x;
     }
+    /// Tile of a request that this table is waiting for, nullptr otherwise.
+    [[nodiscard]] Tile* pendingTile(const SvtTileRequest& request) noexcept;
     void wantTile(std::uint32_t mip, std::uint32_t x, std::uint32_t y);
     /// Page entries are rebuilt lazily (once per batch of loads / evictions).
     void ensureEntries() const noexcept;
@@ -125,6 +130,7 @@ private:
     std::vector<std::uint32_t> m_slotOwner; // slot -> node (0xFFFFFFFF = free)
     mutable std::vector<std::uint32_t> m_dirty;
     std::uint64_t m_frame = 1;
+    std::uint32_t m_generation = 0;
     std::uint32_t m_residentCount = 0;
     std::uint64_t m_evictions = 0;
 };

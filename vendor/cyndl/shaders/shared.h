@@ -101,3 +101,8 @@ float3 bilateralWeights(GBuffer g, GBuffer h, float spatial) {
     float d = h.depth > 0.f ? spatial / (1.f + dz * dz + 100.f * dn) : 0.f;
     return float3(d, d / (1.f + dr * dr), 0.f);
 }
+// Whether the low-resolution points around a pixel are all in the sky, or so far
+// behind it that they tell nothing. The pixel then needs its own prediction.
+bool unanchored(float weights) {
+    return weights < 1e-8f;
+}

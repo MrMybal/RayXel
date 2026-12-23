@@ -6,6 +6,100 @@ The version is defined once in `include/cyskalyr/core/Version.h`
 the ABI (the shared library's SOVERSION is `MAJOR.MINOR`). A change in the bits of any result is
 a breaking change.
 
+## Unreleased — corrections of the audit of 2026-12-22
+
+**Results change** in the functions listed here, so the next version is 0.13.0. No signature
+changes; `SweepHit` gains two fields (B2); `transformedBounds` (B8) and `clampFinite` are new.
+Nothing to rebuild on disk: no file format is involved.
+
+- **B1. Rays and sweeps against round shapes, from far away.** `intersect(Ray, Sphere)`,
+  `intersect(Ray, Capsule)` and every sweep of a sphere or a capsule decided on `b * b - c`, the
+  difference of two squared distances to the origin of the ray. In f32 its rounding error exceeds
+  the squared radius: from 500 m, 35 % of the rays aimed at a sphere of 10 cm missed it. They now
+  use the distance between the line and the centre (or the axis): no target missed and no false
+  hit up to 1 km, the distance within 0.1 cm. Near the origin the results move by a few ulps
+  (f32) and are 10 to 20 times closer to the reference; an origin inside the sphere keeps its bits.
+  `intersect(Ray, Capsule)` costs 1 to 7 ns more; the sweeps stay within 15 % of their cost, all the
+  changes of this version included.
+- **B2. Sweeps of shapes already in contact.** Any contact at the start was a hit at time 0, even
+  for a motion that leaves the obstacle: a capsule or a box resting on the ground could neither
+  walk nor jump. Such a motion, or one along the surface, no longer hits; one that goes in still
+  does, at time 0. Without motion a sweep remains an overlap test. `SweepHit` / `DSweepHit` gain
+  `startedInContact` and `depth` at their end (a `SweepHit` goes from 32 to 40 bytes): a caller that
+  relied on the hit at time 0 to push shapes apart now reads the depth, and calls `overlaps` or a
+  sweep without motion to know about an overlap it is leaving. Boxes in contact from the start get
+  the normal of the nearest way out instead of the opposite of the motion.
+- **B3. `relativeTo(Transform, Transform)`** was `inverse(parent) * world`: a wrong translation for
+  a parent with a non-uniform scale (off by as much as the parent is far), and in f32 the rounding of
+  two large numbers for a parent far from the origin (0.08 cm at 1 km). It now finds the local
+  transform for any non-zero parent scale, within 1e-4 cm of the exact answer at 1 km. The scale and
+  the translation may move by a few ulps elsewhere; the rotation keeps its bits.
+- **B4. `slerp(DQuat)` on small angles.** Below a quaternion angle of 0.03 it took the straight line
+  that suits f32: off by 1e-6 radian for two rotations 0.063 radian apart, 6 m at the surface of a
+  planet. It now does so only where the difference is below the f64 rounding. `slerp(Quat)` keeps its
+  bits.
+- **B5. `toRotator` at the half turns and near the poles.** The yaw and the roll of a half turn could
+  be -180, outside the documented (-180, 180]: they are 180. Within 0.08 degree of a pole the pitch
+  was snapped to +-90, turning the rotation by as much; it is now exact to the rounding of the
+  angles, up to 6e-6 degree of a pole (6e-5 for an f32 quaternion). The angles of an f32 quaternion
+  no longer depend on the rounding of its length. All results may move by a few ulps.
+- **B6. `Quat::fromTo` for nearly opposite vectors.** Within 0.004 radian of the opposite (f32) it
+  returned an arbitrary half turn, and up to 0.02 radian it used a cosine without digits: the turned
+  vector missed its target by up to 0.23 degree. It is now exact to rounding everywhere. The results
+  change only below a cosine of -0.9.
+- **B7. `localInSector` stays below the size of the sector.** The rounding to f32 could give the size
+  itself (65536 for x = 65535.999 or -1e-6), one cell too far for an index: the result is now the
+  largest f32 below the size, for any sector size, when the sector is the one that contains the
+  point. From another sector nothing changes.
+- **B8. Bounds that contain what they bound.** New `transformedBounds(transform, Aabb)` (`Mat3x4`,
+  `Mat4`, `Transform`, `RigidTransform`): the box of `transformed`, grown so that it contains every
+  transformed point. `transformed` keeps its bits; its documentation now says that a point on the
+  border may be a few ulps outside. `Sphere::fromAabb` contains the corners of the box by the test
+  of `contains()`: its radius grows by a few ulps where one was outside.
+- **B9. `closestPoint(Triangle, point)` on a flat triangle.** With aligned vertices the choice between
+  the edges and the face was rounding noise: up to 74 cm off for a triangle of 1 m. Such a triangle
+  (an angle under 0.16 degree at `a`, in f32) now gets the best of its edges and of its face, and one
+  whose vertices `a` and `b` are the same point no longer gives NaN. The others keep their results.
+- **B11. `closestPoints(Segment, Segment)` on nearly parallel segments** gave points too far apart, by
+  up to 5e-4 of their length in f32 (0.05 cm for 1 m, 5 cm for 100 m), and for angles up to a few
+  degrees. The error is now that of rounding (1e-7 of the length) at any angle. Capsules against
+  capsules, `closestPoints(Segment, Triangle / Aabb)` and the sweeps use it: they may move by a few
+  ulps. It costs 2 to 7 ns more.
+- **B10. `inCone` for narrow cones.** In f32 the directions fell on a few rings (none but the axis for
+  a half angle of 0.01 degree, 27 for 0.1 degree): they now fill the cone, with the same number of
+  random draws. All its results move by a few ulps, more for the narrow cones.
+- **B12. Two extreme inputs.** `intersect(Ray, Aabb / Obb)` and `intersect(Segment, Aabb)` gave a hit
+  with NaN for a direction component below 3e-39 (f32) and an origin on a face: such a ray is
+  parallel to the face, as for `RaySlabs`. `decompose` lost the mirror of a matrix whose scales
+  multiply to less than 1e-45, or more than 3e38 (f32), within the magnitudes it accepts. Every other
+  result keeps its bits. `raySlabs` accepts such a direction in a constant expression too.
+- **A1. Sweeps that start in contact with a flat face went through it** (found by the new tests, not
+  in the audit). When rounding left the shape a hair outside by its distance and a hair inside by
+  the plane of the face, the entry got a tiny negative time and was dropped: 5 % of the spheres
+  pushed again into a triangle they already touched fell through, as did capsules against capsules,
+  boxes and triangles. A face thickened by the radius is now a volume a shape may start in. The
+  results move by a few ulps, and the error on a triangle 1 km away goes from 0.1 to 0.02 cm.
+  `closestPoint(Triangle, point)` above the face is now the projection along the normal: the
+  direction to a triangle of 200 m no longer tilts by its rounding.
+- **New: `clampFinite(value, low, high, fallback)`** (`core/Scalar.h`), for a value that comes from
+  outside: NaN gives `fallback`, an infinity the nearer bound, also in a file compiled with fast
+  math. `std::clamp` lets NaN through.
+
+## 0.12.1 — dependency update
+
+Patch release: no interface change, **no result changes**, same SOVERSION 0.12.
+
+- Requires CySokl 0.4.0 (`find_package(CySokl 0.4.0)`, built with CySokl `13c1011`): its fixes
+  (`String` assignment and `appendFormat`, `thisThread::sleepFor` on Windows, `fs::copyFile` onto
+  itself, `parseNumber` under libc++ 20) and additions (`AddressWait`, `processAlloc`,
+  `fs::sameFile`). CySkalyr uses none of the changed functions. `core/Config.h` and the build
+  scripts reject an older CySokl.
+- CySokl's shared library moved to SOVERSION 0.4: a shared CySkalyr 0.12.1 links
+  `libcysokl.so.0.4` / the 0.4 `cysokl.dll` and goes with a shared CySokl 0.4.0. Optional tracing
+  still pins CyInsightLib 0.1.1, as CySokl 0.4.0 does.
+- The published packages (Windows, Linux and Android, static and shared) are rebuilt against
+  CySokl 0.4.0. The 0.12.0 validation stands for the sources, which do not change.
+
 ## 0.12.0 — vectors that compute in registers, forms without a branch
 
 Requires CySokl 0.3.1, as 0.11.1. **No result of 0.11 changes**: every existing function gives

@@ -23,6 +23,19 @@
 #include "cysokl/types/Status.h"
 
 #include <string_view>
+#include <version>
+
+// 1 when the standard library has std::to_chars and std::from_chars for float and double.
+// libc++ has them from LLVM 20 (to_chars from LLVM 14) but does not define __cpp_lib_to_chars,
+// which also asks for long double: the Android NDK took the slower fallbacks, which print 0.1f as
+// 0.100000001 and refuse subnormal numbers (strtod reports ERANGE for them). Apple's libc++ is
+// left out: availability there follows the deployment target.
+#if (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L) || \
+    (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 200000 && !defined(__APPLE__))
+#define CYSOKL_HAS_FLOAT_CHARCONV 1
+#else
+#define CYSOKL_HAS_FLOAT_CHARCONV 0
+#endif
 
 namespace cysokl {
 

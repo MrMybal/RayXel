@@ -5,8 +5,11 @@
 #include "rayxel/rhi/CommandList.h"
 #include "rayxel/rhi/Device.h"
 #include "rayxel/scene/Camera.h"
+#include "rayxel/scene/Scene.h"
 
 #include <memory>
+#include <algorithm>
+#include <span>
 #include <string>
 
 namespace rayxel::neural {
@@ -52,9 +55,20 @@ struct NeuralSettings {
     bool enableNfi = false;
     f32 nfiFraction = 0.5f;
 
+    // CyNM: evaluate the networks of the scene's neural materials (wavefront path tracer)
+    bool enableMaterials = true;
+
     // Online training controls
     u32 trainStride = 16u;     // 1 in N pixels traces a full unbiased training path
     bool freezeWeights = false; // Freeze online updates for deterministic accumulation / comparisons
+};
+
+// What the temporal passes need to know about the view they reconstruct.
+struct PostProcessView {
+    scene::GpuCamera camera{};
+    f32 exposure = 1.0f; // before tone mapping
+    f32 jitterX = 0.0f, jitterY = 0.0f;
+    bool resetHistory = false;
 };
 
 struct PostProcessGpuAddresses {
@@ -103,6 +117,10 @@ struct NeuralGpuAddresses {
 
 enum class NdlModel : u32 { Lite, Balanced, Ultra };
 
+// Cold: nothing learned yet. Decoder: networks trained on other scenes, empty grids. Trained: weights
+// baked for this scene (NdlSettings::weights), or Decoder when it has none.
+enum class NdlStart : u32 { Cold, Decoder, Trained };
+
 struct NdlSettings {
     static constexpr u32 maxPoints = 16384u;
     static constexpr u32 maxSpp = 32u;
@@ -112,6 +130,29 @@ struct NdlSettings {
     bool mixed = true, temporal = true, logHDR = true;
     bool grid = true; // Blend the guide without restarting training.
     bool gtao = false, ssgi = false;
+    // Game profile only, with the Balanced model, log HDR and seed 42.
+    NdlStart start = NdlStart::Trained;
+    std::string weights; // CyNDL snapshot of the scene, relative to the models directory
+    // Game profile only. Fix the image with the traced samples where they disagree with the prediction:
+    // 0 = off, 1 = with the training points, 4 or 16 = one traced pixel in 4 or 16 (one path per point).
+    u32 correction = 0u;
+    [[nodiscard]] bool pretrained() const noexcept {
+        return start != NdlStart::Cold && profile == 3 && model == NdlModel::Balanced && logHDR && seed == 42u;
+    }
+    [[nodiscard]] bool corrected() const noexcept { return profile == 3 && correction != 0u; }
+    // Training pixels per frame, and pixels to trace (more of them for a dense correction).
+    [[nodiscard]] u32 trainingPoints(u64 pixels) const noexcept {
+        const u64 wanted = points ? points : (pixels * 15ull + 999ull) / 1000ull;
+        return static_cast<u32>(std::min<u64>({pixels, wanted, maxPoints}));
+    }
+    [[nodiscard]] u32 tracedPoints(u64 pixels) const noexcept {
+        const u32 trained = trainingPoints(pixels);
+        return corrected() && correction > 1u && spp == 1u
+                   ? std::max(trained, static_cast<u32>(pixels / correction)) : trained;
+    }
+    [[nodiscard]] const char* startName() const {
+        return start == NdlStart::Trained ? "trained" : start == NdlStart::Decoder ? "decoder" : "cold";
+    }
     [[nodiscard]] bool screenLighting() const noexcept { return profile == 3 && (gtao || ssgi); }
     [[nodiscard]] const char* profileName() const {
         return profile == 3 ? "game" : profile == 2 ? "split" : profile == 1 ? "quality" : "classic";
@@ -122,7 +163,8 @@ struct NdlSettings {
 
     [[nodiscard]] bool valid() const {
         return profile <= 3u && model <= NdlModel::Ultra && points <= maxPoints && spp >= 1u && spp <= maxSpp &&
-               (steps == 1u || steps == 2u);
+               (steps == 1u || steps == 2u) && start <= NdlStart::Trained &&
+               (correction <= 1u || correction == 4u || correction == 16u);
     }
     [[nodiscard]] const char* modelName() const {
         switch (model) {
@@ -144,6 +186,8 @@ struct NeuralHubInfo {
     bool ndlReady = false;
     u64 ndlUpdates = 0;
     u64 ndlFrames = 0;
+    u64 ndlTraced = 0; // frames with traced paths, whether or not the weights learned from them
+    bool ndlPretrained = false; // the weights did not start from scratch
     bool available = false;
     std::string inferBackend;
     std::string trainBackend;
@@ -199,12 +243,19 @@ public:
 
     // Online deferred lighting. The weights live across frames and camera moves.
     void resetNdl() noexcept;
-    [[nodiscard]] Status ensureNdl(const void* scene, u64 contentVersion, u32 width, u32 height, u32 scale,
+    // `world` identifies the scene: edits keep the weights, another world starts again.
+    [[nodiscard]] Status ensureNdl(const void* scene, u64 world, u32 width, u32 height, u32 scale,
                                    const NdlSettings& cfg);
     [[nodiscard]] Status selectNdl(rhi::CommandList&, const NdlBuffers&, u32 width, u32 height, u32 points, bool moving, bool resetHistory = false);
     [[nodiscard]] Status recordNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u32 width, u32 height,
-                                   u32 scale, u32 trainingSamples, u32 steps, float pixelSpread = 0.f);
-    [[nodiscard]] Status ensurePixelCapacity(u32 numPixels);
+                                   u32 scale, u32 tracedSamples, u32 trainingPoints, u32 steps,
+                                   float pixelSpread = 0.f, float lightingChange = 0.f);
+    // Buffers of the enabled modules only.
+    [[nodiscard]] Status ensurePixelCapacity(u32 numPixels, const NeuralSettings& settings);
+    // Loads the CyNM networks and returns the device address of their table, in the order of the ids.
+    [[nodiscard]] Result<u64> ensureMaterials(std::span<const scene::NeuralMaterialDesc> materials);
+    // Lights or objects changed: the radiance and visibility caches learn faster for a few frames.
+    [[nodiscard]] Status notifySceneChange(f32 intensity = 1.0f);
     [[nodiscard]] Status ensureSessionsFor(const NeuralSettings& settings);
     [[nodiscard]] Status ensurePostSessionsFor(u32 width, u32 height, const NeuralSettings& settings);
     [[nodiscard]] Status setSceneBounds(scene::Vec3f boundsMin, scene::Vec3f boundsMax);
@@ -241,12 +292,16 @@ public:
     // 4. After csWavefrontPackPostAovs: executes CyNKP -> Cy3DGNE -> CyNFI in sequence,
     //    leaving final reconstructed linear HDR in postProcessAddresses().hdrInOut.
     [[nodiscard]] Status recordPostProcess(rhi::CommandList& cmd, u32 width, u32 height,
-                                           const NeuralSettings& settings, bool resetHistory,
-                                           f32 jitterX = 0, f32 jitterY = 0);
+                                           const NeuralSettings& settings, const PostProcessView& view);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Adds a CyNM material (.cynm, looked up in models/) with its analytic fallback. Fields of `base`
+// that the fallback does not cover, such as emission, are kept.
+[[nodiscard]] Result<scene::MaterialHandle> addNeuralMaterial(scene::Scene& scene, const std::string& asset,
+                                                              f32 tiling = 1.0f, scene::MaterialDesc base = {});
 
 } // namespace rayxel::neural

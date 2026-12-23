@@ -2,8 +2,8 @@
 #include <cynnl/version.hpp>
 #include <cynpg/core/session.hpp>
 
-static_assert(CYNNL_VERSION >= 400 && CYNNL_VERSION < 500,
-              "CyNPG targets the CyNNL 0.4 API (record forms, inline addresses, external SPIR-V)");
+static_assert(CYNNL_VERSION >= 402 && CYNNL_VERSION < 500,
+              "CyNPG targets the CyNNL 0.4 API, from 0.4.2 (shared SPIR-V library)");
 
 namespace cynpg {
 namespace {
@@ -42,6 +42,9 @@ cynnl::Status validateConfig(const NpgConfig& c) {
         return invalid("gradientClip must be in (0, 1000]");
     if (!std::isfinite(c.maxTrainingWeight) || c.maxTrainingWeight <= 0)
         return invalid("maxTrainingWeight must be positive and finite");
+    if (!std::isfinite(c.trainingWeightDecay) || c.trainingWeightDecay < 0 ||
+        c.trainingWeightDecay >= 1)
+        return invalid("trainingWeightDecay must be in [0, 1)");
     if (!std::isfinite(c.learningRate) || c.learningRate <= 0 || !std::isfinite(c.emaDecay) ||
         c.emaDecay < 0 || c.emaDecay >= 1)
         return invalid("invalid learning rate or EMA decay");
@@ -174,10 +177,19 @@ cynnl::Result<TrainStats> CpuNpgSession::trainStep(std::span<const TrainingSampl
         if (!std::isfinite(x))
             return cynnl::Status::error(cynnl::StatusCode::OutOfRange,
                                         "non-finite network prediction: training step skipped");
+    if (config_.normalizeTrainingWeight) {
+        double sum = 0;
+        for (const auto& s : samples)
+            sum += importanceWeight(s.incidentRadiance, s.generatingPdf);
+        const double decay = config_.trainingWeightDecay;
+        weightAccumulated_ = decay * weightAccumulated_ + (1 - decay) * (sum / n);
+        weightNormalization_ = decay * weightNormalization_ + (1 - decay);
+        stats.weightScale = weightAccumulated_ / weightNormalization_;
+    }
     for (uint32_t i = 0; i < n; ++i) {
         const auto& s = samples[i];
-        const double w =
-            trainingWeight(s.incidentRadiance, s.generatingPdf, config_.maxTrainingWeight);
+        const double w = trainingWeight(s.incidentRadiance, s.generatingPdf,
+                                        config_.maxTrainingWeight, 1e-12f, stats.weightScale);
         stats.meanWeight += w;
         stats.meanKl += computeKlOutputGradient(
             std::span<const float>(predictions_).subspan(size_t(i) * od, od), config_.lobeCount(),

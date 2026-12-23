@@ -49,6 +49,15 @@ private:
 
 namespace detail {
 
+/// The largest f32 below `value`, which is not a NaN nor minus infinity.
+[[nodiscard]] constexpr f32 floatBelow(f32 value) noexcept {
+    if (value == 0.0f) {
+        return -std::numeric_limits<f32>::denorm_min();
+    }
+    const u32 bits = std::bit_cast<u32>(value); // the magnitude grows with the bits
+    return std::bit_cast<f32>(value > 0.0f ? bits - 1u : bits + 1u);
+}
+
 /// Distribution helpers shared by the generators (CRTP: Derived provides nextU32 / nextU64).
 template <typename Derived>
 class RandomOps {
@@ -98,8 +107,12 @@ public:
     /// Uniform f64 in [0, 1): 53 random bits.
     constexpr f64 nextDouble() noexcept { return static_cast<f64>(self().nextU64() >> 11) * 0x1.0p-53; }
 
-    /// Uniform f32 in [minimum, maximum).
-    constexpr f32 rangeFloat(f32 minimum, f32 maximum) noexcept { return minimum + (maximum - minimum) * nextFloat(); }
+    /// Uniform f32 in [minimum, maximum); `minimum` when both are equal.
+    constexpr f32 rangeFloat(f32 minimum, f32 maximum) noexcept {
+        const f32 value = minimum + (maximum - minimum) * nextFloat();
+        // The largest draws round to the excluded bound itself: about one in 14 million for [1, 2).
+        return value >= maximum && minimum < maximum ? floatBelow(maximum) : value;
+    }
 
     /// true with probability 1/2.
     constexpr bool nextBool() noexcept { return (self().nextU32() >> 31) != 0; }

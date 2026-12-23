@@ -11,7 +11,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.3.1</strong></a><br><sub>Distribution des sources</sub></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.5.0</strong></a><br><sub>Distribution des sources</sub></p>
     </td>
   </tr>
 </table>
@@ -23,9 +23,9 @@ types portables, détection CPU/SIMD, conteneurs, identifiants, allocateurs et d
 aux jeux, plugins et outils. Elle a **zéro dépendance C++ tierce obligatoire**, se compile en
 statique par défaut et propose une liaison partagée pour l'état commun du processus.
 
-> **0.3.0** ajoute les chaînes dynamiques, la lecture de texte, les chemins et fichiers,
-> les fils, mutex et horloges. Recompiler les consommateurs lors d'un changement
-> de version mineure 0.x. Consulter les [notes de version et limites de compatibilité](VERSION.fr.md).
+> **0.5.0** modifie la disposition des entrées de `HashMap` et `HashSet`.
+> Recompilez ensemble les modules qui échangent ces conteneurs. Consultez les
+> [notes de version et limites de compatibilité](VERSION.fr.md).
 
 ## Utiliser CySokl
 
@@ -68,7 +68,7 @@ décrit ce contrat.
 Compiler les sources avec CMake 3.24+, un compilateur C++20 et un outil tel que Ninja.
 Python 3 est facultatif pour les scripts d'aide. Windows nécessite les outils C++
 Visual Studio ; Linux utilise GCC ou Clang. Des préréglages existent aussi pour
-AppleClang et le NDK Android. La validation 0.3.1 consignée couvre Windows x64,
+AppleClang et le NDK Android. La validation 0.5.0 consignée couvre Windows x64,
 Linux x64 et Android arm64 (exécutée sur un Meta Quest 3) ; l'exécution macOS et
 Windows ARM64 reste non validée.
 
@@ -85,7 +85,7 @@ Windows. La compilation C++ par défaut ne télécharge rien.
 Depuis le projet consommateur :
 
 ```cmake
-find_package(CySokl 0.3 CONFIG REQUIRED)
+find_package(CySokl 0.5 CONFIG REQUIRED)
 target_link_libraries(MyTarget PRIVATE CySokl::CySokl)
 ```
 

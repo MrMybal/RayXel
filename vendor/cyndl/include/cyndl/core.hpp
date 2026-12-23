@@ -100,6 +100,11 @@ cynnl::NetworkConfig networkConfig(const Config&);
 std::array<float, 19> pack(const Config&, const GBuffer&, const LightCond&);
 Vec3 fresnel(const GBuffer&);
 Pixel compose(const GBuffer&, Lobes, float mirrorThreshold = 0);
+// The pixels that no point of the reduced image can light, as those of a cable or
+// a pole in front of the sky. In increasing order. None at full resolution.
+Vector<uint> thinPixels(Extent, std::span<const GBuffer>, Resolution);
+// low holds one prediction per point of the reduced image, then one for each of
+// the thinPixels.
 Frame reconstruct(Extent, std::span<const GBuffer>, std::span<const Lobes> low, const RenderOptions&);
 
 class CpuNdlSession {

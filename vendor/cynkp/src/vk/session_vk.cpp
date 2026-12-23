@@ -39,6 +39,10 @@ using namespace detail;
 // 1.46 GB for a full 4K frame.
 constexpr uint32_t kCoopMatMaxChunk = 524288u;
 
+// Storage buffers of the kernels that reproject and filter in one dispatch
+constexpr uint32_t kFusedKernelBuffers = 28u;   // kpn_predict_filter.slang
+constexpr uint32_t kCoopVecKernelBuffers = 24u; // kpn_predict_filter_coopvec.slang
+
 constexpr VkBufferUsageFlags kStorageUsage =
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -90,10 +94,12 @@ struct VkNkpSession::Impl {
     bool useArena = false;
 
     FrontKernels front;
-    ComputeKernel kpnAnalytical;
-    ComputeKernel kpnFusedFp16[2];  // [0] primary network, [1] specular network (hidden width specialized)
+    // [0] primary channel, [1] specular channel. Channel and hidden width are specialization constants.
+    // Only the kernels of the resolved backend are created.
+    ComputeKernel kpnAnalytical[2];
+    ComputeKernel kpnFusedFp16[2];
     ComputeKernel kpnFusedDp4a[2];
-    ComputeKernel kpnFusedCoopVec;
+    ComputeKernel kpnFusedCoopVec[2];
     ComputeKernel kpnApplyLogits;
     ComputeKernel atrous;
     ComputeKernel remodulate;
@@ -162,11 +168,6 @@ struct VkNkpSession::Impl {
         return Status::success();
     }
 
-    [[nodiscard]] ComputeKernel& fusedKernel(bool specular, bool dp4a) noexcept {
-        ComputeKernel* set = dp4a ? kpnFusedDp4a : kpnFusedFp16;
-        return (specular && set[1].valid()) ? set[1] : set[0];
-    }
-
     void fillFilterPC(KpnFilterPC& pc, bool isSpecular, bool writeDebugAux,
                       const cynnl::vk::VkNetwork* net) const noexcept {
         pc = KpnFilterPC{};
@@ -195,18 +196,32 @@ struct VkNkpSession::Impl {
         }
     }
 
+    // Only the CoopMat path is split around VkNetwork and keeps the reprojection in a buffer; the
+    // other kernels reproject their own pixel.
+    [[nodiscard]] bool storesReprojection() const noexcept {
+        return resolvedBackend == Backend::NeuralGpuCoopMat;
+    }
+
+    // Inputs and depth/normal outputs of the reprojection of one channel
+    struct ReprojectIo {
+        BufferSlice depth, normalRough, reactive, prevHistColor, prevMoments, prevDepth, prevNormal, camera;
+        BufferSlice outDepth, outNormal;
+        ReprojectPC pc{};
+    };
+
     void recordPredictAndFilterChannel(
         Recorder& rec,
+        const ReprojectIo& rp,
         BufferSlice inputHdr,
         cynnl::vk::GpuBuffer& pyr0C,
         cynnl::vk::GpuBuffer& pyr0S,
         cynnl::vk::GpuBuffer& pyr1S,
         cynnl::vk::GpuBuffer& pyr2S,
-        cynnl::vk::GpuBuffer& reprojBuf,
+        BufferSlice reprojBuf, // CoopMat only
         cynnl::vk::GpuBuffer& outHistColor,
         cynnl::vk::GpuBuffer& outMoments,
-        cynnl::vk::GpuBuffer& outVar,
-        cynnl::vk::GpuBuffer& outATrousScale,
+        BufferSlice outVar,         // modes 2 and 3
+        BufferSlice outATrousScale, // modes 2 and 3
         BufferSlice outDebugAux,
         bool writeDebugAux,
         bool isSpecular,
@@ -216,13 +231,14 @@ struct VkNkpSession::Impl {
         const uint32_t outH = cfg.outputHeight;
         const uint32_t gx = divUp(outW, 8u);
         const uint32_t gy = divUp(outH, 8u);
+        const uint32_t ch = isSpecular ? 1u : 0u;
         const bool useEma = cfg.useEmaWeights;
         const BufferSlice dummy = dummyBuf.slice();
 
         const BufferSlice common[11] = {
             inputHdr, pyr0C.slice(), pyr0S.slice(), pyr1S.slice(), pyr2S.slice(),
-            reprojBuf.slice(), outHistColor.slice(), outMoments.slice(),
-            outVar.slice(), outATrousScale.slice(), outDebugAux
+            reprojBuf, outHistColor.slice(), outMoments.slice(),
+            outVar, outATrousScale, outDebugAux
         };
         auto with17 = [&](BufferSlice b11, BufferSlice b12, BufferSlice b13, BufferSlice b14,
                           BufferSlice b15, BufferSlice b16) {
@@ -232,36 +248,47 @@ struct VkNkpSession::Impl {
                 b11, b12, b13, b14, b15, b16
             };
         };
+        auto fused = [&](BufferSlice b11, BufferSlice b12, BufferSlice b13, BufferSlice b14, BufferSlice b15) {
+            return std::array<BufferSlice, kFusedKernelBuffers>{
+                common[0], common[1], common[2], common[3], common[4], dummy,
+                common[6], common[7], common[8], common[9], common[10],
+                b11, b12, b13, b14, b15, dummy,
+                rp.depth, rp.normalRough, dilatedMvBuf.slice(), rp.reactive, rp.prevHistColor, rp.prevMoments,
+                rp.prevDepth, rp.prevNormal, rp.camera, rp.outDepth, rp.outNormal
+            };
+        };
 
         KpnFilterPC pc{};
         fillFilterPC(pc, isSpecular, writeDebugAux, net);
+        pc.jitterX = rp.pc.jitterX;
+        pc.jitterY = rp.pc.jitterY;
+        pc.hasHistory = rp.pc.hasHistory;
+        pc.hasCamera = rp.pc.hasCamera;
+        pc.hasReactive = rp.pc.hasReactive;
 
         if (resolvedBackend == Backend::Analytical || net == nullptr) {
-            rec.dispatch(kpnAnalytical, with17(dummy, dummy, dummy, dummy, dummy, dummy), pc, gx, gy);
+            rec.dispatch(kpnAnalytical[ch], fused(dummy, dummy, dummy, dummy, dummy), pc, gx, gy);
             return;
         }
 
-        const auto& mcfg = net->config().mlp;
-
         // 1. Zero-copy fused inline VK_NV_cooperative_vector (CyNNL cynnlMlpEvalCoopVecOut)
-        if (resolvedBackend == Backend::NeuralGpuCoopVec && kpnFusedCoopVec.valid()) {
-            const std::array<BufferSlice, 14> bufs = {
-                common[0], common[1], common[2], common[3], common[4], common[5],
+        if (resolvedBackend == Backend::NeuralGpuCoopVec && kpnFusedCoopVec[ch].valid()) {
+            const std::array<BufferSlice, kCoopVecKernelBuffers> bufs = {
+                common[0], common[1], common[2], common[3], common[4], rp.depth,
                 common[6], common[7], common[8], common[9], common[10],
                 net->mlpCoopVecLayerDescsBuffer(),
                 net->mlpCoopVecWeightsBuffer(useEma),
-                net->mlpCoopVecBiasesBuffer(useEma)
+                net->mlpCoopVecBiasesBuffer(useEma),
+                rp.normalRough, dilatedMvBuf.slice(), rp.reactive, rp.prevHistColor, rp.prevMoments,
+                rp.prevDepth, rp.prevNormal, rp.camera, rp.outDepth, rp.outNormal
             };
             KpnCoopVecPC cpc{};
             cpc.inWidth = pc.inWidth; cpc.inHeight = pc.inHeight;
             cpc.outWidth = outW; cpc.outHeight = outH;
             cpc.pyr1Width = pc.pyr1Width; cpc.pyr1Height = pc.pyr1Height;
             cpc.pyr2Width = pc.pyr2Width; cpc.pyr2Height = pc.pyr2Height;
-            cpc.hiddenWidth = mcfg.hiddenWidth;
             cpc.numLayers = pc.numLayers;
             cpc.useOptimalLayout = net->isCoopVecOptimalLayoutActive() ? 1u : 0u;
-            cpc.isPtMode = pc.isPtMode;
-            cpc.isSpecular = pc.isSpecular;
             cpc.writeDebugAux = pc.writeDebugAux;
             cpc.gammaMin = pc.gammaMin;
             cpc.gammaMax = pc.gammaMax;
@@ -269,7 +296,12 @@ struct VkNkpSession::Impl {
             cpc.leakyAlpha = pc.leakyAlpha;
             cpc.softplusBeta = pc.softplusBeta;
             cpc.safeExpMaxLog = pc.safeExpMaxLog;
-            rec.dispatch(kpnFusedCoopVec, bufs, cpc, gx, gy);
+            cpc.jitterX = pc.jitterX;
+            cpc.jitterY = pc.jitterY;
+            cpc.hasHistory = pc.hasHistory;
+            cpc.hasCamera = pc.hasCamera;
+            cpc.hasReactive = pc.hasReactive;
+            rec.dispatch(kpnFusedCoopVec[ch], bufs, cpc, gx, gy);
             return;
         }
 
@@ -301,14 +333,13 @@ struct VkNkpSession::Impl {
         }
 
         // 3. Zero-copy fused inline INT8 DP4a or FP16 (CyNNL fixed hidden width evaluators)
-        const bool dp4a = (resolvedBackend == Backend::NeuralGpuDp4a) && kpnFusedDp4a[0].valid();
-        rec.dispatch(fusedKernel(isSpecular, dp4a),
-                     with17(net->mlpLayerDescsBuffer(),
-                            net->mlpFp16WeightsBuffer(useEma),
-                            net->mlpInt8WeightsBuffer(useEma),
-                            net->mlpInt8ScalesBuffer(useEma),
-                            net->mlpFloatParamsBuffer(useEma),
-                            dummy),
+        const bool dp4a = (resolvedBackend == Backend::NeuralGpuDp4a) && kpnFusedDp4a[ch].valid();
+        rec.dispatch(dp4a ? kpnFusedDp4a[ch] : kpnFusedFp16[ch],
+                     fused(net->mlpLayerDescsBuffer(),
+                           net->mlpFp16WeightsBuffer(useEma),
+                           net->mlpInt8WeightsBuffer(useEma),
+                           net->mlpInt8ScalesBuffer(useEma),
+                           net->mlpFloatParamsBuffer(useEma)),
                      pc, gx, gy);
     }
 
@@ -399,35 +430,44 @@ struct VkNkpSession::Impl {
             dst = std::move(r.value());
             return Status::success();
         };
-        if (auto s = make(kpnAnalytical, shaders::getKpnAnalyticalSpv(), "mainKpnAnalytical", 17u, sizeof(KpnFilterPC)); !s.ok()) return s;
         if (auto s = make(kpnApplyLogits, shaders::getKpnApplyLogitsSpv(), "mainApplyKpnLogits", 17u, sizeof(KpnFilterPC)); !s.ok()) return s;
         if (auto s = make(atrous, shaders::getAtrousStepSpv(), "mainATrousStep", 6u, sizeof(ATrousPC)); !s.ok()) return s;
         if (auto s = make(remodulate, shaders::getRemodulateOutputSpv(), "mainRemodulateAndOutput", 8u, sizeof(RemodPC)); !s.ok()) return s;
 
-        // Fused FP16 / DP4a kernels: hidden width as specialization constant 0, like VkNetwork's own
-        // inference kernels (one evaluator variant per pipeline, registers sized for it).
-        const bool needFused = resolvedBackend == Backend::NeuralGpuFp16 || resolvedBackend == Backend::NeuralGpuDp4a;
-        if (needFused) {
-            const bool dp4a = resolvedBackend == Backend::NeuralGpuDp4a && caps.supportsDp4a;
-            const cynnl::vk::VkNetwork* nets[2] = {&primaryNet, hasSpecularNet ? &specularNet : nullptr};
-            for (uint32_t i = 0u; i < 2u; ++i) {
-                if (nets[i] == nullptr) continue;
-                const uint32_t width = nets[i]->config().mlp.hiddenWidth;
-                if (i == 1u && width == primaryNet.config().mlp.hiddenWidth) continue; // share [0]
-                const std::array<uint32_t, 1> spec = {width};
-                if (auto s = make(kpnFusedFp16[i], shaders::getKpnFusedFp16Spv(), "mainKpnFusedFp16", 17u, sizeof(KpnFilterPC), spec); !s.ok()) return s;
-                if (dp4a) {
-                    if (auto s = make(kpnFusedDp4a[i], shaders::getKpnFusedDp4aSpv(), "mainKpnFusedDp4a", 17u, sizeof(KpnFilterPC), spec); !s.ok()) return s;
+        // Kernels that reproject and filter in one dispatch: hidden width as specialization constant 0,
+        // like VkNetwork's own inference kernels (one evaluator variant per pipeline, registers sized
+        // for it), channel as constant 1.
+        const bool isPtMode = modeHasSeparateSpecular(cfg.mode);
+        const cynnl::vk::VkNetwork* nets[2] = {hasPrimaryNet ? &primaryNet : nullptr, hasSpecularNet ? &specularNet : nullptr};
+        for (uint32_t ch = 0u; ch < (isPtMode ? 2u : 1u); ++ch) {
+            const uint32_t channel = !isPtMode ? CYNKP_CHANNEL_UPSCALE : (ch == 0u ? CYNKP_CHANNEL_DIFFUSE : CYNKP_CHANNEL_SPECULAR);
+            const std::array<uint32_t, 2> spec = {nets[ch] != nullptr ? nets[ch]->config().mlp.hiddenWidth : 0u, channel};
+            Status st = Status::success();
+            switch (resolvedBackend) {
+            case Backend::Analytical:
+                st = make(kpnAnalytical[ch], shaders::getKpnAnalyticalSpv(), "mainKpnAnalytical", kFusedKernelBuffers, sizeof(KpnFilterPC), spec);
+                break;
+            case Backend::NeuralGpuDp4a:
+                if (caps.supportsDp4a) {
+                    st = make(kpnFusedDp4a[ch], shaders::getKpnFusedDp4aSpv(), "mainKpnFusedDp4a", kFusedKernelBuffers, sizeof(KpnFilterPC), spec);
+                    break;
                 }
+                [[fallthrough]];
+            case Backend::NeuralGpuFp16:
+                st = make(kpnFusedFp16[ch], shaders::getKpnFusedFp16Spv(), "mainKpnFusedFp16", kFusedKernelBuffers, sizeof(KpnFilterPC), spec);
+                break;
+            case Backend::NeuralGpuCoopVec:
+                st = make(kpnFusedCoopVec[ch], shaders::getKpnFusedCoopvecSpv(), "mainKpnFusedCoopVec", kCoopVecKernelBuffers, sizeof(KpnCoopVecPC), spec);
+                break;
+            default: // CoopMat: split around VkNetwork
+                break;
             }
-        }
-        if (resolvedBackend == Backend::NeuralGpuCoopVec && caps.supportsCoopVec) {
-            if (auto s = make(kpnFusedCoopVec, shaders::getKpnFusedCoopvecSpv(), "mainKpnFusedCoopVec", 14u, sizeof(KpnCoopVecPC)); !s.ok()) return s;
+            if (!st.ok()) return st;
         }
 
-        const ComputeKernel* all[] = {&kpnAnalytical, &kpnApplyLogits, &atrous, &remodulate,
+        const ComputeKernel* all[] = {&kpnAnalytical[0], &kpnAnalytical[1], &kpnApplyLogits, &atrous, &remodulate,
                                       &kpnFusedFp16[0], &kpnFusedFp16[1], &kpnFusedDp4a[0], &kpnFusedDp4a[1],
-                                      &kpnFusedCoopVec};
+                                      &kpnFusedCoopVec[0], &kpnFusedCoopVec[1]};
         useArena = !front.allUsePushDescriptors();
         for (const ComputeKernel* k : all) {
             if (k->valid() && !k->usesPushDescriptors()) useArena = true;
@@ -435,7 +475,7 @@ struct VkNkpSession::Impl {
         if (useArena) {
             cynnl::vk::DescriptorArenaDesc ad{};
             ad.frameSlots = std::max(1u, cfg.maxFramesInFlight > 0u ? cfg.maxFramesInFlight : 3u);
-            ad.maxBuffersPerSet = 17u;
+            ad.maxBuffersPerSet = kFusedKernelBuffers;
             auto aRes = cynnl::vk::DescriptorArena::create(ctx, ad);
             if (!aRes.ok()) return aRes.status();
             arena = std::move(aRes.value());
@@ -449,24 +489,23 @@ struct VkNkpSession::Impl {
         const size_t nPyr1 = static_cast<size_t>(dims.pyr1W) * dims.pyr1H;
         const size_t nPyr2 = static_cast<size_t>(dims.pyr2W) * dims.pyr2H;
         const bool isPtMode = modeHasSeparateSpecular(cfg.mode);
+        const bool useATrous = isPtMode && cfg.enableATrous;
+        // The A-Trous images double as scratch of the pyramid (input resolution), which needs them in
+        // every mode.
+        const size_t nScratch = useATrous ? std::max(nIn, nOut) : nIn;
 
         struct Req { cynnl::vk::GpuBuffer* buf; size_t bytes; };
         std::vector<Req> reqs = {
-            // Large enough for every optional output it stands in for (remodulate writes the
-            // denoised diffuse/specular outputs even when the host does not bind them).
-            {&dummyBuf, std::max<size_t>(256u, nOut * sizeof(Vec4))},
+            // Bound in place of the missing optional buffers, never read nor written: every access is
+            // behind a flag of the kernel.
+            {&dummyBuf, 256u},
             {&dilatedMvBuf, nIn * sizeof(Vec2)},
             {&closestDepthBuf, nIn * sizeof(float)},
             {&pyr0CenterPrim, nIn * sizeof(Vec4)},
             {&pyr0StatsPrim, nIn * sizeof(Vec4)},
             {&pyr1StatsPrim, nPyr1 * sizeof(Vec4)},
             {&pyr2StatsPrim, nPyr2 * sizeof(Vec4)},
-            {&reprojPrimBuf, nOut * sizeof(GpuReprojPixelLayout)},
-            {&variancePrimBuf, nOut * sizeof(float)},
-            {&atrousScalePrimBuf, nOut * sizeof(float)},
-            {&atrousPingBuf, std::max(nIn, nOut) * sizeof(Vec4)},
-            {&atrousPongBuf, nOut * sizeof(Vec4)},
-            {&atrousOutPrimBuf, nOut * sizeof(Vec4)},
+            {&atrousPingBuf, nScratch * sizeof(Vec4)},
         };
         for (int i = 0; i < 2; ++i) {
             reqs.push_back({&histColorPrim[i], nOut * sizeof(Vec4)});
@@ -479,15 +518,23 @@ struct VkNkpSession::Impl {
             reqs.push_back({&pyr0StatsSpec, nIn * sizeof(Vec4)});
             reqs.push_back({&pyr1StatsSpec, nPyr1 * sizeof(Vec4)});
             reqs.push_back({&pyr2StatsSpec, nPyr2 * sizeof(Vec4)});
-            reqs.push_back({&reprojSpecBuf, nOut * sizeof(GpuReprojPixelLayout)});
+            reqs.push_back({&variancePrimBuf, nOut * sizeof(float)});
+            reqs.push_back({&atrousScalePrimBuf, nOut * sizeof(float)});
             reqs.push_back({&varianceSpecBuf, nOut * sizeof(float)});
             reqs.push_back({&atrousScaleSpecBuf, nOut * sizeof(float)});
-            // Also the specular pyramid scratch (free until A-Trous): >= the input size.
-            reqs.push_back({&atrousOutSpecBuf, std::max(nIn, nOut) * sizeof(Vec4)});
+            reqs.push_back({&atrousOutSpecBuf, nScratch * sizeof(Vec4)});
             for (int i = 0; i < 2; ++i) {
                 reqs.push_back({&histColorSpec[i], nOut * sizeof(Vec4)});
                 reqs.push_back({&histMomentsSpec[i], nOut * sizeof(Vec2)});
             }
+        }
+        if (useATrous) {
+            reqs.push_back({&atrousPongBuf, nOut * sizeof(Vec4)});
+            reqs.push_back({&atrousOutPrimBuf, nOut * sizeof(Vec4)});
+        }
+        if (storesReprojection()) {
+            reqs.push_back({&reprojPrimBuf, nOut * sizeof(GpuReprojPixelLayout)});
+            if (isPtMode) reqs.push_back({&reprojSpecBuf, nOut * sizeof(GpuReprojPixelLayout)});
         }
         if (resolvedBackend == Backend::NeuralGpuCoopMat) {
             const size_t chunk = static_cast<size_t>(coopMatChunkRows) * cfg.outputWidth;
@@ -655,6 +702,13 @@ Status VkNkpSession::recordFrame(VkCommandBuffer cmd,
         return s.valid() ? s : d.dummyBuf.slice();
     };
 
+    // The specular pyramid writes atrousOutSpecBuf (scratch), which the last pass of the previous frame
+    // reads: that frame may still run, recorded just before or in an earlier submission to the queue.
+    // The other buffers kept between frames are only written after a later barrier.
+    if (isPtMode && d.cfg.enableATrous) {
+        rec.barrier();
+    }
+
     // 1. DilateMotionVectors
     ts(0);
     rec.dispatch(d.front.dilateMv,
@@ -684,61 +738,72 @@ Status VkNkpSession::recordFrame(VkCommandBuffer cmd,
     rec.barrier();
     ts(3);
 
-    // 3. TemporalReproject (Primary + Specular if PT mode)
+    // 3. TemporalReproject (Primary + Specular if PT mode). A separate pass on the CoopMat path only:
+    //    the kernels of step 4 do it themselves on the others, without a buffer in between.
     ts(4);
-    {
-        ReprojectPC pc{};
-        pc.inWidth = inW; pc.inHeight = inH;
-        pc.outWidth = outW; pc.outHeight = outH;
-        pc.pyr1Width = d.dims.pyr1W; pc.pyr1Height = d.dims.pyr1H;
-        pc.jitterX = uniforms.jitterPixels.x;
-        pc.jitterY = uniforms.jitterPixels.y;
-        pc.hasHistory = d.hasHistory ? 1u : 0u;
-        pc.isPtMode = isPtMode ? 1u : 0u;
-        pc.isSpecular = 0u;
-        pc.hasCamera = (uniforms.hasCameraMatrices && bindings.cameraParamsBuf.valid()) ? 1u : 0u;
-        pc.hasReactive = (uniforms.hasReactiveMask && bindings.reactiveMaskIn.valid()) ? 1u : 0u;
-        rec.dispatch(d.front.reproject,
-                     std::array<BufferSlice, 14>{
-                         bindings.primaryHdrIn, bindings.depthIn, bindings.normalRoughIn,
-                         d.dilatedMvBuf.slice(), sliceOrDummy(bindings.reactiveMaskIn),
-                         d.pyr1StatsPrim.slice(), d.histColorPrim[prevIdx].slice(),
-                         d.histMomentsPrim[prevIdx].slice(), d.depthOutBuf[prevIdx].slice(),
-                         d.normalOutBuf[prevIdx].slice(), sliceOrDummy(bindings.cameraParamsBuf),
-                         d.reprojPrimBuf.slice(), d.depthOutBuf[curIdx].slice(), d.normalOutBuf[curIdx].slice()},
-                     pc, divUp(outW, 8u), divUp(outH, 8u));
-        if (isPtMode) {
-            pc.isSpecular = 1u;
-            pc.hasReactive = 0u;
+    Impl::ReprojectIo prim{};
+    prim.depth         = bindings.depthIn;
+    prim.normalRough   = bindings.normalRoughIn;
+    prim.reactive      = sliceOrDummy(bindings.reactiveMaskIn);
+    prim.prevHistColor = d.histColorPrim[prevIdx].slice();
+    prim.prevMoments   = d.histMomentsPrim[prevIdx].slice();
+    prim.prevDepth     = d.depthOutBuf[prevIdx].slice();
+    prim.prevNormal    = d.normalOutBuf[prevIdx].slice();
+    prim.camera        = sliceOrDummy(bindings.cameraParamsBuf);
+    prim.outDepth      = d.depthOutBuf[curIdx].slice();
+    prim.outNormal     = d.normalOutBuf[curIdx].slice();
+    prim.pc.inWidth = inW; prim.pc.inHeight = inH;
+    prim.pc.outWidth = outW; prim.pc.outHeight = outH;
+    prim.pc.pyr1Width = d.dims.pyr1W; prim.pc.pyr1Height = d.dims.pyr1H;
+    prim.pc.jitterX = uniforms.jitterPixels.x;
+    prim.pc.jitterY = uniforms.jitterPixels.y;
+    prim.pc.hasHistory = d.hasHistory ? 1u : 0u;
+    prim.pc.isPtMode = isPtMode ? 1u : 0u;
+    prim.pc.isSpecular = 0u;
+    prim.pc.hasCamera = (uniforms.hasCameraMatrices && bindings.cameraParamsBuf.valid()) ? 1u : 0u;
+    prim.pc.hasReactive = (uniforms.hasReactiveMask && bindings.reactiveMaskIn.valid()) ? 1u : 0u;
+    // The specular channel only differs by its history. Its kernels do not write the depth and the
+    // normal, which the primary channel stores.
+    Impl::ReprojectIo spec = prim;
+    if (isPtMode) {
+        spec.prevHistColor = d.histColorSpec[prevIdx].slice();
+        spec.prevMoments   = d.histMomentsSpec[prevIdx].slice();
+        spec.pc.isSpecular = 1u;
+        spec.pc.hasReactive = 0u;
+    }
+    if (d.storesReprojection()) {
+        auto reproject = [&](const Impl::ReprojectIo& r, BufferSlice input, BufferSlice pyr1, BufferSlice out) {
             rec.dispatch(d.front.reproject,
                          std::array<BufferSlice, 14>{
-                             bindings.specularDemodIn, bindings.depthIn, bindings.normalRoughIn,
-                             d.dilatedMvBuf.slice(), sliceOrDummy(bindings.reactiveMaskIn),
-                             d.pyr1StatsSpec.slice(), d.histColorSpec[prevIdx].slice(),
-                             d.histMomentsSpec[prevIdx].slice(), d.depthOutBuf[prevIdx].slice(),
-                             d.normalOutBuf[prevIdx].slice(), sliceOrDummy(bindings.cameraParamsBuf),
-                             d.reprojSpecBuf.slice(), d.depthOutBuf[curIdx].slice(), d.normalOutBuf[curIdx].slice()},
-                         pc, divUp(outW, 8u), divUp(outH, 8u));
+                             input, r.depth, r.normalRough, d.dilatedMvBuf.slice(), r.reactive, pyr1,
+                             r.prevHistColor, r.prevMoments, r.prevDepth, r.prevNormal, r.camera,
+                             out, r.outDepth, r.outNormal},
+                         r.pc, divUp(outW, 8u), divUp(outH, 8u));
+        };
+        reproject(prim, bindings.primaryHdrIn, d.pyr1StatsPrim.slice(), d.reprojPrimBuf.slice());
+        if (isPtMode) {
+            reproject(spec, bindings.specularDemodIn, d.pyr1StatsSpec.slice(), d.reprojSpecBuf.slice());
         }
+        rec.barrier();
     }
-    rec.barrier();
     ts(5);
 
-    // 4. PredictAndFilterKpn (Fused Inline CoopVec / DP4a / FP16, CoopMat, or Analytical)
+    // 4. [Reproject +] PredictAndFilterKpn (Fused Inline CoopVec / DP4a / FP16, CoopMat, or Analytical)
     ts(6);
     const bool writeDebug = bindings.debugAuxOut.valid();
     d.recordPredictAndFilterChannel(
-        rec, bindings.primaryHdrIn,
+        rec, prim, bindings.primaryHdrIn,
         d.pyr0CenterPrim, d.pyr0StatsPrim, d.pyr1StatsPrim, d.pyr2StatsPrim,
-        d.reprojPrimBuf, d.histColorPrim[curIdx], d.histMomentsPrim[curIdx],
-        d.variancePrimBuf, d.atrousScalePrimBuf, sliceOrDummy(bindings.debugAuxOut),
+        d.reprojPrimBuf.slice(), d.histColorPrim[curIdx], d.histMomentsPrim[curIdx],
+        sliceOrDummy(d.variancePrimBuf.slice()), sliceOrDummy(d.atrousScalePrimBuf.slice()),
+        sliceOrDummy(bindings.debugAuxOut),
         writeDebug, false, d.hasPrimaryNet ? &d.primaryNet : nullptr);
     if (isPtMode) {
         d.recordPredictAndFilterChannel(
-            rec, bindings.specularDemodIn,
+            rec, spec, bindings.specularDemodIn,
             d.pyr0CenterSpec, d.pyr0StatsSpec, d.pyr1StatsSpec, d.pyr2StatsSpec,
-            d.reprojSpecBuf, d.histColorSpec[curIdx], d.histMomentsSpec[curIdx],
-            d.varianceSpecBuf, d.atrousScaleSpecBuf, d.dummyBuf.slice(),
+            d.reprojSpecBuf.slice(), d.histColorSpec[curIdx], d.histMomentsSpec[curIdx],
+            d.varianceSpecBuf.slice(), d.atrousScaleSpecBuf.slice(), d.dummyBuf.slice(),
             false, true, d.hasSpecularNet ? &d.specularNet : nullptr);
     }
     rec.barrier();
@@ -869,9 +934,12 @@ Status VkNkpSession::runFrameSync(VkQueue queue,
         if (!subRes.ok()) { d.sync.reset(); return subRes.status(); }
         s.submit = std::move(subRes.value());
 
-        const VkDeviceSize upBytes = nIn * (2u * sizeof(Vec4) + sizeof(float) + sizeof(Vec4) + sizeof(Vec2) + sizeof(float)) +
-                                     nOut * 3u * sizeof(Vec4) + sizeof(GpuCameraParams);
-        const VkDeviceSize downBytes = nOut * 4u * sizeof(Vec4);
+        // Mode 1 has no specular input, albedo nor denoised outputs
+        const size_t nInPt = isPtMode ? nIn : 0u;
+        const size_t nOutPt = isPtMode ? nOut : 0u;
+        const VkDeviceSize upBytes = nIn * (2u * sizeof(Vec4) + sizeof(Vec2) + 2u * sizeof(float)) + nInPt * sizeof(Vec4) +
+                                     nOutPt * 3u * sizeof(Vec4) + sizeof(GpuCameraParams);
+        const VkDeviceSize downBytes = (nOut + nOutPt) * 2u * sizeof(Vec4);
         cynnl::vk::StagingRingDesc rd{};
         rd.capacity = upBytes + downBytes + 64u * 1024u; // + alignment slack of the 16 allocations
         rd.preferredMemory = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -881,13 +949,13 @@ Status VkNkpSession::runFrameSync(VkQueue queue,
 
         struct Req { cynnl::vk::GpuBuffer* buf; size_t bytes; };
         const Req reqs[] = {
-            {&s.primIn, nIn * sizeof(Vec4)}, {&s.specIn, nIn * sizeof(Vec4)},
+            {&s.primIn, nIn * sizeof(Vec4)}, {&s.specIn, nInPt * sizeof(Vec4)},
             {&s.depthIn, nIn * sizeof(float)}, {&s.normIn, nIn * sizeof(Vec4)},
             {&s.mvIn, nIn * sizeof(Vec2)}, {&s.reactIn, nIn * sizeof(float)},
-            {&s.diffAlbOut, nOut * sizeof(Vec4)}, {&s.specAlbOut, nOut * sizeof(Vec4)},
-            {&s.emisOut, nOut * sizeof(Vec4)}, {&s.camBuf, sizeof(GpuCameraParams)},
+            {&s.diffAlbOut, nOutPt * sizeof(Vec4)}, {&s.specAlbOut, nOutPt * sizeof(Vec4)},
+            {&s.emisOut, nOutPt * sizeof(Vec4)}, {&s.camBuf, sizeof(GpuCameraParams)},
             {&s.colorOut, nOut * sizeof(Vec4)}, {&s.debugOut, nOut * sizeof(Vec4)},
-            {&s.diffOut, nOut * sizeof(Vec4)}, {&s.specOut, nOut * sizeof(Vec4)},
+            {&s.diffOut, nOutPt * sizeof(Vec4)}, {&s.specOut, nOutPt * sizeof(Vec4)},
         };
         for (const Req& r : reqs) {
             auto b = cynnl::vk::GpuBuffer::createSuballocated(d.ctx, d.allocator, std::max<VkDeviceSize>(r.bytes, 256u),

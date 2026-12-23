@@ -12,7 +12,10 @@ namespace cynkp {
 
 namespace {
 
-inline float computeDisocclusion(float curDepth, Vec3 curNormal,
+// `expectedDepth` is the depth that the surface had in the previous frame if it did not move in the
+// world. The stored depth must match it, or match the current depth: the second case is a surface that
+// moves with the camera (cockpit, held item), or a caller without camera matrices.
+inline float computeDisocclusion(float curDepth, float expectedDepth, Vec3 curNormal,
                                  float prevDepth, Vec3 prevNormal,
                                  bool inBounds, float& outDepthDisocc, float& outNormDisocc) noexcept {
     if (!inBounds) {
@@ -20,7 +23,8 @@ inline float computeDisocclusion(float curDepth, Vec3 curNormal,
         outNormDisocc = 1.0f;
         return 1.0f;
     }
-    const float relDepth = std::fabs(curDepth - prevDepth) / (0.05f * std::max(curDepth, 0.1f) + 0.02f);
+    const float depthDiff = std::min(std::fabs(curDepth - prevDepth), std::fabs(expectedDepth - prevDepth));
+    const float relDepth = depthDiff / (0.05f * std::max(curDepth, 0.1f) + 0.02f);
     const float ndot = std::clamp(dot(normalize(curNormal), normalize(prevNormal)), 0.0f, 1.0f);
     outDepthDisocc = std::clamp(relDepth, 0.0f, 4.0f);
     outNormDisocc = 1.0f - ndot;
@@ -239,12 +243,13 @@ Result<CpuNkpSession> CpuNkpSession::create(const CpuSessionConfig& cfg, const N
     const size_t nOut = static_cast<size_t>(cfg.outputWidth) * cfg.outputHeight;
     sess.histPrimary_.colorKaris.assign(nOut, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
     sess.histPrimary_.moments.assign(nOut, Vec2{0.0f, 0.0f});
-    sess.histSpecular_.colorKaris.assign(nOut, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
-    sess.histSpecular_.moments.assign(nOut, Vec2{0.0f, 0.0f});
+    const size_t nSpec = modeHasSeparateSpecular(cfg.mode) ? nOut : 0u;
+    sess.histSpecular_.colorKaris.assign(nSpec, Vec4{0.0f, 0.0f, 0.0f, 0.0f});
+    sess.histSpecular_.moments.assign(nSpec, Vec2{0.0f, 0.0f});
     sess.prevDepthOut_.assign(nOut, 100.0f);
     sess.prevNormalOut_.assign(nOut, Vec4{0.0f, 0.0f, 1.0f, 0.5f});
     sess.prevGtPrimaryKaris_.assign(nOut, Vec4{0.0f, 0.0f, 0.0f, 1.0f});
-    sess.prevGtSpecularKaris_.assign(nOut, Vec4{0.0f, 0.0f, 0.0f, 1.0f});
+    sess.prevGtSpecularKaris_.assign(nSpec, Vec4{0.0f, 0.0f, 0.0f, 1.0f});
     sess.hasHistory_ = false;
     return sess;
 }
@@ -316,10 +321,20 @@ void CpuNkpSession::computeGeometry(const FrameInputs& in) {
     const size_t nIn = static_cast<size_t>(inW) * inH;
     const size_t nOut = static_cast<size_t>(outW) * outH;
 
+    // An invalid G-buffer value must not reach the history (see FrameInputs)
+    depthIn_.resize(nIn);
+    normalRoughIn_.resize(nIn);
+    cynnl::parallelFor(static_cast<uint32_t>(nIn), [&](uint32_t b, uint32_t e, uint32_t) {
+        for (uint32_t i = b; i < e; ++i) {
+            depthIn_[i] = sanitizeDepth(in.depth[i]);
+            normalRoughIn_[i] = sanitizeNormalRough(in.normalRough[i]);
+        }
+    }, 4096u);
+
     // Closest-depth 3x3 motion vector dilation
     dilatedMv_.resize(nIn);
     closestDepth_.resize(nIn);
-    dilateMotionVectors(in.depth, in.motionVectors, inW, inH, dilatedMv_, closestDepth_);
+    dilateMotionVectors(depthIn_, in.motionVectors, inW, inH, dilatedMv_, closestDepth_);
 
     geom_.resize(nOut);
     curDepthOut_.resize(nOut);
@@ -351,28 +366,28 @@ void CpuNkpSession::computeGeometry(const FrameInputs& in) {
                     std::clamp(srcYf - static_cast<float>(iy) + 0.5f, 0.0f, 1.0f)
                 };
 
-                g.depth = in.depth[iIdx];
-                const Vec4 curNR = in.normalRough[iIdx];
+                g.depth = depthIn_[iIdx];
+                const Vec4 curNR = normalRoughIn_[iIdx];
                 g.normal = normalize(curNR.xyz());
                 g.roughness = curNR.w;
 
                 // Spatial depth & normal gradients at input resolution
                 const int32_t ixm = std::max(0, ix - 1), ixp = std::min(iw - 1, ix + 1);
                 const int32_t iym = std::max(0, iy - 1), iyp = std::min(ih - 1, iy + 1);
-                g.depthGrad = std::fabs(in.depth[static_cast<size_t>(iy) * inW + ixp] - in.depth[static_cast<size_t>(iy) * inW + ixm]) +
-                              std::fabs(in.depth[static_cast<size_t>(iyp) * inW + ix] - in.depth[static_cast<size_t>(iym) * inW + ix]);
+                g.depthGrad = std::fabs(depthIn_[static_cast<size_t>(iy) * inW + ixp] - depthIn_[static_cast<size_t>(iy) * inW + ixm]) +
+                              std::fabs(depthIn_[static_cast<size_t>(iyp) * inW + ix] - depthIn_[static_cast<size_t>(iym) * inW + ix]);
                 const Vec3 nAvg = normalize(
-                    in.normalRough[static_cast<size_t>(iy) * inW + ixm].xyz() +
-                    in.normalRough[static_cast<size_t>(iy) * inW + ixp].xyz() +
-                    in.normalRough[static_cast<size_t>(iym) * inW + ix].xyz() +
-                    in.normalRough[static_cast<size_t>(iyp) * inW + ix].xyz());
+                    normalRoughIn_[static_cast<size_t>(iy) * inW + ixm].xyz() +
+                    normalRoughIn_[static_cast<size_t>(iy) * inW + ixp].xyz() +
+                    normalRoughIn_[static_cast<size_t>(iym) * inW + ix].xyz() +
+                    normalRoughIn_[static_cast<size_t>(iyp) * inW + ix].xyz());
                 g.normalSpatialGrad = 1.0f - std::clamp(dot(g.normal, nAvg), 0.0f, 1.0f);
 
                 g.surfMv = dilatedMv_[iIdx];
                 g.surfMvPx = std::sqrt(
                     (g.surfMv.x * static_cast<float>(outW)) * (g.surfMv.x * static_cast<float>(outW)) +
                     (g.surfMv.y * static_cast<float>(outH)) * (g.surfMv.y * static_cast<float>(outH)));
-                g.reactive = in.reactiveMask.empty() ? 0.0f : in.reactiveMask[iIdx];
+                g.reactive = in.reactiveMask.empty() ? 0.0f : sanitizeReactive(in.reactiveMask[iIdx]);
 
                 curDepthOut_[oIdx] = g.depth;
                 curNormalRoughOut_[oIdx] = Vec4{g.normal, g.roughness};
@@ -428,7 +443,7 @@ void CpuNkpSession::reprojectChannel(const FrameInputs& in, bool isSpecular, boo
                 const size_t iIdx = g.iIdx;
 
                 // Surface MV (Mode 1 & diffuse) or virtual specular hit-distance MV
-                const float hitDist = isSpecular ? in.specularDemod[iIdx].w : 0.0f;
+                const float hitDist = isSpecular ? sanitizeHitDistance(in.specularDemod[iIdx].w) : 0.0f;
                 Vec2 mv = g.surfMv;
                 float mvPx = g.surfMvPx;
                 if (isSpecular) {
@@ -458,22 +473,33 @@ void CpuNkpSession::reprojectChannel(const FrameInputs& in, bool isSpecular, boo
                     prevGtRgb = curGt;
                 }
 
+                bool histOk = inBounds;
                 if (inBounds) {
                     const float pz = sampleBilinearScalar(prevDepthOut_, outW, outH, prevUv);
                     const Vec3 pn = sampleBilinearRgb(prevNormalOut_, outW, outH, prevUv);
-                    disocc = computeDisocclusion(g.depth, g.normal, pz, pn, true, depthDisocc, normDisocc);
+                    const float expectedZ = in.hasCameraMatrices
+                        ? expectedPrevDepth(g.uv, g.depth, in.camera, in.prevCamera) : g.depth;
+                    disocc = computeDisocclusion(g.depth, expectedZ, g.normal, pz, pn, true, depthDisocc, normDisocc);
 
-                    histRgb = maxVec(sampleCatmullRom5Tap(hist.colorKaris, outW, outH, prevUv), Vec3{0.0f});
+                    const Vec3 rawHist = sampleCatmullRom5Tap(hist.colorKaris, outW, outH, prevUv);
                     if (withGt) {
                         prevGtRgb = maxVec(sampleBilinearRgb(prevGt, outW, outH, prevUv), Vec3{0.0f});
                     }
                     const uint32_t px = std::min(outW - 1u, static_cast<uint32_t>(std::clamp(prevUv.x * outW, 0.0f, static_cast<float>(outW - 1u))));
                     const uint32_t py = std::min(outH - 1u, static_cast<uint32_t>(std::clamp(prevUv.y * outH, 0.0f, static_cast<float>(outH - 1u))));
                     const size_t pIdx = static_cast<size_t>(py) * outW + px;
-                    hLen = hist.colorKaris[pIdx].w * (1.0f - disocc);
-                    prevMom = hist.moments[pIdx];
+                    // The inputs are sanitized, a network is not: a history that is not finite is
+                    // dropped like a disocclusion, instead of being kept and spread.
+                    histOk = isFinite(rawHist) && isFinite(hist.moments[pIdx]);
+                    if (histOk) {
+                        histRgb = maxVec(rawHist, Vec3{0.0f});
+                        hLen = hist.colorKaris[pIdx].w * (1.0f - disocc);
+                        prevMom = hist.moments[pIdx];
+                    } else {
+                        disocc = 1.0f;
+                    }
                 }
-                const float histValid = inBounds ? std::clamp(1.0f - disocc, 0.0f, 1.0f) : 0.0f;
+                const float histValid = histOk ? std::clamp(1.0f - disocc, 0.0f, 1.0f) : 0.0f;
 
                 disoccOut[oIdx] = disocc;
                 out.histLen[oIdx] = hLen;
@@ -485,7 +511,7 @@ void CpuNkpSession::reprojectChannel(const FrameInputs& in, bool isSpecular, boo
                 }
 
                 gatherNeighborhoodAndContext(
-                    karis, in.depth, in.normalRough, pyr,
+                    karis, depthIn_, normalRoughIn_, pyr,
                     inW, inH, static_cast<int32_t>(g.ix), static_cast<int32_t>(g.iy),
                     g.depth, g.normal, g.roughness,
                     histRgb, histValid, cfg_.hyperParams.useWideBlend,

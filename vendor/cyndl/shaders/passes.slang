@@ -19,6 +19,22 @@ uint anchor(uint i){
     uint w=lowWidth(),s=pc.scale;
     return min(pc.height-1,i/w*s+s/2)*pc.width+min(pc.width-1,i%w*s+s/2);
 }
+#if defined(PASS_PackGbufferInputs) || defined(PASS_BilateralUpsampleAndCompose)
+[[vk::binding(0)]] StructuredBuffer<GBuffer> surfaces;
+uint lowCount(){return lowWidth()*((pc.height+pc.scale-1)/pc.scale);}
+// The j-th of the four low-resolution points around pixel i, and its weight.
+float2 around(uint i,uint j,GBuffer g,out uint k){
+    float2 xy=(float2(i%pc.width,i/pc.width)-float(pc.scale/2))/float(pc.scale);
+    int2 uv=int2(floor(xy))+int2(j&1,j>>1);
+    float2 area=1.f-abs(xy-float2(uv));
+    int2 pos=clamp(uv,int2(0),int2(lowWidth(),(pc.height+pc.scale-1)/pc.scale)-1);
+    k=uint(pos.y)*lowWidth()+uint(pos.x);
+    GBuffer h=(GBuffer)0;
+    uint a=anchor(k);
+    h.depth=surfaces[a].depth;h.normal=surfaces[a].normal;h.roughness=surfaces[a].roughness;
+    return bilateralWeights(g,h,area.x*area.y).xy;
+}
+#endif
 #if defined(PASS_PackGbufferInputs) || defined(PASS_PrepareOnlineTrainSamples)
 [[vk::binding(1)]] RWStructuredBuffer<float> inputs;
 void packInputs(uint i,GBuffer g,LightCond light){
@@ -36,10 +52,31 @@ void packInputs(uint i,GBuffer g,LightCond light){
     }
 }
 #if defined(PASS_PackGbufferInputs)
-[[vk::binding(0)]] StructuredBuffer<GBuffer> surfaces;
+// Until the composition writes it, the image holds for each thin pixel the place
+// of its own prediction, after those of the low-resolution points.
+[[vk::binding(2)]] RWStructuredBuffer<uint4> hdr;
+// The number of predictions, then the groups of an indirect dispatch over them.
+[[vk::binding(3)]] RWStructuredBuffer<uint> live;
 [numthreads(128,1,1)]
 void PackGbufferInputs(uint i:SV_DispatchThreadID){
-    if(i<pc.count)packInputs(i,surfaces[anchor(i)],pc.light);
+    if(i>=pc.count)return;
+    if(i<lowCount())packInputs(i,surfaces[anchor(i)],pc.light);
+    if(pc.scale==1)return;
+    GBuffer g=(GBuffer)0;
+    g.depth=surfaces[i].depth;
+    if(g.depth<=0)return;
+    g.normal=surfaces[i].normal;g.roughness=surfaces[i].roughness;
+    float sum=0;
+    [unroll] for(uint j=0;j<4;++j){uint k;sum+=around(i,j,g,k).x;}
+    if(!unanchored(sum))return;
+    uint slot,values,stride;
+    InterlockedAdd(live[0],1u,slot);
+    inputs.GetDimensions(values,stride);
+    if(slot<values/pc.dim){
+        InterlockedMax(live[1],slot/128u+1u);
+        packInputs(slot,surfaces[i],pc.light);
+    }else slot=0xffffffffu;
+    hdr[i]=uint4(0,0,0,slot);
 }
 #else
 [[vk::binding(0)]] StructuredBuffer<Sample> samples;
@@ -53,9 +90,8 @@ void PrepareOnlineTrainSamples(uint i:SV_DispatchThreadID){
 }
 #endif
 #elif defined(PASS_BilateralUpsampleAndCompose)
-[[vk::binding(0)]] StructuredBuffer<GBuffer> surfaces;
 [[vk::binding(1)]] StructuredBuffer<Lobes> low;
-[[vk::binding(2)]] RWStructuredBuffer<Pixel> hdr;
+[[vk::binding(2)]] RWStructuredBuffer<uint4> hdr;
 [[vk::binding(3)]] RWStructuredBuffer<Lobes> splitOut;
 [[vk::binding(4)]] StructuredBuffer<SunMask> masks;
 [numthreads(128,1,1)]
@@ -66,27 +102,29 @@ void BilateralUpsampleAndCompose(uint i:SV_DispatchThreadID){
     if(g.depth>0){
         if(pc.scale==1)b=low[i];
         else{
-            float2 xy=(float2(i%pc.width,i/pc.width)-float(pc.scale/2))/float(pc.scale);
-            int2 corner=int2(floor(xy));
-            int2 limit=int2(lowWidth(),(pc.height+pc.scale-1)/pc.scale)-1;
             float2 sums=0;
             [unroll] for(uint j=0;j<4;++j){
-                int2 uv=corner+int2(j&1,j>>1);
-                float2 area=1.f-abs(xy-float2(uv));
-                int2 pos=clamp(uv,int2(0),limit);
-                uint k=uint(pos.y)*lowWidth()+uint(pos.x);
-                float2 w=bilateralWeights(g,surfaces[anchor(k)],area.x*area.y).xy;
+                uint k;
+                float2 w=around(i,j,g,k);
                 b.diffuseIncident+=low[k].diffuseIncident*w.x;
                 b.specularRadiance+=low[k].specularRadiance*w.y;
                 sums+=w;
             }
-            b.diffuseIncident/=max(sums.x,1e-12f);
-            b.specularRadiance/=max(sums.y,1e-12f);
+            if(unanchored(sums.x)){
+                // Black only if the thin pixels exceed the inference capacity.
+                uint slot=hdr[i].w;
+                b=(Lobes)0;
+                if(slot!=0xffffffffu)b=low[slot];
+            }else{
+                b.diffuseIncident/=max(sums.x,1e-12f);
+                b.specularRadiance/=max(sums.y,1e-12f);
+            }
         }
         if(pc.mask!=0)b=correctSun(b,masks[i]);
     }
     if(pc.split!=0)splitOut[i]=b;
-    hdr[i]=shade(g,b,pc.threshold);
+    Pixel p=shade(g,b,pc.threshold);
+    hdr[i]=uint4(asuint(p.litHDR),asuint(p.mirror));
 }
 #elif defined(PASS_InlineFp16) || defined(PASS_InlineCoopVec)
 import cyndl;
@@ -148,4 +186,3 @@ void GroundTruth(uint localIndex:SV_DispatchThreadID){
 }
 #endif
 #endif
-

@@ -47,7 +47,7 @@ foreach(_line IN LISTS _cybssrdf_program_lines)
         ${_extra}
         OUTPUT_DIR "${CYBSSRDF_SPIRV_OUTPUT_DIR}"
         OUTPUT_HEADER "${CYBSSRDF_SHADER_GEN_DIR}/${_name}_spv.hpp"
-        DEPENDS ${_cybssrdf_public_slang}
+        DEPENDS ${_cybssrdf_public_slang} "${PROJECT_SOURCE_DIR}/shaders/shared/training_ranges.h"
     )
     list(APPEND CYBSSRDF_SPIRV_FILES "${CYBSSRDF_SPIRV_OUTPUT_DIR}/${_name}.spv")
     list(APPEND CYBSSRDF_GENERATED_SHADER_HEADERS "${CYBSSRDF_SHADER_GEN_DIR}/${_name}_spv.hpp")

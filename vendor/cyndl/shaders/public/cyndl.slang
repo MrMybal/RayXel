@@ -16,4 +16,3 @@ public void cyndlEvalInline(CynnlInlineEvalDesc desc, CynnlInlineAddresses net,
     diffuseIncident=float3(y[0],y[1],y[2]);
     specularRadiance=float3(y[3],y[4],y[5]);
 }
-

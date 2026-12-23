@@ -106,7 +106,7 @@ if(RAYXEL_BUILD_CYNNL)
     set(CYBSSRDF_EMBED_SPIRV ON CACHE BOOL "" FORCE)
     set(CYBSSRDF_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(CYBSSRDF_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-    set(CYBSSRDF_BUILD_CLI OFF CACHE BOOL "" FORCE)
+    set(CYBSSRDF_BUILD_CLI ON CACHE BOOL "" FORCE) # cybssrdf-bake, built on demand only
     add_subdirectory(vendor/cybssrdf EXCLUDE_FROM_ALL)
 
     set(CYNKP_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
@@ -114,6 +114,9 @@ if(RAYXEL_BUILD_CYNNL)
     set(CYNKP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
     set(CYNKP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     add_subdirectory(vendor/cynkp EXCLUDE_FROM_ALL)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(cynkp_vk PRIVATE -Wno-missing-field-initializers)
+    endif()
 
     set(CY3DGNE_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
     set(CY3DGNE_EMBED_SPIRV ON CACHE BOOL "" FORCE)
@@ -128,6 +131,13 @@ if(RAYXEL_BUILD_CYNNL)
     set(CYNFI_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
     set(CYNFI_BUILD_CLI OFF CACHE BOOL "" FORCE)
     add_subdirectory(vendor/cynfi EXCLUDE_FROM_ALL)
+
+    set(CYNM_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
+    set(CYNM_EMBED_SPIRV ON CACHE BOOL "" FORCE)
+    set(CYNM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(CYNM_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(CYNM_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory(vendor/cynm EXCLUDE_FROM_ALL)
 endif()
 
 function(rayxel_apply_warnings target_name)
@@ -216,7 +226,7 @@ target_link_libraries(RayXelCore PUBLIC RayXel::RenderGraph CySokl::CySokl CySka
 if(RAYXEL_BUILD_CYNNL)
     target_link_libraries(RayXelCore PRIVATE
         cyndof::core cynnl::vk cynrc::vk cynpg::vk cynvc::vk cyncc::vk cybssrdf::vk cybssrdf::bake
-        cynkp::vk cy3dgne::vk cynfi::vk cyndl::vk
+        cynkp::vk cy3dgne::vk cynfi::vk cyndl::vk cynm::vk
     )
 endif()
 if(RAYXEL_ENABLE_OIDN)
@@ -267,6 +277,7 @@ set(RAYXEL_SLANG_INCLUDE_DIRS
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cynvc/shaders/public"
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cyncc/shaders/public"
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cybssrdf/shaders/public"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cynm/shaders/public"
 )
 
 set(_rayxel_spv_outputs)
@@ -295,6 +306,7 @@ rayxel_add_shader("rayxel/wavefront/WavefrontControl.slang"   "csPrepShadow"    
 rayxel_add_shader("rayxel/wavefront/WavefrontIntersect.slang" "csWavefrontIntersect"         "compute"  "wavefront/WavefrontIntersect.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontShade.slang"     "csWavefrontShadeBackground"   "compute"  "wavefront/WavefrontShadeBackground.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontShade.slang"     "csWavefrontShadeSurface"      "compute"  "wavefront/WavefrontShadeSurface.cs.spv")
+rayxel_add_shader("rayxel/wavefront/WavefrontShadeNeural.slang" "csWavefrontShadeSurface"    "compute"  "wavefront/WavefrontShadeSurfaceNeural.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontShadow.slang"    "csWavefrontShadow"            "compute"  "wavefront/WavefrontShadow.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontNeural.slang"    "csWavefrontPrepNeuralQueries" "compute"  "wavefront/WavefrontPrepNeuralQueries.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontNeural.slang"    "csWavefrontFinalizeTraining"     "compute"  "wavefront/WavefrontFinalizeTraining.cs.spv")
@@ -309,6 +321,8 @@ rayxel_add_shader("rayxel/realtime/RestirDiGi.slang"          "csRestirGiInitial
 rayxel_add_shader("rayxel/realtime/RestirDiGi.slang"          "csRestirGiReuse"                 "compute"  "realtime/RestirGiReuse.cs.spv")
 rayxel_add_shader("rayxel/realtime/RestirPt.slang"            "csRestirPtInitialTemporal"       "compute"  "realtime/RestirPtInitialTemporal.cs.spv")
 rayxel_add_shader("rayxel/realtime/RestirPt.slang"            "csRestirPtSpatialResample"       "compute"  "realtime/RestirPtSpatialResample.cs.spv")
+rayxel_add_shader("rayxel/realtime/RestirPtSun.slang"         "csRestirPtInitialTemporal"       "compute"  "realtime/RestirPtSunTemporal.cs.spv")
+rayxel_add_shader("rayxel/realtime/RestirPtSun.slang"         "csRestirPtSpatialResample"       "compute"  "realtime/RestirPtSunSpatial.cs.spv")
 rayxel_add_shader("rayxel/postprocess/DepthOfField.slang"    "csDepthOfField"                  "compute"  "postprocess/DepthOfField.cs.spv")
 rayxel_add_shader("rayxel/postprocess/ToneMapResolve.slang"   "csToneMapResolve"                "compute"  "postprocess/ToneMapResolve.cs.spv")
 rayxel_add_shader("rayxel/postprocess/PresentBlit.slang"      "vsPresentBlit"                "vertex"   "postprocess/PresentBlit.vs.spv")
@@ -356,7 +370,8 @@ endif()
 # ---------------------------------------------------------------------------
 if(RAYXEL_BUILD_TESTS)
     add_executable(rayxel_gpu_tests tests/test_wavefront_gpu.cpp)
-    target_link_libraries(rayxel_gpu_tests PRIVATE RayXel::Core CyTexyr::ImageIo)
+    target_link_libraries(rayxel_gpu_tests PRIVATE RayXel::Core CyTexyr::ImageIo cynm::core)
+    target_compile_definitions(rayxel_gpu_tests PRIVATE RAYXEL_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models")
     target_include_directories(rayxel_gpu_tests SYSTEM PRIVATE vendor/cytexyr/third_party/tinyexr)
     add_dependencies(rayxel_gpu_tests RayXelShaders)
     rayxel_apply_warnings(rayxel_gpu_tests)

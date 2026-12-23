@@ -37,7 +37,8 @@ enum class ExrPixelType : std::uint8_t {
 struct ImageLoadOptions {
     ImageFileFormat format = ImageFileFormat::automatic;
     /// Replaces the color space deduced from the file (8/16-bit -> srgb, HDR/EXR -> linear,
-    /// DDS/KTX2 -> container metadata).
+    /// DDS/KTX2 -> container metadata). A DDS without DX10 header (DXT1, DXT5, RGBA8...) does not
+    /// state it: srgb is assumed when `usage` is albedo or ui, linear otherwise.
     bool overrideColorSpace = false;
     ColorSpace colorSpace = ColorSpace::srgb;
     TextureUsage usage = TextureUsage::albedo;
@@ -63,6 +64,8 @@ struct ImageSaveOptions {
 /// Saves an image. PNG/JPG/TGA/BMP/HDR/EXR store mip 0 of layer 0 of a 2D image (8-bit for
 /// LDR formats, values are quantized as stored — apply `encodeTransfer` first if needed).
 /// DDS and KTX2 store every layer, face and mip in any format (including BCn; ASTC: KTX2 only).
+/// The format is written as is, and is all a DDS tells about the color space: an sRGB `rgba8Unorm`
+/// image reads back as linear, an `rgba8Srgb` one as sRGB. KTX2 keeps the color space in both cases.
 [[nodiscard]] Status saveImage(const std::filesystem::path& path, const Image& image,
                                const ImageSaveOptions& options = {});
 [[nodiscard]] Status saveImageToMemory(const Image& image, ImageFileFormat format,

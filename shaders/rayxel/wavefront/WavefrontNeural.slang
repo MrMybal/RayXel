@@ -37,7 +37,7 @@ void csWavefrontPrepNeuralQueries(uint3 tid : SV_DispatchThreadID) {
     float3 pLocal = v0.position * bary.x + v1.position * bary.y + v2.position * bary.z;
     float3 nLocal = v0.normal * bary.x + v1.normal * bary.y + v2.normal * bary.z;
 
-    float3 posCamRel = mulMat4Point(inst.modelMatrix, pLocal);
+    float3 posCamRel = cameraPoint(inst.modelMatrix, pLocal, p.camera.originAndNear.xyz);
     float3 posWorld = posCamRel + np.cameraWorld;
     float3 N = transformNormalInvTranspose(inst.invModelMatrix, nLocal);
     if (dot(N, -st.rayDir) < 0.0) {
@@ -76,7 +76,7 @@ void csWavefrontFinalizeTraining(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
     if (idx >= count) return;
 
-    WavefrontTrainHistory h = np.trainHistory[idx];
+    WavefrontTrainHistory* h = &np.trainHistory[idx];
     uint vCount = min(h.vertexCount, kMaxTrainPathVerts);
     if (vCount == 0u) return;
 
@@ -107,6 +107,12 @@ void csWavefrontFinalizeTraining(uint3 tid : SV_DispatchThreadID) {
                     nv.pad2 = 0.0;
                     float3 dirRad = all(isfinite(src.directRadiance)) ? max(src.directRadiance, float3(0.0)) : float3(0.0);
                     float3 bTp = all(isfinite(src.bounceThroughput)) ? max(src.bounceThroughput, float3(0.0)) : float3(0.0);
+                    // The integrator adds the emission of a queried surface itself. The cache only
+                    // learns the light it scatters, including the emission of the next surface.
+                    if (k + 1u < vCount) {
+                        WavefrontTrainVertex next = h.vertices[k + 1u];
+                        dirRad += bTp * float3(next.emissionR, next.emissionG, next.emissionB);
+                    }
                     // Include tail environment radiance on the last vertex when path escaped to sky
                     if (k + 1u == vCount && (src.flags & kTrainVertHasNext) != 0u && any(h.tailEnvRadiance > float3(0.0))) {
                         dirRad += bTp * h.tailEnvRadiance;
@@ -125,9 +131,8 @@ void csWavefrontFinalizeTraining(uint3 tid : SV_DispatchThreadID) {
                     rec.vertexOffset = vBase;
                     rec.vertexCount = vCount;
                     rec.terminalVertex = vBase + vCount - 1u;
-                    bool hasBoot = ((h.vertices[vCount - 1u].flags & kTrainVertHasNext) != 0u) &&
-                                   !any(h.tailEnvRadiance > float3(0.0));
-                    rec.flags = hasBoot ? CYNRC_RECORD_FLAG_HAS_BOOTSTRAP : 0u;
+                    // Paths run to their end, so the last vertex needs no bootstrap from the cache.
+                    rec.flags = 0u;
                     ((NrcTrainRecord*)d.trainRecords)[rSlot] = rec;
                 }
             }
@@ -159,7 +164,7 @@ void csWavefrontFinalizeTraining(uint3 tid : SV_DispatchThreadID) {
             }
             float3 dirRad = all(isfinite(v.directRadiance)) ? max(v.directRadiance, float3(0.0)) : float3(0.0);
             float3 bTp = all(isfinite(v.bounceThroughput)) ? max(v.bounceThroughput, float3(0.0)) : float3(0.0);
-            L_in = min(dirRad + bTp * L_in, float3(100.0));
+            L_in = min(float3(v.emissionR, v.emissionG, v.emissionB) + dirRad + bTp * L_in, float3(100.0));
         }
     }
 }

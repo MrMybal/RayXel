@@ -24,10 +24,12 @@ struct alignas(8) EvalInlinePC {
     uint32_t sampleCount;
     uint32_t networkId;
     uint32_t outputDecoded;
-    uint32_t pad0;
+    float piMin; // decode constants of the model
+    float sigmaMin;
+    float deltaMax;
     cynnl::vk::InlineInferAddresses net;
 };
-static_assert(sizeof(EvalInlinePC) == 104, "EvalInlinePC layout must match Slang (104 bytes)");
+static_assert(sizeof(EvalInlinePC) == 112, "EvalInlinePC layout must match Slang (112 bytes)");
 
 struct alignas(8) RenderScenePC {
     uint32_t width;
@@ -37,10 +39,12 @@ struct alignas(8) RenderScenePC {
     uint32_t method;
     uint32_t seed;
     uint32_t closeupEar;
-    uint32_t pad0;
+    float piMin; // decode constants of the model
+    float sigmaMin;
+    float deltaMax;
     cynnl::vk::InlineInferAddresses net;
 };
-static_assert(sizeof(RenderScenePC) == 120, "RenderScenePC layout must match Slang (120 bytes)");
+static_assert(sizeof(RenderScenePC) == 128, "RenderScenePC must fill the 128 bytes that Vulkan guarantees");
 
 } // namespace
 
@@ -62,6 +66,10 @@ Result<VkBssrdfSession> VkBssrdfSession::create(const cynnl::vk::VkContext& ctx,
     }
     if (!model.valid()) {
         return Status::error(StatusCode::InvalidArgument, "VkBssrdfSession: invalid BssrdfModel");
+    }
+    // Checked again here: BssrdfModel::network() lets the caller replace the network
+    if (auto st = validateBssrdfNetwork(model.network().config()); !st.ok()) {
+        return st;
     }
 
     const auto& caps = ctx.capabilities();
@@ -102,6 +110,7 @@ Result<VkBssrdfSession> VkBssrdfSession::create(const cynnl::vk::VkContext& ctx,
     VkBssrdfSession s;
     s.ctx_ = ctx;
     s.useEmaWeights_ = info.useEmaWeights;
+    s.decode_ = model.metadata().decode;
     s.shaderSource_ = info.shaderSource;
     s.net_ = std::move(netRes.value());
     s.inlineDesc_ = std::move(descBufRes.value());
@@ -116,57 +125,14 @@ Result<VkBssrdfSession> VkBssrdfSession::create(const cynnl::vk::VkContext& ctx,
         }
     }
 
-    // Build required FP16 bound-buffer inline kernel (works on every Vulkan 1.3 GPU)
-    {
-        auto spv = resolveProgramSpirv("eval_inline_buf_fp16", info.shaderSource);
-        if (!spv.ok()) return spv.status();
-        cynnl::vk::ComputeKernelDesc kd{};
-        kd.spirv = spv.value();
-        kd.entryPoint = "mainEvalInline";
-        kd.storageBufferCount = 11u;
-        kd.pushConstantBytes = sizeof(EvalInlinePC);
-        auto kr = cynnl::vk::ComputeKernel::create(ctx, kd);
-        if (!kr.ok()) return kr.status();
-        s.kInlineBufFp16_ = std::move(kr.value());
+    // FP16 inline kernels: bound buffers work on every Vulkan 1.3 GPU, addresses require BDA + int64.
+    // The others are built on first use (see ensureKernel).
+    if (auto st = s.ensureKernel(s.kInlineBufFp16_, "eval_inline_buf_fp16", 11u, sizeof(EvalInlinePC)); !st.ok()) {
+        return st;
     }
-
-    // Build optional BDA FP16 inline & scene kernels (requires BDA + int64)
     if (s.bdaInlineActive_) {
-        {
-            auto spv = resolveProgramSpirv("eval_inline_bda_fp16", info.shaderSource);
-            if (!spv.ok()) return spv.status();
-            cynnl::vk::ComputeKernelDesc kd{};
-            kd.spirv = spv.value();
-            kd.entryPoint = "mainEvalInline";
-            kd.storageBufferCount = 3u;
-            kd.pushConstantBytes = sizeof(EvalInlinePC);
-            auto kr = cynnl::vk::ComputeKernel::create(ctx, kd);
-            if (!kr.ok()) return kr.status();
-            s.kInlineBdaFp16_ = std::move(kr.value());
-        }
-        {
-            auto spv = resolveProgramSpirv("render_scene_rw", info.shaderSource);
-            if (!spv.ok()) return spv.status();
-            cynnl::vk::ComputeKernelDesc kd{};
-            kd.spirv = spv.value();
-            kd.entryPoint = "mainRenderRandomWalk";
-            kd.storageBufferCount = 4u;
-            kd.pushConstantBytes = sizeof(RenderScenePC);
-            auto kr = cynnl::vk::ComputeKernel::create(ctx, kd);
-            if (!kr.ok()) return kr.status();
-            s.kRenderSceneRw_ = std::move(kr.value());
-        }
-        {
-            auto spv = resolveProgramSpirv("render_scene_fp16", info.shaderSource);
-            if (!spv.ok()) return spv.status();
-            cynnl::vk::ComputeKernelDesc kd{};
-            kd.spirv = spv.value();
-            kd.entryPoint = "mainRenderBssrdf";
-            kd.storageBufferCount = 4u;
-            kd.pushConstantBytes = sizeof(RenderScenePC);
-            auto kr = cynnl::vk::ComputeKernel::create(ctx, kd);
-            if (!kr.ok()) return kr.status();
-            s.kRenderSceneFp16_ = std::move(kr.value());
+        if (auto st = s.ensureKernel(s.kInlineBdaFp16_, "eval_inline_bda_fp16", 3u, sizeof(EvalInlinePC)); !st.ok()) {
+            return st;
         }
     }
 
@@ -181,31 +147,35 @@ Result<VkBssrdfSession> VkBssrdfSession::create(const cynnl::vk::VkContext& ctx,
     return s;
 }
 
-bool VkBssrdfSession::ensureCoopVecKernel(cynnl::vk::ComputeKernel& slot,
-                                          const char* programName,
-                                          uint32_t storageBufferCount,
-                                          uint32_t pushConstantBytes) {
+Status VkBssrdfSession::ensureKernel(cynnl::vk::ComputeKernel& slot,
+                                     const char* programName,
+                                     uint32_t storageBufferCount,
+                                     uint32_t pushConstantBytes) {
     if (slot.valid()) {
-        return true;
-    }
-    if (!coopVecInlineActive_) {
-        return false;
+        return Status::success();
     }
     auto spv = resolveProgramSpirv(programName, shaderSource_);
     if (!spv.ok()) {
-        return false;
+        return spv.status();
     }
     cynnl::vk::ComputeKernelDesc kd{};
     kd.spirv = spv.value();
-    kd.entryPoint = (storageBufferCount == 4u) ? "mainRenderBssrdf" : "mainEvalInline";
+    kd.entryPoint = findSpirvProgram(programName)->entryPoint;
     kd.storageBufferCount = storageBufferCount;
     kd.pushConstantBytes = pushConstantBytes;
     auto kr = cynnl::vk::ComputeKernel::create(ctx_, kd);
     if (!kr.ok()) {
-        return false;
+        return kr.status();
     }
     slot = std::move(kr.value());
-    return true;
+    return Status::success();
+}
+
+bool VkBssrdfSession::ensureCoopVecKernel(cynnl::vk::ComputeKernel& slot,
+                                          const char* programName,
+                                          uint32_t storageBufferCount,
+                                          uint32_t pushConstantBytes) {
+    return coopVecInlineActive_ && ensureKernel(slot, programName, storageBufferCount, pushConstantBytes).ok();
 }
 
 Status VkBssrdfSession::recordUploadWeights(VkCommandBuffer cmd,
@@ -217,6 +187,7 @@ Status VkBssrdfSession::recordUploadWeights(VkCommandBuffer cmd,
     if (auto st = net_.recordUploadFromCpu(cmd, model.network(), staging); !st.ok()) {
         return st;
     }
+    decode_ = model.metadata().decode;
     return inlineDesc_.update(net_, useEmaWeights_);
 }
 
@@ -227,6 +198,7 @@ Status VkBssrdfSession::uploadWeightsSync(VkQueue queue, VkCommandPool cmdPool, 
     if (auto st = net_.uploadFromCpu(queue, cmdPool, model.network()); !st.ok()) {
         return st;
     }
+    decode_ = model.metadata().decode;
     return inlineDesc_.update(net_, useEmaWeights_);
 }
 
@@ -269,9 +241,13 @@ Status VkBssrdfSession::recordEvalInline(VkCommandBuffer cmd,
     pc.sampleCount = sampleCount;
     pc.networkId = 0u;
     pc.outputDecoded = outputDecoded ? 1u : 0u;
+    pc.piMin = decode_.piMin;
+    pc.sigmaMin = decode_.sigmaMin;
+    pc.deltaMax = decode_.deltaMax;
     pc.net = bdaAddrs_;
 
-    const uint32_t groups = (sampleCount + 63u) / 64u;
+    // Folded into rows beyond the workgroup limit of the device; the kernel rebuilds the query index
+    const uint64_t groups = (static_cast<uint64_t>(sampleCount) + 63u) / 64u;
     if (useBda && bdaInlineActive_) {
         const bool useCv = preferCoopVec && ensureCoopVecKernel(
             kInlineBdaCoopVec_, "eval_inline_bda_coopvec", 3u, sizeof(EvalInlinePC));
@@ -280,7 +256,7 @@ Status VkBssrdfSession::recordEvalInline(VkCommandBuffer cmd,
         if (auto st = k.bind(cmd, bufs, &pc, sizeof(pc), &arena_, cynnl::vk::BindingHint::Transient); !st.ok()) {
             return st;
         }
-        k.dispatch(cmd, groups, 1u, 1u);
+        k.dispatchLinear(cmd, groups);
         return Status::success();
     }
 
@@ -304,7 +280,7 @@ Status VkBssrdfSession::recordEvalInline(VkCommandBuffer cmd,
     if (auto st = k.bind(cmd, bufs, &pc, sizeof(pc), &arena_, cynnl::vk::BindingHint::Transient); !st.ok()) {
         return st;
     }
-    k.dispatch(cmd, groups, 1u, 1u);
+    k.dispatchLinear(cmd, groups);
     return Status::success();
 }
 
@@ -315,7 +291,7 @@ Status VkBssrdfSession::recordRenderScene(VkCommandBuffer cmd,
                                           uint32_t method,
                                           cynnl::vk::BufferSlice preEvalOut,
                                           bool preferCoopVec) {
-    if (!valid_ || !kRenderSceneFp16_.valid()) {
+    if (!valid_ || !bdaInlineActive_) {
         return Status::error(StatusCode::Unsupported,
                              "VkBssrdfSession::recordRenderScene requires BDA-capable Vulkan device");
     }
@@ -328,14 +304,25 @@ Status VkBssrdfSession::recordRenderScene(VkCommandBuffer cmd,
     pc.method = method;
     pc.seed = params.seed;
     pc.closeupEar = params.closeupEar ? 1u : 0u;
+    pc.piMin = decode_.piMin;
+    pc.sigmaMin = decode_.sigmaMin;
+    pc.deltaMax = decode_.deltaMax;
     pc.net = bdaAddrs_;
 
-    cynnl::vk::ComputeKernel* kPtr = &kRenderSceneFp16_;
+    cynnl::vk::ComputeKernel* kPtr = nullptr;
     if (method == 0u) {
+        if (auto st = ensureKernel(kRenderSceneRw_, "render_scene_rw", 4u, sizeof(RenderScenePC)); !st.ok()) {
+            return st;
+        }
         kPtr = &kRenderSceneRw_;
     } else if (preferCoopVec && (method == 2u || method == 3u) &&
                ensureCoopVecKernel(kRenderSceneCoopVec_, "render_scene_coopvec", 4u, sizeof(RenderScenePC))) {
         kPtr = &kRenderSceneCoopVec_;
+    } else {
+        if (auto st = ensureKernel(kRenderSceneFp16_, "render_scene_fp16", 4u, sizeof(RenderScenePC)); !st.ok()) {
+            return st;
+        }
+        kPtr = &kRenderSceneFp16_;
     }
     auto& k = *kPtr;
     const cynnl::vk::BufferSlice pre = preEvalOut.valid() ? preEvalOut : dummyPreEval_.slice();

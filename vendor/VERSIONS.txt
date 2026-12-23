@@ -1,0 +1,16 @@
+# Commits copied by scripts/sync_vendor.py: folder, repository, commit, date.
+cy3dgne Cy3DGNE 5e1aee5ba95b412ddadd5f7abbc4ae4cb592a5ca 2026-12-22
+cybssrdf CyBSSRDF 0286d71534a9662baa44a768ebdb5dcd14dc0bf8 2026-12-23
+cyncc CyNCC cb7282372e93d2b98783159e51c9a7079804b0d1 2026-12-22
+cyndl CyNDL db14feb470149fd758badbbc90c356ad975adec6 2026-12-23
+cyndof CyNDOF 7f0b239eae48820f503fe18eccc28996cf476bd6 2026-12-22
+cynfi CyNFI 8c761c44d197ac3c0940bb4fd8ada877b0d87992 2026-12-23
+cynkp CyNKP bfa096db326f85c893bb1bd1d2158542895d4adb 2026-12-22
+cynm CyNM aa2e43af2ae35a17b170e6ad6ff65f3a3a60794b 2026-12-22
+cynnl CyNNL e44596195bbf9bbaf778c011e8614ec3dd04e2b6 2026-12-23
+cynpg CyNPG 0d881f63c0a557ab3a5e6a364ce32da340846e30 2026-12-23
+cynrc CyNRC 7540fa5ea0bffa54fedcaf1173ab7542f6cff7af 2026-12-23
+cynvc CyNVC 91774f3fd01ef8f3c1ea12893d1f43b83c8352c1 2026-12-23
+cyskalyr CySkalyr def2e227fbafd0caccea11df2529ec8ae786ac01 2026-12-23
+cysokl CySokl d4a9f71f13b24006f9259bca5a3175aea1a5c7b3 2026-12-23
+cytexyr CyTexyr 5cba734eca0b2fd2431ee3a272a07240cfa9a067 2026-12-23

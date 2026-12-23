@@ -15,7 +15,7 @@ public static const uint CYNVC_MAX_CLUSTERS        = 64u;
 
 // 64-byte parameter block matching C++ cynvc::NvcGpuParams (scalar / std430 identical).
 public struct CynvcParams {
-    public float3 worldMin;
+    public float3 worldMin;      // relative to the origin of the session (setOrigin)
     public float invMaxDistance;
     public float3 worldInvExtent;
     public float minVisibility;
@@ -24,9 +24,9 @@ public struct CynvcParams {
     public uint inputDim;
     public uint outputDim;
     public uint clusterCount;
-    public uint reserved0;
-    public uint reserved1;
-    public uint reserved2;
+    public float worldWrapX;     // in [0, 1), 0 until the box moves (moveWorldBox)
+    public float worldWrapY;
+    public float worldWrapZ;
 };
 
 // 32-byte visibility query matching C++ cynvc::NvcQuery.
@@ -34,7 +34,7 @@ public struct CynvcQuery {
     public float3 shadingPos;
     public uint clusterId;
     public float3 lightPos;
-    public uint flags;
+    public uint flags; // LightPos mode with light tracking: light id + 1, 0 = no light
 };
 
 // 32-byte online training sample matching C++ cynvc::NvcTrainSample.
@@ -93,6 +93,24 @@ public float cynvcBceLogitsGrad(float logit, float target) {
     return cynvcStableSigmoid(logit) - y;
 }
 
+// Coordinates in [0, 1] of a position in the world box. The box is a torus: a point keeps its
+// coordinates when the box moves. Without a move the wrap is 0 and changes nothing.
+float3 cynvcBoxCoordinates(CynvcParams p, float3 pos) {
+    float3 t = (pos - p.worldMin) * p.worldInvExtent;
+    float3 u = float3(cynvcClamp01(t.x) + p.worldWrapX,
+                      cynvcClamp01(t.y) + p.worldWrapY,
+                      cynvcClamp01(t.z) + p.worldWrapZ);
+    return select(u > 1.0, u - 1.0, u);
+}
+
+// False for a position outside of the world box. The network answers there for the nearest point of the
+// box, and a training sample would teach that point the visibility of another place: a host whose scene
+// is larger than the box should keep neither.
+public bool cynvcInsideWorldBox(CynvcParams p, float3 pos) {
+    float3 t = (pos - p.worldMin) * p.worldInvExtent;
+    return all(t >= 0.0) && all(t <= 1.0);
+}
+
 // Deterministic input feature packing matching C++ cynvc::packQueryInput().
 public void cynvcPackQueryInput(CynvcParams p,
                                 float3 shadingPos,
@@ -104,20 +122,20 @@ public void cynvcPackQueryInput(CynvcParams p,
         inVec[i] = 0.0;
     }
 
-    float3 posNorm = (shadingPos - p.worldMin) * p.worldInvExtent;
-    inVec[0] = cynvcClamp01(posNorm.x);
-    inVec[1] = cynvcClamp01(posNorm.y);
-    inVec[2] = cynvcClamp01(posNorm.z);
+    float3 posNorm = cynvcBoxCoordinates(p, shadingPos);
+    inVec[0] = posNorm.x;
+    inVec[1] = posNorm.y;
+    inVec[2] = posNorm.z;
 
     if (p.encodingMode == CYNVC_MODE_LIGHT_CLUSTER) {
         return;
     }
 
     if (p.lightPosFeature == CYNVC_FEAT_DUAL_HASH_GRID) {
-        float3 lightNorm = (lightPos - p.worldMin) * p.worldInvExtent;
-        inVec[3] = cynvcClamp01(lightNorm.x);
-        inVec[4] = cynvcClamp01(lightNorm.y);
-        inVec[5] = cynvcClamp01(lightNorm.z);
+        float3 lightNorm = cynvcBoxCoordinates(p, lightPos);
+        inVec[3] = lightNorm.x;
+        inVec[4] = lightNorm.y;
+        inVec[5] = lightNorm.z;
         return;
     }
 
@@ -146,6 +164,55 @@ public float cynvcGuidedTargetPdf(float unoccludedTargetPdf, float predictedVis,
     float v = isfinite(predictedVis) ? clamp(predictedVis, 0.0, 1.0) : 0.0;
     float vFloor = clamp(minVisibility, 1e-4, 1.0);
     return unoccludedTargetPdf * max(v, vFloor);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lights that moved, appeared or disappeared (NvcConfig::maxTrackedLights > 0). lightState is
+// VkNvcSession::lightStateBuffer(), a StructuredBuffer<uint> or CynnlArrayAt<uint>; ids are the
+// host's light ids in LightPos mode, cluster ids in LightCluster mode. Same arithmetic as C++
+// cynvc::LightChangeTracker. Typical use in a guided selection loop:
+//   nvcParams.minVisibility = cynvcLightVisibilityFloor(lightState, lightIdx, gNvcParams[0].minVisibility);
+// before cynvcEvaluateVisibility* and cynvcGuidedTargetPdf, and for the shadow ray of the winner:
+//   acceptProb = cynvcBoostedAcceptProb(acceptProb, cynvcLightBoost(lightState, winnerIdx));
+// ---------------------------------------------------------------------------------------------
+public static const uint CYNVC_LIGHT_STATE_HEADER = 4u; // step, boost duration, raised floor, id count
+
+// 1 right after a change, then linearly down to 0 over the training steps that follow.
+public float cynvcLightBoost<TWords : ICynnlArray<uint>>(TWords lightState, uint lightId) {
+    if (lightId >= lightState[3u]) {
+        return 0.0;
+    }
+    uint stamp = lightState[CYNVC_LIGHT_STATE_HEADER + lightId];
+    if (stamp == 0u) {
+        return 0.0;
+    }
+    uint age = lightState[0u] + 1u - stamp;
+    uint duration = lightState[1u];
+    return (age < duration) ? 1.0 - float(age) / float(duration) : 0.0;
+}
+
+// Visibility floor of a light: minVisibility, or more while the network has to learn it again.
+public float cynvcLightVisibilityFloor<TWords : ICynnlArray<uint>>(TWords lightState, uint lightId, float minVisibility) {
+    float boost = cynvcLightBoost(lightState, lightId);
+    if (!(boost > 0.0)) {
+        return minVisibility;
+    }
+    float top = max(asfloat(lightState[2u]), minVisibility);
+    return minVisibility + (top - minVisibility) * boost;
+}
+
+// Probability of keeping a shadow ray for training: acceptProb without boost, 1 at full boost.
+public float cynvcBoostedAcceptProb(float acceptProb, float boost) {
+    float p = clamp(acceptProb, 0.0, 1.0);
+    return p + (1.0 - p) * clamp(boost, 0.0, 1.0);
+}
+
+// Id whose boost applies to a query (0xFFFFFFFF = none), see C++ cynvc::trackedLightId().
+public uint cynvcTrackedLightId(CynvcParams p, CynvcQuery q) {
+    if (p.encodingMode == CYNVC_MODE_LIGHT_CLUSTER) {
+        return min(q.clusterId, max(p.outputDim, 1u) - 1u);
+    }
+    return q.flags - 1u;
 }
 
 // Streams one candidate light into an unbiased WRS/RIS reservoir.

@@ -87,6 +87,8 @@ struct RestirParams {
     PtReservoir* outPt;
     uint ptFlags; // bit 0: two-way MIS, bit 1: random-walk SSS
     float indirectClamp;
+    uint areaLightCount; // lights a ray can hit are all below this index
+    uint straightSheets; // extra path vertices for sheets that light crosses without bending
 };
 
 #ifndef RAYXEL_PT_BATCH
@@ -106,7 +108,7 @@ float luma3(float3 c) {
     return dot(max(c, float3(0.0)), float3(0.2126, 0.7152, 0.0722));
 }
 
-bool traceVisibility(RestirParams* p, float3 origin, float3 dir, float maxDist) {
+float segmentTransmission(RestirParams* p, float3 origin, float3 dir, float maxDist) {
     RaytracingAccelerationStructure tlas =
         gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
     RayDesc ray;
@@ -115,15 +117,17 @@ bool traceVisibility(RestirParams* p, float3 origin, float3 dir, float maxDist) 
     ray.TMin = 1e-4;
     ray.TMax = maxDist;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0x7Fu, tlasRay(ray, p.camera.originAndNear.xyz));
+    float visibility = 1.0;
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            acceptCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
-                            q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics())) {
+            shadowCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
+                            q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(),
+                            q.CandidateTriangleFrontFace(), visibility)) {
             q.CommitNonOpaqueTriangleHit();
         }
     }
-    return q.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : visibility;
 }
 
 bool surfacesCompatible(GpuPrimarySurface a, GpuPrimarySurface b) {
@@ -134,6 +138,86 @@ bool surfacesCompatible(GpuPrimarySurface a, GpuPrimarySurface b) {
     if (relZ > 0.1) return false;
     if (dot(a.normalAndMatId.xyz, b.normalAndMatId.xyz) < 0.85) return false;
     return true;
+}
+
+// Reuse the primary hit's texture samples, including for paths replayed at a new pixel.
+// The albedo AOV already includes baseWeight. The diffuse guide has lost the metallic component.
+GpuMaterial primaryMaterial(RestirParams* p, GpuPrimarySurface surf, uint2 pix) {
+    GpuMaterial mat = p.materials[asuint(surf.normalAndMatId.w)];
+    if (mat.albedoTexIndex != 0xFFFFFFFFu && mat.samplerIndex != 0xFFFFFFFFu) {
+        float3 base = gStorageTextures[NonUniformResourceIndex(p.aovAlbedoIndex)][pix].rgb;
+        if ((mat.surfaceFlags & 32u) != 0u) {
+            mat.diffuseAndSubsurface.y = 1.0 - surf.diffAlbedoAndRough.r;
+        } else if ((mat.surfaceFlags & 4u) != 0u) {
+            // The texture alpha gives the transmission. The guides hold base (1 - metal)(1 - transmission).
+            float opaque = max(base.r, max(base.g, base.b)) * (1.0 - surf.specAlbedoAndMeta.w);
+            float3 d = surf.diffAlbedoAndRough.rgb;
+            if (opaque > 1e-3) mat.diffuseAndSubsurface.y = saturate(1.0 - max(d.r, max(d.g, d.b)) / opaque);
+            if ((mat.surfaceFlags & 8u) == 0u)
+                mat.absorptionAndThinFilm.rgb *= saturate(base / max(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(1e-4)));
+        }
+        mat.baseColorWeight = float4(base, 1.0);
+    }
+    mat.baseParams.xy = float2(surf.specAlbedoAndMeta.w, surf.diffAlbedoAndRough.w);
+    return mat;
+}
+
+// Secondary surfaces have no G-buffer. Interpolate UVs at the ray hit and orient
+// normal maps with the mesh UV frame instead of an arbitrary orthonormal basis.
+OpenPbrSlab secondarySlab(GpuMaterial mat, GpuInstance inst, GpuVertex a, GpuVertex b,
+                          GpuVertex c, float3 bary, float3 wo,
+                          inout float3 n, inout float3 t, inout float3 bitangent) {
+    float2 uv0 = float2(a.u, a.v), uv1 = float2(b.u, b.v), uv2 = float2(c.u, c.v);
+    float2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    if (mat.normalTexIndex != 0xFFFFFFFFu && mat.samplerIndex != 0xFFFFFFFFu) {
+        float3 du, dv;
+        bool valid = computeTriangleUvDerivatives(a.position, b.position, c.position, uv0, uv1, uv2, du, dv);
+        float3 normal = a.normal * bary.x + b.normal * bary.y + c.normal * bary.z;
+        float4 tangent = a.tangent * bary.x + b.tangent * bary.y + c.tangent * bary.z;
+        bool hasTangent = abs(tangent.w) > .5 && dot(tangent.xyz, tangent.xyz) > 1e-6;
+        buildWorldShadingFrame(inst.modelMatrix, inst.invModelMatrix, normal, tangent.xyz,
+                               hasTangent, du, dv, valid, n, t, bitangent);
+        ensureShadingFrameFacesView(wo, n, t, bitangent);
+    }
+    ResolvedSurfaceMaterial resolved = resolveMaterialTextures(mat, uv, n, t, bitangent, 0.0);
+    n = resolved.normal;
+    t = resolved.tangent;
+    bitangent = resolved.bitangent;
+    ensureShadingFrameFacesView(wo, n, t, bitangent);
+    OpenPbrSlab slab;
+    slab.mat = resolved.mat;
+    return slab;
+}
+
+// Light a dense medium absorbs before the inner side of its surface is reached.
+float3 mediumTransmission(OpenPbrSlab s, bool frontFace, float dist) {
+    if (frontFace || s.mat.diffuseAndSubsurface.y <= 0.0) return float3(1.0);
+    return exp(-computeBeerLambertSigmaA(s.mat) * dist);
+}
+
+// One light sampled at a vertex without G-buffer, on both sides of a rough dielectric.
+float3 secondaryDirect(RestirParams* p, OpenPbrSlab s, float3 pos, float3 ng, float3 n, float3 t, float3 b,
+                       float3 wo, bool frontFace, inout RngState rng) {
+    if (p.lightCount == 0u) return float3(0.0);
+    GpuLight l = p.lights[min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u)];
+    LightSample ls = sampleLight(l, pos, rng.nextFloat2(), p.lightCount, false, true);
+    if (!ls.valid) return float3(0.0);
+    float3 light = s.evalWithSide(wo, ls.wi, n, t, b, frontFace).f * abs(dot(n, ls.wi)) * ls.radiance;
+    if (!any(light > float3(0.0))) return float3(0.0);
+    if (asuint(l.posAndType.w) == kLightDirectional) light *= cloudTransmission(*p.environment, pos, ls.wi);
+    if (castsShadow(l))
+        light *= segmentTransmission(p, offsetRayOrigin(pos, ng, dot(ng, ls.wi) >= 0.0 ? 1.0 : -1.0), ls.wi, ls.dist);
+    return light;
+}
+
+// Share of a light that reaches a primary surface: sheets, alpha cut-outs and clouds.
+float primaryVisibility(RestirParams* p, GpuPrimarySurface surf, GpuLight l, float3 wi, float maxDist) {
+    float3 ng = surf.geomNormalAndFlags.xyz;
+    float v = asuint(l.posAndType.w) == kLightDirectional
+        ? cloudTransmission(*p.environment, surf.posAndDepth.xyz, wi) : 1.0;
+    if (v > 0.0 && castsShadow(l))
+        v *= segmentTransmission(p, offsetRayOrigin(surf.posAndDepth.xyz, ng, dot(wi, ng) >= 0.0 ? 1.0 : -1.0), wi, maxDist);
+    return v;
 }
 
 OpenPbrSlab makePrimarySlab(GpuPrimarySurface surf, GpuMaterial mat) {
@@ -148,7 +232,7 @@ bool evalLightFromPoint(GpuLight l, float3 shadingPos, float3 samplePos,
     dist = 0.0;
     LiG = float3(0.0);
     uint lType = asuint(l.posAndType.w);
-    float3 col = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
+    float3 col = l.colorAndIntensity.rgb * l.colorAndIntensity.w * lightFalloff(l, shadingPos);
 
     if (lType == kLightDirectional) {
         wi = normalize(-l.dirAndRadius.xyz);
@@ -188,8 +272,66 @@ bool evalLightFromPoint(GpuLight l, float3 shadingPos, float3 samplePos,
     return true;
 }
 
+// Pixels whose reservoirs take part in one reuse: the pixel itself, its history and four neighbours.
+// Counting them all as able to produce the kept sample (1 / M) darkens glossy reflections and
+// contacts, where a neighbour sees something else. Weigh the sample by the densities instead.
+struct ReuseSet {
+    uint pixel[6];
+    float M[6];
+    uint count;
+    uint temporal; // entry of the previous frame, 0 = none
+    uint chosen;   // entry the kept sample comes from
+    [mutating] void add(uint index, float m) {
+        pixel[count] = index;
+        M[count++] = m;
+    }
+};
+
+float lobeDensity(float NdotH, float NdotL, float NdotV, float roughness) {
+    float a = max(roughness * roughness, 1e-3), a2 = a * a;
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / (kPi * d * d) * 0.5 / max(lerp(2.0 * NdotL * NdotV, NdotL + NdotV, a), 1e-4);
+}
+
+// How likely an entry was to produce light from wi, up to a constant common to all entries: the shape of its
+// lobes from the G-buffer alone. The weights stay unbiased with any such function as long as every entry
+// uses the same one, so the full BSDF is not worth its cost here.
+float reuseDensity(RestirParams* p, ReuseSet set, uint i, GpuPrimarySurface surf, float3 target, bool isDirection,
+                   out float3 pos) {
+    GpuPrimarySurface s = surf;
+    float3 eye = float3(0.0);
+    if (i != 0u && i == set.temporal) {
+        s = p.prevSurfaces[set.pixel[i]];
+        if (p.hasMotion != 0u) eye = p.camera.prevCameraDelta.xyz;
+        s.posAndDepth.xyz += eye;
+    } else if (i != 0u) {
+        s = p.curSurfaces[set.pixel[i]];
+    }
+    pos = s.posAndDepth.xyz;
+    float3 N = s.normalAndMatId.xyz;
+    float3 V = normalize(eye - pos), L = normalize(isDirection ? target : target - pos);
+    float3 spec = s.specAlbedoAndMeta.rgb;
+    float NdotL = dot(N, L), NdotV = max(abs(dot(N, V)), 1e-3);
+    if (NdotL <= 0.0) return -NdotL * luma3(spec); // seen through the surface
+    float3 H = normalize(V + L);
+    float NdotH = saturate(dot(N, H)), k = 1.0 - saturate(dot(V, H)), k2 = k * k, F = k2 * k2 * k;
+    float f = luma3(s.diffAlbedoAndRough.rgb) * (1.0 / kPi) +
+              lerp(luma3(spec), 1.0, F) * lobeDensity(NdotH, NdotL, NdotV, s.diffAlbedoAndRough.w);
+    float2 coat = p.materials[asuint(surf.normalAndMatId.w)].thinFilmParams.zw; // weight, roughness
+    if (coat.x > 0.0) f += coat.x * lerp(0.04, 1.0, F) * lobeDensity(NdotH, NdotL, NdotV, coat.y);
+    return f * NdotL;
+}
+
 float3 evalDiTargetSplit(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, float3 samplePos,
                          out float3 wi, out float maxDist, out float3 diffOut) {
+    float areaPdf;
+    return evalDiTargetPdf(surf, mat, l, samplePos, wi, maxDist, diffOut, areaPdf);
+}
+
+// Also returns the density with which BSDF sampling finds this point of a rectangle, per unit of its area.
+float3 evalDiTargetPdf(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, float3 samplePos,
+                       out float3 wi, out float maxDist, out float3 diffOut, out float areaPdf) {
+    areaPdf = 0.0;
     diffOut = float3(0.0);
     float dist = 0.0;
     float3 LiG = float3(0.0);
@@ -197,7 +339,7 @@ float3 evalDiTargetSplit(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, fl
     if (!evalLightFromPoint(l, surf.posAndDepth.xyz, samplePos, wi, dist, LiG)) {
         return float3(0.0);
     }
-    maxDist = (dist >= 1e5) ? 1e5 : dist * (1.0 - 1e-3);
+    maxDist = (dist >= 1e5) ? 1e5 : segmentLength(surf.posAndDepth.xyz, dist);
     float3 N = surf.normalAndMatId.xyz;
     float NdotL = dot(N, wi);
     float transW = clamp(mat.diffuseAndSubsurface.y, 0.0, 1.0);
@@ -210,6 +352,8 @@ float3 evalDiTargetSplit(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, fl
     OpenPbrSlab slab = makePrimarySlab(surf, mat);
     BsdfEval ev = slab.evalWithSide(V, wi, N, T, B, frontFace);
     diffOut = ev.fDiffuse * LiG * abs(NdotL);
+    if (asuint(l.posAndType.w) == kLightAreaRect)
+        areaPdf = ev.pdf * abs(dot(normalize(l.dirAndRadius.xyz), wi)) / max(dist * dist, 1e-8);
     return ev.f * LiG * abs(NdotL);
 }
 

@@ -125,6 +125,17 @@ Status RenderMode::setNdlOption(std::string_view key, std::string_view value) {
         else if (value == "balanced") candidate.model = neural::NdlModel::Balanced;
         else if (value == "ultra") candidate.model = neural::NdlModel::Ultra;
         else return invalid("CyNDL model must be lite, balanced or ultra");
+    } else if (key == "start") {
+        if (value == "cold") candidate.start = neural::NdlStart::Cold;
+        else if (value == "decoder") candidate.start = neural::NdlStart::Decoder;
+        else if (value == "trained") candidate.start = neural::NdlStart::Trained;
+        else return invalid("CyNDL start must be cold, decoder or trained");
+    } else if (key == "correction") {
+        if (value == "0" || value == "off") candidate.correction = 0;
+        else if (value == "points" || value == "1") candidate.correction = 1;
+        else if (value == "4") candidate.correction = 4;
+        else if (value == "16") candidate.correction = 16;
+        else return invalid("CyNDL correction must be off, points, 16 or 4");
     } else if (key == "points" && value == "auto") candidate.points = 0;
     else if (!((key == "scale" && number(value, scale)) ||
                (key == "seed" && number(value, candidate.seed)) ||
@@ -198,7 +209,7 @@ Status RenderMode::validate() const {
 Result<RenderMode> RenderMode::loadMod(const std::filesystem::path& path) {
     // Mods are declarative, no code, path expansion, includes or dynamic linking.
     std::ifstream file(path);
-    if (!file) return Status::error(StatusCode::IoError, "Cannot read render mod: " + path.string());
+    if (!file) return Status::error(StatusCode::IoError, "Cannot read render mod: " + pathText(path));
     std::map<std::string,std::string> fields;
     std::string line;
     while (std::getline(file, line)) {
@@ -206,15 +217,15 @@ Result<RenderMode> RenderMode::loadMod(const std::filesystem::path& path) {
         line = trim(line.substr(0, line.find('#')));
         if (line.empty()) continue;
         auto eq = line.find('=');
-        if (eq == line.npos) return invalid("Expected key=value in " + path.string());
+        if (eq == line.npos) return invalid("Expected key=value in " + pathText(path));
         auto key = trim(line.substr(0, eq));
         if (!fields.emplace(key, trim(line.substr(eq + 1))).second) return invalid("Duplicate key: " + key);
     }
-    if (file.bad() || !fields.contains("preset")) return invalid("Missing preset in " + path.string());
+    if (file.bad() || !fields.contains("preset")) return invalid("Missing preset in " + pathText(path));
     auto base = preset(fields.at("preset"));
     if (!base) return base.status();
     auto mode = base.takeValue();
-    mode.name = path.stem().string();
+    mode.name = pathText(path.stem());
     auto& s = mode.settings;
     if (fields.contains("pipeline")) {
         const auto& v = fields.at("pipeline");
@@ -293,7 +304,9 @@ Status RenderMode::saveMod(const std::filesystem::path& path) const {
              << "\nndl_spp=" << ndl.spp << "\nndl_points=" << ndl.points << "\nndl_steps=" << ndl.steps;
         if (ndl.profile == 3)
             file << "\nndl_grid=" << int(ndl.grid) << "\nndl_gtao=" << int(ndl.gtao)
-                 << "\nndl_ssgi=" << int(ndl.ssgi);
+                 << "\nndl_ssgi=" << int(ndl.ssgi) << "\nndl_start=" << ndl.startName()
+                 << "\nndl_correction=" << (ndl.correction == 1 ? "points" : ndl.correction == 0 ? "off" :
+                                            ndl.correction == 4 ? "4" : "16");
     }
     if(dof){
         constexpr const char* names[]={"off","physical","realtime","neural-realtime","neural-pt"};
@@ -328,7 +341,7 @@ Status RenderMode::saveMod(const std::filesystem::path& path) const {
     emit(oidnIdle, "oidn-idle");
     file << '\n';
     file.close();
-    if (!file) return Status::error(StatusCode::IoError, "Failed to write mod " + path.string());
+    if (!file) return Status::error(StatusCode::IoError, "Failed to write mod " + pathText(path));
     return Status::ok();
 }
 

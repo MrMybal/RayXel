@@ -29,21 +29,25 @@ void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
     RaytracingAccelerationStructure tlas =
         gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, (sr.meta & (1u << 18u)) != 0u ? 0u : 0x7Fu, tlasRay(ray, p.camera.originAndNear.xyz));
 
+    float visibility = 1.0;
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            if (acceptCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(), q.CandidatePrimitiveIndex(),
-                                q.CandidateTriangleBarycentrics())) {
+            if (shadowCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(), q.CandidatePrimitiveIndex(),
+                                q.CandidateTriangleBarycentrics(), q.CandidateTriangleFrontFace(), visibility)) {
                 q.CommitNonOpaqueTriangleHit();
             }
         }
     }
 
-    bool occluded = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+    bool occluded = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     WavefrontNeuralParams* np = p.neural;
 
     if (!occluded) {
+        sr.radiance *= visibility;
+        sr.diffuseRadiance *= visibility;
+        sr.localDirect *= visibility;
         p.pathStates[sr.pathIndex].radiance += sr.radiance;
         if ((sr.meta & (1u << 17u)) != 0u && (p.flags & kNdlQuality) != 0u) {
             p.pathStates[sr.pathIndex].padPath0 += sr.radiance.x;
@@ -68,7 +72,8 @@ void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
     // Record ground-truth binary visibility sample for CyNVC online BCE training
     if (np != nullptr && ((sr.meta & (1u << 16u)) != 0u) &&
         np.nvcTrainSamples != nullptr && np.nvcTrainCount != nullptr) {
-        uint stride = max(np.trainStride, 1u);
+        // Two vertices per pixel on average: keep the samples spread over the image.
+        uint stride = max(max(np.trainStride, 1u), 2u * p.width * p.height / max(np.maxNvcTrainSamples, 1u));
         uint h = (sr.pathIndex * 2654435761u) ^ (np.frameSeed * 7919u) ^ idx;
         if ((h % stride) == 0u) {
             uint slot = 0u;
@@ -78,7 +83,7 @@ void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
                 s.shadingPos = sr.worldPos;
                 s.clusterId = (sr.meta >> 8u) & 0xFFu;
                 s.lightPos = float3(0.0);
-                s.visibility = occluded ? 0.0 : 1.0;
+                s.visibility = occluded ? 0.0 : visibility;
                 np.nvcTrainSamples[slot] = s;
             }
         }

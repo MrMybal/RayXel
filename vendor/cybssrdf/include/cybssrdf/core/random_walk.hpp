@@ -14,7 +14,9 @@
 namespace cybssrdf {
 
 struct RandomWalkConfig {
-    uint32_t maxBounces = 64u;
+    // Safety limit only: Russian roulette ends the paths. Low values lose the light of the longest
+    // ones (64 bounces lose a third of the red light of skin).
+    uint32_t maxBounces = 4096u;
     uint32_t russianRouletteStart = 4u;
     float russianRouletteMin = 0.05f;
     float boundaryEpsilon = 1e-4f;
@@ -27,11 +29,12 @@ struct RandomWalkPathResult {
     uint32_t bounces = 0u;
     Vec3 exitPosition{};          // in local tangent frame
     Vec3 exitNormal{0.0f, 0.0f, 1.0f};
-    Vec3 throughput{};            // unbiased surviving RGB weight (<= 1 per channel on average)
+    Vec3 throughput{};            // unbiased surviving RGB weight (its three channels sum to 3 at most)
 };
 
 // 64-byte POD target block produced by CPU or GPU Random-Walk simulator for one training query.
-// Matches Slang struct CyBssrdfTrainTarget identically.
+// Matches Slang struct CyBssrdfTrainTarget identically. The estimates are unbiased averages: with few
+// walks, a noisy one can exceed 1.
 struct BssrdfTrainTarget {
     float targetFrontRgb[3] = {};  // MC estimate of front-hemisphere reflectance R*_rgb
     float entryU = 0.0f;           // surviving front entry dimensionless tangent u_x
@@ -62,6 +65,7 @@ static_assert(sizeof(BssrdfTrainTarget) == 64, "BssrdfTrainTarget must be 64 byt
                                                          const RandomWalkConfig& cfg = {}) noexcept;
 
 // Draws a random calibrated training query (optical + geometry + view) for `material` (or Universal).
+// Its lengths are in centimetres (kDefaultUnitsPerMeter), which the features and targets do not depend on.
 void sampleTrainingQuery(MaterialPreset material,
                          uint64_t& rngState,
                          OpticalParams& outOptical,

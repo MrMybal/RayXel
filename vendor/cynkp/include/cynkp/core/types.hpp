@@ -38,6 +38,9 @@ inline constexpr float kHistoryLenNorm        = CYNKP_HISTORY_LEN_NORM;
 inline constexpr float kHistoryMinTemporalLen = CYNKP_HISTORY_MIN_TEMPORAL_LEN;
 inline constexpr float kSkyDepthFraction      = CYNKP_SKY_DEPTH_FRACTION;
 inline constexpr float kKarisMaxLuma          = CYNKP_KARIS_MAX_LUMA;
+inline constexpr float kMaxRadiance           = CYNKP_MAX_RADIANCE;
+inline constexpr float kMaxDistance           = CYNKP_MAX_DISTANCE;
+inline constexpr float kNoMotionUv            = CYNKP_NO_MOTION_UV;
 
 // ---------------------------------------------------------------------------
 // Execution modes, quality presets, and backends
@@ -282,6 +285,12 @@ struct CameraInfo {
 
 // ---------------------------------------------------------------------------
 // Unified Frame Inputs & Outputs (shared by Modes 1, 2, 3)
+//
+// Values that are not finite are replaced when they are read, on the CPU and on the GPU, so that
+// none reaches the history: radiance +Inf = kMaxRadiance and NaN = 0, depth +Inf or NaN = sky, hit
+// distance +Inf = very far and NaN = none, motion = no history for the pixel, reactive mask = 1,
+// normal = +Z, roughness = 1. The albedo and emissive buffers only reach the output of their own
+// pixel and are used as they are.
 // ---------------------------------------------------------------------------
 struct FrameInputs {
     uint32_t inputWidth  = 0;
@@ -298,7 +307,7 @@ struct FrameInputs {
     std::span<const Vec4> specularDemod;  // .rgb = demodulated specular radiance, .w = specular hit distance
 
     // G-Buffer at input resolution
-    std::span<const float> depth;         // Linear view-space depth (> 0, large = sky)
+    std::span<const float> depth;         // Linear view-space depth (> 0, large or +Inf = sky)
     std::span<const Vec4>  normalRough;   // .xyz = world-space unit normal, .w = roughness in [0,1]
     std::span<const Vec2>  motionVectors; // Screen-space MV in UV units (prevUV = curUV + mv)
     std::span<const float> reactiveMask;  // Optional [0,1] reactive mask (empty => 0)
@@ -308,7 +317,9 @@ struct FrameInputs {
     std::span<const Vec4> specularAlbedoOut;
     std::span<const Vec4> emissiveOut;
 
-    // Optional camera states for specular virtual motion vector parallax
+    // Optional camera states, for the specular virtual motion vectors and, in all modes, for the depth
+    // test of the history: without them, moving fast towards or away from a surface rejects its history.
+    // `camera` needs position, forward, right, up, fovYRad, aspect and farZ; `prevCamera` needs viewProj.
     CameraInfo camera;
     CameraInfo prevCamera;
     bool hasCameraMatrices = false;

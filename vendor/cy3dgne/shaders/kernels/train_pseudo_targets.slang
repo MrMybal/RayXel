@@ -37,6 +37,7 @@ struct PseudoTargetPC {
     float regRawZ;
     float gradClip;
     uint outputMode;
+    float exposureScale; // host radiance -> brightness of the models (base and teacher)
 };
 
 [[vk::push_constant]]
@@ -64,17 +65,24 @@ Cy3dgneResidualBounds loadBounds() {
     return b;
 }
 
+// Every colour of the loss is at the brightness of the models (see cy3dgne/core/loss.hpp).
+float4 loadBase(uint idx) { return cy3dgneExposed(gBaseColorHDR[idx], pc.exposureScale); }
+float3 loadAlbedo(uint idx) { return cy3dgneSanitizeAlbedoRoughness(gAlbedoRoughness[idx]).rgb; }
+float4 loadTeacher(uint idx) { return cy3dgneExposed(gTeacherHDR[idx], pc.exposureScale); }
+
 float4 evalPredColorAt(uint idx, Cy3dgneResidualBounds b, out Cy3dgneResidualPacket outRes) {
     float z[CY3DGNE_RESIDUAL_DIM];
     uint base = idx * CY3DGNE_RESIDUAL_DIM;
     [ForceUnroll]
     for (uint k = 0u; k < CY3DGNE_RESIDUAL_DIM; ++k) z[k] = gPredRawZ[base + k];
-    outRes = cy3dgneDecodeBoundedResiduals(z, gMaterialClassId[idx], gBaseColorHDR[idx].w, b);
-    return cy3dgneComposeEnhancedPixel(gBaseColorHDR[idx], gAlbedoRoughness[idx], outRes, 1.0, 1.0);
+    float4 baseC = loadBase(idx);
+    outRes = cy3dgneDecodeBoundedResiduals(z, gMaterialClassId[idx], baseC.w, b);
+    if (baseC.w <= 0.0) return baseC;
+    return float4(cy3dgneComposeUnclamped(baseC.rgb, loadAlbedo(idx), outRes, 1.0, 1.0, 1.0), baseC.w);
 }
 
 float computePixWeight(uint idx) {
-    float4 base = gBaseColorHDR[idx];
+    float4 base = loadBase(idx);
     if (base.w <= 0.0) return 0.0;
     float w = 1.0;
     if (cy3dgneIsSssMaterial(gMaterialClassId[idx])) {
@@ -82,7 +90,7 @@ float computePixWeight(uint idx) {
     }
     float cav0 = gPyr0[idx].z;
     float baseLum = cy3dgneRgbLuma(base.rgb);
-    float gtLum = cy3dgneRgbLuma(gTeacherHDR[idx].rgb);
+    float gtLum = cy3dgneRgbLuma(loadTeacher(idx).rgb);
     if (cav0 > 0.05 || (baseLum > 0.05 && gtLum < baseLum * 0.80)) {
         w += pc.contactBoostWeight;
     }
@@ -130,10 +138,10 @@ public void mainComputePseudoTargets(uint3 tid : SV_DispatchThreadID, uint3 gid 
             float3 teacher = float3(0.0, 0.0, 0.0);
             if (gx >= 0 && gy >= 0 && gx < int(pc.width) && gy < int(pc.height)) {
                 uint n = uint(gy) * pc.width + uint(gx);
-                if (gBaseColorHDR[n].w > 0.0) {
+                if (loadBase(n).w > 0.0) {
                     Cy3dgneResidualPacket unused;
                     pred = float4(evalPredColorAt(n, bt, unused).rgb, 1.0);
-                    teacher = gTeacherHDR[n].rgb;
+                    teacher = loadTeacher(n).rgb;
                 }
             }
             sPred[i] = pred;
@@ -156,7 +164,7 @@ public void mainComputePseudoTargets(uint3 tid : SV_DispatchThreadID, uint3 gid 
             Cy3dgneResidualBounds b = loadBounds();
             Cy3dgneResidualPacket rp;
             float4 p = evalPredColorAt(idx, b, rp);
-            float4 gt = gTeacherHDR[idx];
+            float4 gt = loadTeacher(idx);
             float denom = relDenom(gt);
 
             // 1. HDR Relative Charbonnier color loss
@@ -220,8 +228,8 @@ public void mainComputePseudoTargets(uint3 tid : SV_DispatchThreadID, uint3 gid 
             }
 
             // 3. Exact chain rule through bounded residual composition + soft regularization
-            float4 base = gBaseColorHDR[idx];
-            float4 alb = gAlbedoRoughness[idx];
+            float4 base = loadBase(idx);
+            float3 alb = loadAlbedo(idx);
             float aoBias = cy3dgneComputeAoBias(b);
             float aoSpan = b.cAoMax - b.cAoMin;
             float gHalf = 0.5 * (b.gToneMax - b.gToneMin);
@@ -257,7 +265,7 @@ public void mainComputePseudoTargets(uint3 tid : SV_DispatchThreadID, uint3 gid 
             float3 thB = tanh(float3(z[4], z[5], z[6]));
             float3 ddB_dz = b.maxBounceDelta * (1.0 - thB * thB);
             pixLoss += pc.regBounce * dot(dB, dB);
-            float3 gB = (dI * alb.rgb + 2.0 * pc.regBounce * dB) * ddB_dz + 2.0 * pc.regRawZ * float3(z[4], z[5], z[6]);
+            float3 gB = (dI * alb + 2.0 * pc.regBounce * dB) * ddB_dz + 2.0 * pc.regRawZ * float3(z[4], z[5], z[6]);
             gZ[4] = gB.x; gZ[5] = gB.y; gZ[6] = gB.z;
 
             // z[7..9] -> dL_sss

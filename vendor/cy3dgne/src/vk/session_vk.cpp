@@ -32,7 +32,7 @@ struct PyramidPC {
     uint32_t dstW;
     uint32_t dstH;
     float depthToMeters; // VkGbufferViews::depthToMeters (levels 0 and 1 read the depth)
-    uint32_t pad0;
+    float exposureScale; // VkGbufferViews::exposureScale (levels 0 and 1 read the colour)
     uint32_t pad1;
     uint32_t pad2;
 };
@@ -60,8 +60,9 @@ struct PredictPC {
     float gToneMin;
     float gToneMax;
     float depthToMeters; // VkGbufferViews::depthToMeters
+    float exposureScale; // VkGbufferViews::exposureScale
 };
-static_assert(sizeof(PredictPC) == 84);
+static_assert(sizeof(PredictPC) == 88);
 
 struct TemporalPC {
     uint32_t width;
@@ -72,16 +73,19 @@ struct TemporalPC {
     float normalRejectThreshold;
     float varianceClampGamma;
     float depthToMeters; // VkGbufferViews::depthToMeters
+    float historyExposure; // exposureScale of this frame / exposureScale of the history
+    float previousDepth[4]; // VkGbufferViews::previousDepth, for depths in meters (Float4 is 16-byte aligned)
 };
-static_assert(sizeof(TemporalPC) == 32);
+static_assert(sizeof(TemporalPC) == 52);
 
 struct CompositePC {
     uint32_t width;
     uint32_t height;
     float structureIntensity;
     float toneIntensity;
+    float exposureScale; // VkGbufferViews::exposureScale
 };
-static_assert(sizeof(CompositePC) == 16);
+static_assert(sizeof(CompositePC) == 20);
 
 struct PseudoTargetPC {
     uint32_t width;
@@ -107,8 +111,9 @@ struct PseudoTargetPC {
     float regRawZ;
     float gradClip;
     uint32_t outputMode; // TrainSignal
+    float exposureScale; // VkGbufferViews::exposureScale
 };
-static_assert(sizeof(PseudoTargetPC) == 92);
+static_assert(sizeof(PseudoTargetPC) == 96);
 
 // Storage buffers per kernel (bindings 0..N-1 of set 0).
 constexpr uint32_t kGbufPyrBindings = 9u;                       // G-buffer (5) + pyramid (4)
@@ -271,6 +276,7 @@ struct VkEnhancerSession::Impl {
     bool hasHistory = false;
     uint32_t lastHistW = 0u;
     uint32_t lastHistH = 0u;
+    float lastExposureScale = 1.0f; // exposureScale of the residuals in histResBuf[histReadIdx]
 
     // Previous geometry for temporal disocclusion rejection, written by the temporal kernel itself
     // (ping-pong with histResBuf): float4(normal.xyz, depth) + material class.
@@ -373,6 +379,14 @@ struct VkEnhancerSession::Impl {
         if (!(std::isfinite(gbuf.depthToMeters) && gbuf.depthToMeters > 0.0f)) {
             return Status::error(StatusCode::InvalidArgument, "VkGbufferViews: depthToMeters must be finite and > 0");
         }
+        if (!isValidExposureScale(gbuf.exposureScale)) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "VkGbufferViews: exposureScale and its inverse must be finite and > 0");
+        }
+        if (!isValidPreviousDepth(gbuf.previousDepth)) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "VkGbufferViews: previousDepth must be finite (see previousDepthTransform)");
+        }
         return Status::success();
     }
 
@@ -424,6 +438,7 @@ struct VkEnhancerSession::Impl {
         pc.gToneMin = slot.bounds.gToneMin;
         pc.gToneMax = slot.bounds.gToneMax;
         pc.depthToMeters = gbuf.depthToMeters;
+        pc.exposureScale = gbuf.exposureScale;
 
         std::vector<BufferSlice> bufs = {
             gbuf.baseColorHDR, gbuf.albedoRoughness, gbuf.normalMetallic, gbuf.depth, gbuf.materialClassId,
@@ -623,10 +638,10 @@ Result<VkEnhancerSession> VkEnhancerSession::create(
     if (auto st = allocBuf(impl->pyr2Buf, static_cast<uint64_t>(d.w2) * d.h2 * sizeof(PyramidTexel)); !st.ok()) return st;
     if (auto st = allocBuf(impl->pyr3Buf, static_cast<uint64_t>(d.w3) * d.h3 * sizeof(PyramidTexel)); !st.ok()) return st;
 
-    if (auto st = allocBuf(impl->rawResABuf, maxPix * sizeof(ResidualPacket)); !st.ok()) return st;
-    if (auto st = allocBuf(impl->rawResBBuf, maxPix * sizeof(ResidualPacket)); !st.ok()) return st;
-    if (auto st = allocBuf(impl->histResBuf[0], maxPix * sizeof(ResidualPacket)); !st.ok()) return st;
-    if (auto st = allocBuf(impl->histResBuf[1], maxPix * sizeof(ResidualPacket)); !st.ok()) return st;
+    if (auto st = allocBuf(impl->rawResABuf, maxPix * sizeof(PackedResidual)); !st.ok()) return st;
+    if (auto st = allocBuf(impl->rawResBBuf, maxPix * sizeof(PackedResidual)); !st.ok()) return st;
+    if (auto st = allocBuf(impl->histResBuf[0], maxPix * sizeof(PackedResidual)); !st.ok()) return st;
+    if (auto st = allocBuf(impl->histResBuf[1], maxPix * sizeof(PackedResidual)); !st.ok()) return st;
 
     for (uint32_t i = 0u; i < 2u; ++i) {
         if (auto st = allocBuf(impl->prevGeomBuf[i], maxPix * sizeof(Float4)); !st.ok()) return st;
@@ -917,25 +932,25 @@ Status VkEnhancerSession::recordBuildGbufferPyramid(VkCommandBuffer cmd, const V
     };
 
     // Level 0 (1x) & Level 1 (2x) can execute concurrently from the same G-Buffer!
-    const PyramidPC pc0{d.w0, d.h0, d.w0, d.h0, gbuf.depthToMeters, 0u, 0u, 0u};
+    const PyramidPC pc0{d.w0, d.h0, d.w0, d.h0, gbuf.depthToMeters, gbuf.exposureScale, 0u, 0u};
     if (auto st = impl_->bind(impl_->kPyr0, cmd, gbufPyrBufs, &pc0, sizeof(pc0)); !st.ok()) return st;
     impl_->kPyr0.dispatch(cmd, (d.w0 + 7u) / 8u, (d.h0 + 7u) / 8u);
 
-    const PyramidPC pc1{d.w0, d.h0, d.w1, d.h1, gbuf.depthToMeters, 0u, 0u, 0u};
+    const PyramidPC pc1{d.w0, d.h0, d.w1, d.h1, gbuf.depthToMeters, gbuf.exposureScale, 0u, 0u};
     if (auto st = impl_->bind(impl_->kPyr1, cmd, gbufPyrBufs, &pc1, sizeof(pc1)); !st.ok()) return st;
     impl_->kPyr1.dispatch(cmd, (d.w1 + 7u) / 8u, (d.h1 + 7u) / 8u);
     ctx.barrierComputeToCompute(cmd);
 
     // Level 2 (4x) from Level 1
     const std::array<BufferSlice, 2> d2 = {impl_->pyr1Buf.slice(), impl_->pyr2Buf.slice()};
-    const PyramidPC pc2{d.w1, d.h1, d.w2, d.h2, 1.0f, 0u, 0u, 0u};
+    const PyramidPC pc2{d.w1, d.h1, d.w2, d.h2, 1.0f, 1.0f, 0u, 0u};
     if (auto st = impl_->bind(impl_->kPyrDown, cmd, d2, &pc2, sizeof(pc2)); !st.ok()) return st;
     impl_->kPyrDown.dispatch(cmd, (d.w2 + 7u) / 8u, (d.h2 + 7u) / 8u);
     ctx.barrierComputeToCompute(cmd);
 
     // Level 3 (8x) from Level 2
     const std::array<BufferSlice, 2> d3 = {impl_->pyr2Buf.slice(), impl_->pyr3Buf.slice()};
-    const PyramidPC pc3{d.w2, d.h2, d.w3, d.h3, 1.0f, 0u, 0u, 0u};
+    const PyramidPC pc3{d.w2, d.h2, d.w3, d.h3, 1.0f, 1.0f, 0u, 0u};
     if (auto st = impl_->bind(impl_->kPyrDown, cmd, d3, &pc3, sizeof(pc3)); !st.ok()) return st;
     impl_->kPyrDown.dispatch(cmd, (d.w3 + 7u) / 8u, (d.h3 + 7u) / 8u);
     ctx.barrierComputeToCompute(cmd);
@@ -961,6 +976,7 @@ Status VkEnhancerSession::recordPredictResiduals(
         pc.width = gbuf.width; pc.height = gbuf.height;
         pc.w1 = d.w1; pc.h1 = d.h1; pc.w2 = d.w2; pc.h2 = d.h2; pc.w3 = d.w3; pc.h3 = d.h3;
         pc.depthToMeters = gbuf.depthToMeters;
+        pc.exposureScale = gbuf.exposureScale;
         pc.cAoMin = impl_->analyticalBounds.cAoMin;
         pc.cAoMax = impl_->analyticalBounds.cAoMax;
         pc.maxStructDelta = impl_->analyticalBounds.maxStructDelta;
@@ -1053,6 +1069,11 @@ Status VkEnhancerSession::recordTemporalStabilizeResiduals(
     pc.normalRejectThreshold = temporal.normalRejectThreshold;
     pc.varianceClampGamma = temporal.varianceClampGamma;
     pc.depthToMeters = gbuf.depthToMeters;
+    pc.historyExposure = gbuf.exposureScale / impl_->lastExposureScale;
+    pc.previousDepth[0] = gbuf.previousDepth.x;
+    pc.previousDepth[1] = gbuf.previousDepth.y;
+    pc.previousDepth[2] = gbuf.previousDepth.z;
+    pc.previousDepth[3] = gbuf.previousDepth.w * gbuf.depthToMeters;
 
     if (auto st = impl_->bind(impl_->kTemporal, cmd, bufs, &pc, sizeof(pc)); !st.ok()) return st;
     impl_->kTemporal.dispatch(cmd, (gbuf.width + 7u) / 8u, (gbuf.height + 7u) / 8u);
@@ -1062,6 +1083,7 @@ Status VkEnhancerSession::recordTemporalStabilizeResiduals(
     impl_->hasHistory = true;
     impl_->lastHistW = gbuf.width;
     impl_->lastHistH = gbuf.height;
+    impl_->lastExposureScale = gbuf.exposureScale;
 
     // Flip ping-pong so histResBuf[histReadIdx] now holds the latest stabilized residuals
     impl_->histReadIdx = writeIdx;
@@ -1090,7 +1112,7 @@ Status VkEnhancerSession::recordCompositeEnhanced(
         outputHDR
     };
 
-    const CompositePC pc{gbuf.width, gbuf.height, structureIntensity, toneIntensity};
+    const CompositePC pc{gbuf.width, gbuf.height, structureIntensity, toneIntensity, gbuf.exposureScale};
     if (auto st = impl_->bind(impl_->kComposite, cmd, bufs, &pc, sizeof(pc)); !st.ok()) return st;
     impl_->kComposite.dispatch(cmd, (gbuf.width + 7u) / 8u, (gbuf.height + 7u) / 8u);
     return Status::success();
@@ -1159,6 +1181,7 @@ Status VkEnhancerSession::recordExtractFeatures(
     pc.width = gbuf.width; pc.height = gbuf.height;
     pc.w1 = d.w1; pc.h1 = d.h1; pc.w2 = d.w2; pc.h2 = d.h2; pc.w3 = d.w3; pc.h3 = d.h3;
     pc.depthToMeters = gbuf.depthToMeters;
+    pc.exposureScale = gbuf.exposureScale;
 
     const std::array<BufferSlice, 10> bufs = {
         gbuf.baseColorHDR, gbuf.albedoRoughness, gbuf.normalMetallic, gbuf.depth, gbuf.materialClassId,
@@ -1237,6 +1260,7 @@ Status VkEnhancerSession::recordComputePseudoTargets(
     pc.regRawZ = lossCfg.regRawZ;
     pc.gradClip = lossCfg.gradClip;
     pc.outputMode = static_cast<uint32_t>(signal);
+    pc.exposureScale = gbuf.exposureScale;
 
     if (auto st = impl_->bind(impl_->kPseudoTargets, cmd, bufs, &pc, sizeof(pc)); !st.ok()) return st;
     impl_->kPseudoTargets.dispatch(cmd, (gbuf.width + 7u) / 8u, (gbuf.height + 7u) / 8u);

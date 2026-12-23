@@ -9,8 +9,9 @@
 option(CYNRC_USE_INSTALLED_CYNNL "Use an installed CyNNL package (find_package) instead of add_subdirectory" OFF)
 set(CYNNL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../CyNNL" CACHE PATH "Path to the CyNNL source tree (add_subdirectory mode)")
 
-if(NOT TARGET cynnl::core)
-if(CYNRC_USE_INSTALLED_CYNNL)
+if(TARGET cynnl::core)
+    # Provided by RayXel.
+elseif(CYNRC_USE_INSTALLED_CYNNL)
     find_package(CyNNL 0.4 CONFIG REQUIRED)
     message(STATUS "CyNRC: using installed CyNNL ${CyNNL_VERSION}")
 else()
@@ -37,7 +38,6 @@ else()
         set(CYNNL_CYNGINE_STRICT ON CACHE BOOL "" FORCE)
     endif()
     add_subdirectory("${CYNNL_DIR_ABS}" "${CMAKE_BINARY_DIR}/_cynnl" EXCLUDE_FROM_ALL)
-endif()
 endif()
 
 if(CYNRC_ENABLE_VULKAN AND NOT TARGET cynnl::vk)

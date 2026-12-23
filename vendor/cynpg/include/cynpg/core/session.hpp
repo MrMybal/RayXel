@@ -15,6 +15,14 @@ struct NpgConfig {
     float learningRate = .01f, emaDecay = .9f, initialKappa = 16;
     uint64_t seed = 42;
     bool liteTriangleWave = false;
+    // Divide the training weights (luminance / pdf) by their running mean before maxTrainingWeight
+    // caps them: the guide learns the same thing whatever the unit or the exposure of the radiance,
+    // and maxTrainingWeight is a contrast (100: a hundred times the mean observation). false: the
+    // absolute weights of CyNPG 0.2, for a host whose radiance stays around 1.
+    bool normalizeTrainingWeight = true;
+    // Decay of this exponential mean per training step, in [0, 1). It starts from the first batch
+    // (bias-corrected) and starts again on every upload, initialization or reset.
+    float trainingWeightDecay = .9f;
     [[nodiscard]] uint32_t lobeCount() const { return preset == Preset::Ultra ? 8u : 4u; }
     [[nodiscard]] bool useNormals() const { return preset != Preset::Lite; }
     [[nodiscard]] uint32_t outputDim() const { return cynnl::alignUp16(5 * lobeCount()); }
@@ -36,8 +44,10 @@ static_assert(sizeof(GuideQuery) == 32 && sizeof(TrainingSample) == 64);
 static_assert(offsetof(GuideQuery, normal) == 16 && offsetof(TrainingSample, direction) == 32 &&
               offsetof(TrainingSample, incidentRadiance) == 48);
 struct TrainStats {
-    double meanKl = 0, meanWeight = 0;
+    double meanKl = 0, meanWeight = 0; // with the weights of the KL loss (normalized and capped)
     uint32_t samples = 0;
+    // What the importance weights were divided by: their running mean, 1 without normalization.
+    double weightScale = 1;
 };
 cynnl::Status validateConfig(const NpgConfig& config);
 // CyNNL network configuration of a preset (LossType::External). InvalidArgument when
@@ -64,5 +74,6 @@ class CpuNpgSession {
     cynnl::CpuNetwork network_;
     // Host-allocator memory (cynnl::setHostAllocator), like the CpuNetwork containers.
     cynnl::Vector<float> inputs_, predictions_, gradients_;
+    double weightAccumulated_ = 0, weightNormalization_ = 0; // running mean of the weights
 };
 } // namespace cynpg

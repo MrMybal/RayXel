@@ -13,7 +13,7 @@
 
 namespace cybssrdf {
 
-// Canonical backlit validation scene shared identically between CPU and GPU (Slang):
+// Canonical backlit validation scene, in metres, shared identically between CPU and GPU (Slang):
 //   Object 0: HumanSkin sphere (left, radius 0.045 m)
 //   Object 1: Thin HumanSkin ear-like wedge / fin (center, thickness 0.0012 m -> 0.011 m, strongly backlit!)
 //   Object 2: CandleWax cylinder (right, radius 0.032 m, height 0.095 m, warm backlit glow!)
@@ -29,7 +29,7 @@ enum class SceneObjectId : uint32_t {
 };
 
 enum class SceneRenderMethod : uint32_t {
-    RandomWalkGt = 0,     // 16-bounce volumetric Random-Walk ground truth
+    RandomWalkGt = 0,     // volumetric Random-Walk ground truth, up to maxRwBounces
     AnalyticalBurley = 1, // Christensen-Burley dipole baseline
     CyBssrdfMode1 = 2,    // CyBSSRDF 1-probe PathTraceSurrogate (neural)
     CyBssrdfMode2 = 3     // CyBSSRDF 1-pass RealTimeEval (neural backlit + diffuse)
@@ -47,7 +47,7 @@ struct SceneRenderParams {
     uint32_t width = 512u;
     uint32_t height = 288u;
     uint32_t spp = 64u;
-    uint32_t maxRwBounces = 16u;
+    uint32_t maxRwBounces = 4096u; // safety limit, as RandomWalkConfig::maxBounces; low values darken the image
     uint32_t seed = 1337u;
     bool closeupEar = false; // If true, zooms camera onto the thin backlit ear wedge
 };

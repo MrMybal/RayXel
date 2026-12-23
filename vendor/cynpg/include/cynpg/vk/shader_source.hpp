@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Where cynpg_vk's compute programs come from (CyNPG 0.2, CyNNL 0.4 contract).
+// Where cynpg_vk's compute programs come from (contract of CyNNL 0.4).
 //
 // CyNPG compiles its programs to SPIR-V at build time (slangc, src/vk/programs.inc) and never
 // compiles a shader at run time. By default the SPIR-V is embedded in cynpg_vk. A host that
@@ -23,7 +23,6 @@
 #include <cynnl/vk/context.hpp>
 #include <cynnl/vk/shader_source.hpp>
 #include <filesystem>
-#include <memory>
 #include <span>
 #include <string_view>
 
@@ -46,8 +45,8 @@ programSpirv(const cynnl::vk::VkContext& ctx, std::string_view name,
 
 // An IShaderBinarySource that owns copies of CyNPG's programs (memory or files) and forwards every
 // other name to `next` (typically a cynnl::vk::SpirvLibrary), so one source serves both libraries.
-// Programs are kept in host-allocator memory (cynnl::setHostAllocator). Not thread-safe to modify;
-// spirv() may be called from several threads once loaded.
+// The programs are held by the library class CyNNL shares (0.4.2), on CyNPG's table. Not
+// thread-safe to modify; spirv() may be called from several threads once loaded.
 class SpirvLibrary final : public IShaderBinarySource {
   public:
     explicit SpirvLibrary(const IShaderBinarySource* next = nullptr);
@@ -61,19 +60,19 @@ class SpirvLibrary final : public IShaderBinarySource {
     // Same, from the bytes of a .spv file (size a multiple of 4, host byte order).
     cynnl::Status addBytes(std::string_view name, std::span<const std::byte> bytes);
     // Reads <directory>/<name>.spv for every program of spirvPrograms(); returns how many were
-    // read. requireAll: a missing file is an error (nothing is kept from this call then).
+    // read. A file that is there but unreadable or invalid is an error; requireAll: a missing one
+    // too (nothing is kept from this call then).
     cynnl::Result<uint32_t> loadDirectory(const std::filesystem::path& directory,
                                           bool requireAll = false);
     // CyNPG's own program, else next->spirv(name), else empty.
     [[nodiscard]] std::span<const uint32_t> spirv(std::string_view name) const override;
-    [[nodiscard]] uint32_t size() const noexcept; // CyNPG programs held
-    void clear() noexcept;
+    [[nodiscard]] uint32_t size() const noexcept { return programs_.size(); } // CyNPG programs held
+    void clear() noexcept { programs_.clear(); }
     void setNext(const IShaderBinarySource* next) noexcept { next_ = next; }
     [[nodiscard]] const IShaderBinarySource* next() const noexcept { return next_; }
 
   private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    cynnl::vk::SpirvLibrary programs_;
     const IShaderBinarySource* next_ = nullptr;
 };
 } // namespace cynpg::vk

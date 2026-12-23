@@ -30,6 +30,7 @@ Status validateResidualBounds(const ResidualBounds& b) noexcept {
 
 namespace {
 
+using detail::clampOr;
 using detail::computeAoBias;
 using detail::safeSigmoid;
 
@@ -162,32 +163,27 @@ Float4 composeEnhancedPixel(
     const Float4& albedoRoughness,
     const ResidualPacket& res,
     float structureIntensity,
-    float toneIntensity) noexcept {
+    float toneIntensity,
+    float exposureScale) noexcept {
     // Guaranteed Property #1: exact bit-for-bit passthrough at (s == 0, tau == 0)
     if (structureIntensity == 0.0f && toneIntensity == 0.0f) {
         return baseColorHDR;
     }
 
-    if (res.r3.y <= 0.0f || baseColorHDR.w <= 0.0f) {
-        return baseColorHDR;
+    const Float4 base = detail::sanitizeColor(baseColorHDR);
+    if (res.r3.y <= 0.0f || base.w <= 0.0f) {
+        return base;
     }
 
     const float s = std::clamp(structureIntensity, 0.0f, 1.0f);
     const float tau = std::clamp(toneIntensity, 0.0f, 1.0f);
 
-    const float aoMul = 1.0f + (res.r0.x - 1.0f) * s;
-    const float gtR = 1.0f + (res.r1.w - 1.0f) * tau;
-    const float gtG = 1.0f + (res.r2.w - 1.0f) * tau;
-    const float gtB = 1.0f + (res.r3.x - 1.0f) * tau;
-
-    const float outR = baseColorHDR.x * aoMul * gtR + s * res.r0.y +
-                       tau * (albedoRoughness.x * res.r1.x + res.r2.x);
-    const float outG = baseColorHDR.y * aoMul * gtG + s * res.r0.z +
-                       tau * (albedoRoughness.y * res.r1.y + res.r2.y);
-    const float outB = baseColorHDR.z * aoMul * gtB + s * res.r0.w +
-                       tau * (albedoRoughness.z * res.r1.z + res.r2.z);
-
-    return {outR, outG, outB, baseColorHDR.w};
+    // The additive residuals are absolute amounts at the brightness of the models: back to the units of
+    // baseColorHDR. They can exceed the light of a dark pixel, whose colour then stops at 0.
+    const Float4 c = detail::composeUnclamped(base, detail::sanitizeAlbedoRoughness(albedoRoughness), res, s, tau,
+                                              1.0f / exposureScale);
+    constexpr float kMax = detail::kMaxRadiance;
+    return {std::clamp(c.x, 0.0f, kMax), std::clamp(c.y, 0.0f, kMax), std::clamp(c.z, 0.0f, kMax), c.w};
 }
 
 void composeEnhancedImage(
@@ -204,7 +200,8 @@ void composeEnhancedImage(
                 gbuf.albedoRoughness[i],
                 residuals[i],
                 structureIntensity,
-                toneIntensity);
+                toneIntensity,
+                gbuf.exposureScale);
         }
     }, 2048u);
 }
@@ -232,7 +229,9 @@ ResidualPacket computeAnalyticalResiduals(
         0.50f * cav0 + 0.45f * cav1 + 0.35f * cav2 +
         0.30f * nvar0 + 0.25f * nvar1 + 0.20f * nvar2,
         0.0f, 0.75f);
-    const float cAo = std::clamp(1.0f - 0.65f * occ, bounds.cAoMin, bounds.cAoMax);
+    // clampOr: whatever the inputs of a direct caller, the residuals are finite and bounded, as the ones
+    // of decodeBoundedResiduals().
+    const float cAo = clampOr(1.0f - 0.65f * occ, bounds.cAoMin, bounds.cAoMax, 1.0f);
 
     // 2. Micro-contrast & grazing sheen (Fabric sheen / Metal edge glint)
     float dSr = 0.0f, dSg = 0.0f, dSb = 0.0f;
@@ -251,9 +250,9 @@ ResidualPacket computeAnalyticalResiduals(
         dSg = specBoost * albedoRoughness.y;
         dSb = specBoost * albedoRoughness.z;
     }
-    dSr = std::clamp(dSr, -bounds.maxStructDelta, bounds.maxStructDelta);
-    dSg = std::clamp(dSg, -bounds.maxStructDelta, bounds.maxStructDelta);
-    dSb = std::clamp(dSb, -bounds.maxStructDelta, bounds.maxStructDelta);
+    dSr = clampOr(dSr, -bounds.maxStructDelta, bounds.maxStructDelta, 0.0f);
+    dSg = clampOr(dSg, -bounds.maxStructDelta, bounds.maxStructDelta, 0.0f);
+    dSb = clampOr(dSb, -bounds.maxStructDelta, bounds.maxStructDelta, 0.0f);
 
     // 3. Indirect Bounce approximation from normal-biased 8x & 4x pyramid mean color
     constexpr float kLog17 = 2.833213344f;
@@ -263,9 +262,9 @@ ResidualPacket computeAnalyticalResiduals(
     const float p2r = expDecode(features[30]), p2g = expDecode(features[31]), p2b = expDecode(features[32]);
     const float p3r = expDecode(features[39]), p3g = expDecode(features[40]), p3b = expDecode(features[41]);
     const float diffuseScale = (1.0f - normalMetallic.w) * 0.20f;
-    const float dBr = std::clamp((0.35f * p2r + 0.65f * p3r) * diffuseScale, -bounds.maxBounceDelta, bounds.maxBounceDelta);
-    const float dBg = std::clamp((0.35f * p2g + 0.65f * p3g) * diffuseScale, -bounds.maxBounceDelta, bounds.maxBounceDelta);
-    const float dBb = std::clamp((0.35f * p2b + 0.65f * p3b) * diffuseScale, -bounds.maxBounceDelta, bounds.maxBounceDelta);
+    const float dBr = clampOr((0.35f * p2r + 0.65f * p3r) * diffuseScale, -bounds.maxBounceDelta, bounds.maxBounceDelta, 0.0f);
+    const float dBg = clampOr((0.35f * p2g + 0.65f * p3g) * diffuseScale, -bounds.maxBounceDelta, bounds.maxBounceDelta, 0.0f);
+    const float dBb = clampOr((0.35f * p2b + 0.65f * p3b) * diffuseScale, -bounds.maxBounceDelta, bounds.maxBounceDelta, 0.0f);
 
     // 4. Analytical Subsurface Scattering (active ONLY on Skin / Foliage)
     float dSssR = 0.0f, dSssG = 0.0f, dSssB = 0.0f;
@@ -285,14 +284,14 @@ ResidualPacket computeAnalyticalResiduals(
             dSssG = 0.32f * wrap * std::max(sssG - 0.30f * baseColorHDR.y, 0.0f);
             dSssB = 0.08f * wrap * std::max(sssB - 0.30f * baseColorHDR.z, 0.0f);
         }
-        dSssR = std::clamp(dSssR, -bounds.maxSssDelta, bounds.maxSssDelta);
-        dSssG = std::clamp(dSssG, -bounds.maxSssDelta, bounds.maxSssDelta);
-        dSssB = std::clamp(dSssB, -bounds.maxSssDelta, bounds.maxSssDelta);
+        dSssR = clampOr(dSssR, -bounds.maxSssDelta, bounds.maxSssDelta, 0.0f);
+        dSssG = clampOr(dSssG, -bounds.maxSssDelta, bounds.maxSssDelta, 0.0f);
+        dSssB = clampOr(dSssB, -bounds.maxSssDelta, bounds.maxSssDelta, 0.0f);
     }
 
     // 5. Gentle contextual tonal harmony
     const float lumDelta = std::tanh((features[3] - 0.35f) * 1.5f);
-    const float gTone = std::clamp(1.0f + 0.05f * lumDelta, bounds.gToneMin, bounds.gToneMax);
+    const float gTone = clampOr(1.0f + 0.05f * lumDelta, bounds.gToneMin, bounds.gToneMax, 1.0f);
 
     ResidualPacket p{};
     p.r0 = {cAo, dSr, dSg, dSb};
@@ -300,6 +299,27 @@ ResidualPacket computeAnalyticalResiduals(
     p.r2 = {dSssR, dSssG, dSssB, gTone};
     p.r3 = {gTone, 1.0f, 0.0f, 0.0f};
     return p;
+}
+
+PackedResidual packResidual(const ResidualPacket& r) noexcept {
+    auto two = [](float a, float b) noexcept -> uint32_t {
+        constexpr float kMaxHalf = 65504.0f;
+        return static_cast<uint32_t>(cynnl::floatToHalfBits(std::clamp(a, -kMaxHalf, kMaxHalf))) |
+               (static_cast<uint32_t>(cynnl::floatToHalfBits(std::clamp(b, -kMaxHalf, kMaxHalf))) << 16u);
+    };
+    return {{two(r.r0.x - 1.0f, r.r0.y), two(r.r0.z, r.r0.w), two(r.r1.x, r.r1.y), two(r.r1.z, r.r1.w - 1.0f),
+             two(r.r2.x, r.r2.y), two(r.r2.z, r.r2.w - 1.0f), two(r.r3.x - 1.0f, r.r3.y), 0u}};
+}
+
+ResidualPacket unpackResidual(const PackedResidual& p) noexcept {
+    auto lo = [&](size_t i) noexcept { return cynnl::halfBitsToFloat(static_cast<uint16_t>(p.words[i] & 0xffffu)); };
+    auto hi = [&](size_t i) noexcept { return cynnl::halfBitsToFloat(static_cast<uint16_t>(p.words[i] >> 16u)); };
+    ResidualPacket r{};
+    r.r0 = {1.0f + lo(0), hi(0), lo(1), hi(1)};
+    r.r1 = {lo(2), hi(2), lo(3), 1.0f + hi(3)};
+    r.r2 = {lo(4), hi(4), lo(5), 1.0f + hi(5)};
+    r.r3 = {1.0f + lo(6), hi(6), 0.0f, 0.0f};
+    return r;
 }
 
 } // namespace cy3dgne

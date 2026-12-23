@@ -84,10 +84,12 @@ struct VulkanAccelerationStructure {
     VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
     BufferHandle storageBuffer{};
     BufferHandle clasClustersStorageBuffer{};
+    BufferHandle tlasUpdateInput{};
     VkMicromapEXT micromap = VK_NULL_HANDLE;
     BufferHandle micromapStorageBuffer{};
     u64 deviceAddress = 0ull;
     u32 bindlessIndex = kInvalidBindlessIndex;
+    u32 instanceCount = 0;
     bool isTlas = false;
     bool isClas = false;
     bool allowUpdate = false;
@@ -194,12 +196,13 @@ public:
     resolveTimestampQueries(QueryPoolHandle handle, u32 firstQuery, u32 queryCount) override;
 
     // Ray Tracing Acceleration Structures
-    [[nodiscard]] Result<AccelerationStructureHandle> createBlas(const BlasDesc& desc) override;
+    [[nodiscard]] Result<AccelerationStructureHandle> createBlas(const BlasDesc& desc, BlasBuildStats* stats = nullptr) override;
     [[nodiscard]] Result<AccelerationStructureHandle>
     createClasBlas(const ClasBlasDesc& desc) override;
     [[nodiscard]] Status refitBlas(AccelerationStructureHandle blas,
                                    const BlasDesc& desc) override;
     [[nodiscard]] Result<AccelerationStructureHandle> createTlas(const TlasDesc& desc) override;
+    [[nodiscard]] Status refitTlas(AccelerationStructureHandle tlas, const TlasDesc& desc) override;
     void destroyAccelerationStructure(AccelerationStructureHandle handle) override;
     [[nodiscard]] u32
     getAccelerationStructureBindlessIndex(AccelerationStructureHandle handle) const noexcept override;
@@ -392,6 +395,8 @@ private:
 
     // Persistent synchronous upload staging (uploadBuffer / uploadTextureMips) & AS build scratch
     [[nodiscard]] Status ensureUploadStagingLocked(u64 sizeBytes);
+    [[nodiscard]] Result<AccelerationStructureHandle> buildTlas(const TlasDesc& desc,
+                                                               AccelerationStructureHandle previous);
     [[nodiscard]] Result<u64> ensureAsScratchLocked(u64 sizeBytes);
 
     // Async staging ring helpers (stagingMutex_ held)

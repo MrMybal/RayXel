@@ -37,15 +37,17 @@ namespace cy3dgne {
     float alpha) noexcept;
 
 // Exact deterministic composition:
-//   I_out = I_base * lerp(1, c_ao, s) * lerp(1, g_tone, tau)
-//         + s * dS_struct + tau * (Albedo * dL_bounce + dL_sss)
+//   I_out = max(0, I_base * lerp(1, c_ao, s) * lerp(1, g_tone, tau)
+//                  + (s * dS_struct + tau * (Albedo * dL_bounce + dL_sss)) / exposureScale)
+// exposureScale: see GbufferView::exposureScale (composeEnhancedImage reads it there).
 // Guaranteed bit-for-bit identical to baseColorHDR when (s == 0.0f && tau == 0.0f).
 [[nodiscard]] Float4 composeEnhancedPixel(
     const Float4& baseColorHDR,
     const Float4& albedoRoughness,
     const ResidualPacket& res,
     float structureIntensity,
-    float toneIntensity) noexcept;
+    float toneIntensity,
+    float exposureScale = 1.0f) noexcept;
 
 void composeEnhancedImage(
     const GbufferView& gbuf,
@@ -54,7 +56,8 @@ void composeEnhancedImage(
     float structureIntensity,
     float toneIntensity);
 
-// Analytical fallback (zero MLP): computes bounded residuals directly from the 48-D 3D-guided feature vector
+// Analytical fallback (zero MLP): computes bounded residuals directly from the 48-D 3D-guided feature vector.
+// baseColorHDR is the colour times GbufferView::exposureScale, as in the features.
 [[nodiscard]] ResidualPacket computeAnalyticalResiduals(
     const float features[kFeatureDim],
     const Float4& baseColorHDR,
@@ -62,5 +65,9 @@ void composeEnhancedImage(
     const Float4& normalMetallic,
     uint32_t materialClassId,
     const ResidualBounds& bounds) noexcept;
+
+// Half-float storage of a residual (see PackedResidual), as written by the GPU session.
+[[nodiscard]] PackedResidual packResidual(const ResidualPacket& r) noexcept;
+[[nodiscard]] ResidualPacket unpackResidual(const PackedResidual& p) noexcept;
 
 } // namespace cy3dgne

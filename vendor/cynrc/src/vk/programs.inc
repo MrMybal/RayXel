@@ -22,6 +22,7 @@ CYNRC_PROGRAM(cynrc_prepare_queries, "prepare_queries.slang", "mainPrepareQuerie
 CYNRC_PROGRAM(cynrc_composite_queries, "composite_queries.slang", "mainCompositeQueries", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_prepare_bootstrap, "prepare_bootstrap.slang", "mainPrepareBootstrap", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_resolve_training, "resolve_training.slang", "mainResolveTraining", "spirv_1_5", "", "")
+CYNRC_PROGRAM(cynrc_blend_ema, "blend_ema.slang", "mainBlendEma", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_raster_gi_query, "raster_gi_query.slang", "mainRasterGiQuery", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_raster_gi_upsample, "raster_gi_upsample.slang", "mainRasterGiUpsample", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_inline_eval, "inline_eval.slang", "mainInlineEval", "spirv_1_5", "", "")

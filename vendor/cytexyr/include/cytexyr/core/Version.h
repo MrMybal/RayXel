@@ -4,7 +4,7 @@
 
 #define CYTEXYR_VERSION_MAJOR 0
 #define CYTEXYR_VERSION_MINOR 1
-#define CYTEXYR_VERSION_PATCH 1
+#define CYTEXYR_VERSION_PATCH 2
 
 /// `.cytex` container format version written by this library.
 #define CYTEXYR_FORMAT_VERSION_MAJOR 1

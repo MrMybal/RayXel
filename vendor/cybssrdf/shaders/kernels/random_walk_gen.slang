@@ -4,6 +4,8 @@
 // GPU volumetric Random-Walk simulator generating millions of internal scattering paths/sec
 // directly into device-local feature [N * 16] and target [N] buffers for CyNNL 0.4.0 training.
 
+#include "../shared/training_ranges.h"
+
 import cybssrdf;
 
 struct RandomWalkGenPC {
@@ -17,6 +19,7 @@ struct RandomWalkGenPC {
     float farRadiusSplit;
     float boundaryEps;
     uint useFixedQueries; // 0: sample random calibrated queries; 1: read optical/geom from gFixedQueries
+    float rrMin;
 };
 
 [[vk::push_constant]] ConstantBuffer<RandomWalkGenPC> pc;
@@ -46,68 +49,81 @@ float randRange(inout uint state, float lo, float hi) {
     return lo + (hi - lo) * rand01(state);
 }
 
+float randLogRange(inout uint state, float lo, float hi) {
+    return exp(randRange(state, log(lo), log(hi)));
+}
+
+// `value` varied by up to +/- `relative`, within the albedos used for training
+float varyAlbedo(inout uint state, float value, float relative) {
+    return clamp(value * randRange(state, 1.0 - relative, 1.0 + relative),
+                 CYBSSRDF_TRAIN_ALBEDO_MIN, CYBSSRDF_TRAIN_ALBEDO_MAX);
+}
+
+// Same draws as sampleTrainingQuery in random_walk.cpp; the ranges are in training_ranges.h
 void sampleTrainingQueryGpu(uint material, inout uint rng,
                             out CyBssrdfOpticalParams opt,
                             out CyBssrdfGeometryParams geom,
                             out float3 viewLocal)
 {
     if (material == CYBSSRDF_MAT_UNIVERSAL) {
-        float uMat = rand01(rng);
-        if (uMat < 0.78) {
-            uint idx = pcgNext(rng) % 5u;
-            opt = cybssrdfGetMaterialPreset(idx);
-            if (rand01(rng) < 0.5) {
-                opt.diffuseAlbedo.x = clamp(opt.diffuseAlbedo.x * randRange(rng, 0.90, 1.10), 0.05, 0.97);
-                opt.diffuseAlbedo.y = clamp(opt.diffuseAlbedo.y * randRange(rng, 0.90, 1.10), 0.05, 0.97);
-                opt.diffuseAlbedo.z = clamp(opt.diffuseAlbedo.z * randRange(rng, 0.90, 1.10), 0.05, 0.97);
-                opt.meanFreePath.x = max(1e-4, opt.meanFreePath.x * exp(randRange(rng, -0.25, 0.25)));
-                opt.meanFreePath.y = max(1e-4, opt.meanFreePath.y * exp(randRange(rng, -0.25, 0.25)));
-                opt.meanFreePath.z = max(1e-4, opt.meanFreePath.z * exp(randRange(rng, -0.25, 0.25)));
-                opt.anisotropy = clamp(opt.anisotropy + randRange(rng, -0.10, 0.10), -0.5, 0.90);
-                opt.ior = clamp(opt.ior + randRange(rng, -0.05, 0.05), 1.1, 1.75);
+        if (rand01(rng) < CYBSSRDF_TRAIN_PRESET_SHARE) {
+            opt = cybssrdfGetMaterialPreset(pcgNext(rng) % CYBSSRDF_TRAIN_PRESET_COUNT);
+            if (rand01(rng) < CYBSSRDF_TRAIN_VARIED_SHARE) {
+                [unroll]
+                for (uint c = 0u; c < 3u; ++c) {
+                    opt.diffuseAlbedo[c] = varyAlbedo(rng, opt.diffuseAlbedo[c], CYBSSRDF_TRAIN_VARIED_ALBEDO);
+                }
+                [unroll]
+                for (uint c = 0u; c < 3u; ++c) {
+                    float logMfp = randRange(rng, -CYBSSRDF_TRAIN_VARIED_LOG_MFP, CYBSSRDF_TRAIN_VARIED_LOG_MFP);
+                    opt.meanFreePath[c] = max(CYBSSRDF_TRAIN_MFP_FLOOR, opt.meanFreePath[c] * exp(logMfp));
+                }
+                float dg = randRange(rng, -CYBSSRDF_TRAIN_VARIED_ANISOTROPY, CYBSSRDF_TRAIN_VARIED_ANISOTROPY);
+                float dn = randRange(rng, -CYBSSRDF_TRAIN_VARIED_IOR, CYBSSRDF_TRAIN_VARIED_IOR);
+                opt.anisotropy = clamp(opt.anisotropy + dg, CYBSSRDF_TRAIN_ANISOTROPY_MIN, CYBSSRDF_TRAIN_ANISOTROPY_MAX);
+                opt.ior = clamp(opt.ior + dn, CYBSSRDF_TRAIN_IOR_MIN, CYBSSRDF_TRAIN_IOR_MAX);
             }
         } else {
-            float baseMfp = exp(randRange(rng, log(0.001), log(0.020)));
-            opt.diffuseAlbedo = float3(
-                randRange(rng, 0.10, 0.96),
-                randRange(rng, 0.10, 0.96),
-                randRange(rng, 0.10, 0.96)
-            );
-            opt.meanFreePath = float3(
-                baseMfp * randRange(rng, 0.15, 1.0),
-                baseMfp * randRange(rng, 0.15, 1.0),
-                baseMfp * randRange(rng, 0.15, 1.0)
-            );
-            opt.anisotropy = randRange(rng, -0.2, 0.88);
-            opt.ior = randRange(rng, 1.20, 1.65);
+            float baseMfp = randLogRange(rng, CYBSSRDF_TRAIN_ANY_MFP_MIN, CYBSSRDF_TRAIN_ANY_MFP_MAX);
+            [unroll]
+            for (uint c = 0u; c < 3u; ++c) {
+                opt.diffuseAlbedo[c] = randRange(rng, CYBSSRDF_TRAIN_ANY_ALBEDO_MIN, CYBSSRDF_TRAIN_ANY_ALBEDO_MAX);
+            }
+            [unroll]
+            for (uint c = 0u; c < 3u; ++c) {
+                opt.meanFreePath[c] = baseMfp * randRange(rng, CYBSSRDF_TRAIN_ANY_MFP_RATIO_MIN, 1.0);
+            }
+            opt.anisotropy = randRange(rng, CYBSSRDF_TRAIN_ANY_ANISOTROPY_MIN, CYBSSRDF_TRAIN_ANY_ANISOTROPY_MAX);
+            opt.ior = randRange(rng, CYBSSRDF_TRAIN_ANY_IOR_MIN, CYBSSRDF_TRAIN_ANY_IOR_MAX);
         }
     } else {
         opt = cybssrdfGetMaterialPreset(material);
-        opt.diffuseAlbedo.x = clamp(opt.diffuseAlbedo.x * randRange(rng, 0.92, 1.08), 0.05, 0.97);
-        opt.diffuseAlbedo.y = clamp(opt.diffuseAlbedo.y * randRange(rng, 0.92, 1.08), 0.05, 0.97);
-        opt.diffuseAlbedo.z = clamp(opt.diffuseAlbedo.z * randRange(rng, 0.92, 1.08), 0.05, 0.97);
+        [unroll]
+        for (uint c = 0u; c < 3u; ++c) {
+            opt.diffuseAlbedo[c] = varyAlbedo(rng, opt.diffuseAlbedo[c], CYBSSRDF_TRAIN_PRESET_ALBEDO);
+        }
     }
 
     float dRef = cybssrdfReferenceMfp(opt);
-    uint shapeIdx = pcgNext(rng) % 5u;
+    uint shapeIdx = pcgNext(rng) % CYBSSRDF_TRAIN_SHAPE_COUNT;
     geom.shape = shapeIdx;
-    geom.radius = 1e6;
-    geom.thickness = 1e6;
+    geom.radius = CYBSSRDF_INFINITE_THICKNESS;
+    geom.thickness = CYBSSRDF_INFINITE_THICKNESS;
     geom.wedgeSlope = 0.25;
     geom.pad0 = 0.0; geom.pad1 = 0.0; geom.pad2 = 0.0; geom.pad3 = 0.0;
 
     if (shapeIdx == CYBSSRDF_SHAPE_THIN_SLAB) {
-        geom.thickness = dRef * exp(randRange(rng, log(0.15), log(12.0)));
+        geom.thickness = dRef * randLogRange(rng, CYBSSRDF_TRAIN_SLAB_THICKNESS_MIN, CYBSSRDF_TRAIN_SLAB_THICKNESS_MAX);
     } else if (shapeIdx == CYBSSRDF_SHAPE_SPHERE) {
-        geom.radius = dRef * exp(randRange(rng, log(0.35), log(20.0)));
+        geom.radius = dRef * randLogRange(rng, CYBSSRDF_TRAIN_SPHERE_RADIUS_MIN, CYBSSRDF_TRAIN_SPHERE_RADIUS_MAX);
     } else if (shapeIdx == CYBSSRDF_SHAPE_THIN_WEDGE) {
-        geom.thickness = dRef * exp(randRange(rng, log(0.15), log(6.0)));
-        geom.wedgeSlope = randRange(rng, 0.08, 0.70);
+        geom.thickness = dRef * randLogRange(rng, CYBSSRDF_TRAIN_WEDGE_THICKNESS_MIN, CYBSSRDF_TRAIN_WEDGE_THICKNESS_MAX);
+        geom.wedgeSlope = randRange(rng, CYBSSRDF_TRAIN_WEDGE_SLOPE_MIN, CYBSSRDF_TRAIN_WEDGE_SLOPE_MAX);
     } else if (shapeIdx == CYBSSRDF_SHAPE_CYLINDER) {
-        geom.radius = dRef * exp(randRange(rng, log(0.35), log(18.0)));
+        geom.radius = dRef * randLogRange(rng, CYBSSRDF_TRAIN_CYLINDER_RADIUS_MIN, CYBSSRDF_TRAIN_CYLINDER_RADIUS_MAX);
     }
 
-    float cosTheta = randRange(rng, 0.15, 1.0);
+    float cosTheta = randRange(rng, CYBSSRDF_TRAIN_VIEW_COSINE_MIN, 1.0);
     float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
     float phi = CYBSSRDF_TWO_PI * rand01(rng);
     viewLocal = float3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
@@ -115,8 +131,8 @@ void sampleTrainingQueryGpu(uint material, inout uint rng,
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void mainRandomWalkGen(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+void mainRandomWalkGen(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+    uint idx = cynnlLinearThreadIndex(groupId, groupThreadId, 64u); // the dispatch may be folded into rows
     if (idx >= pc.sampleCount) {
         return;
     }
@@ -151,7 +167,9 @@ void mainRandomWalkGen(uint3 tid : SV_DispatchThreadID) {
     // Exact volumetric Random-Walk simulation (hero-wavelength spectral MIS + HG + Fresnel/TIR)
     float dRef = cybssrdfReferenceMfp(opt);
     float invDRef = 1.0 / dRef;
-    float3 sigmaT = float3(1.0) / max(opt.meanFreePath, float3(1e-6));
+    // Same floor and same coefficients without unit as traceRandomWalkSingle
+    float3 sigmaT = float3(1.0) / max(opt.meanFreePath, float3(1e-3 * dRef));
+    float3 sigmaRel = sigmaT * dRef;
     float3 alpha = cybssrdfDiffuseToSingleScatter(opt.diffuseAlbedo, opt.anisotropy);
 
     float3 nO = float3(0.0, 0.0, 1.0);
@@ -160,7 +178,7 @@ void mainRandomWalkGen(uint3 tid : SV_DispatchThreadID) {
     float t12 = max(0.0, 1.0 - f12);
     float3 initDir;
     bool okEntry = cybssrdfRefract(wo, nO, opt.ior, initDir);
-    float epsPush = min(pc.boundaryEps * dRef, 0.1 * max(gd.thickness, 1e-5));
+    float epsPush = min(pc.boundaryEps * dRef, 0.1 * gd.thickness);
 
     uint nWalks = max(pc.walksPerSample, 1u);
     float invWalks = 1.0 / float(nWalks);
@@ -173,55 +191,56 @@ void mainRandomWalkGen(uint3 tid : SV_DispatchThreadID) {
     float frontWeightSum = 0.0;
     float2 chosenUv = float2(0.0);
 
-    if (okEntry) {
-        for (uint w = 0u; w < nWalks; ++w) {
-            float3 pos = float3(0.0, 0.0, -epsPush);
-            float3 dir = initDir;
-            float3 beta = float3(t12);
+    // One flat loop over the bounces of all walks: a lane starts its next walk as soon as one ends, instead
+    // of idling until the longest walk of its wave is over (walks last from 1 to thousands of bounces).
+    float3 startPos = float3(0.0, 0.0, -epsPush);
+    float3 pos = startPos;
+    float3 dir = initDir;
+    float3 beta = float3(t12);
+    uint bounce = 0u;
+    uint walk = okEntry ? 0u : nWalks;
+    while (walk < nWalks) {
+        bool ended = false;
+        CyBssrdfBoundaryHit hit = cybssrdfIntersectInterior(geom, pos, dir);
+        float tBound = hit.hit ? hit.t : 1e30;
 
-            for (uint b = 0u; b < pc.maxBounces; ++b) {
-                CyBssrdfBoundaryHit hit = cybssrdfIntersectInterior(geom, pos, dir);
-                float tBound = hit.hit ? hit.t : 1e30;
+        float sumB = beta.x + beta.y + beta.z;
+        float3 pCh = (sumB > 1e-12) ? (beta / sumB) : float3(1.0 / 3.0);
+        float uCh = rand01(rng);
+        float heroSigmaT = (uCh < pCh.x) ? sigmaT.x : ((uCh < pCh.x + pCh.y) ? sigmaT.y : sigmaT.z);
 
-                float sumB = beta.x + beta.y + beta.z;
-                float3 pCh = (sumB > 1e-12) ? (beta / sumB) : float3(1.0 / 3.0);
-                float uCh = rand01(rng);
-                float heroSigmaT = (uCh < pCh.x) ? sigmaT.x : ((uCh < pCh.x + pCh.y) ? sigmaT.y : sigmaT.z);
+        float uDist = clamp(rand01(rng), 1e-7, 1.0 - 1e-7);
+        float tScatter = -log(1.0 - uDist) / heroSigmaT;
 
-                float uDist = clamp(rand01(rng), 1e-7, 1.0 - 1e-7);
-                float tScatter = -log(1.0 - uDist) / heroSigmaT;
+        if (hit.hit && tScatter >= tBound) {
+            float3 tr = exp(-sigmaT * tBound);
+            float pdfTrans = dot(pCh, tr);
+            if (pdfTrans <= 1e-12) {
+                ended = true;
+            } else {
+                beta *= (tr / pdfTrans);
 
-                if (hit.hit && tScatter >= tBound) {
-                    float3 tr = exp(-sigmaT * tBound);
-                    float pdfTrans = dot(pCh, tr);
-                    if (pdfTrans <= 1e-12) {
-                        break;
-                    }
-                    beta *= (tr / pdfTrans);
-
-                    float cosInt = max(0.0, dot(dir, hit.outwardNormal));
-                    float fInt = cybssrdfFresnelDielectric(cosInt, 1.0 / max(opt.ior, 1.0));
-                    if (rand01(rng) < fInt) {
-                        dir = normalize(dir - hit.outwardNormal * (2.0 * dot(dir, hit.outwardNormal)));
-                        pos = hit.position - hit.outwardNormal * epsPush;
-                        continue;
-                    }
-
+                float cosInt = max(0.0, dot(dir, hit.outwardNormal));
+                float fInt = cybssrdfFresnelDielectric(cosInt, 1.0 / max(opt.ior, 1.0));
+                if (rand01(rng) < fInt) {
+                    dir = normalize(dir - hit.outwardNormal * (2.0 * dot(dir, hit.outwardNormal)));
+                    pos = hit.position - hit.outwardNormal * epsPush;
+                } else {
                     // Exited boundary
-                    float3 tp = clamp(beta, float3(0.0), float3(4.0));
+                    ended = true;
                     exitCount += 1u;
                     float2 uv = float2(hit.position.x * invDRef, hit.position.y * invDRef);
                     float rad = length(uv);
                     sumRadius += rad;
 
                     if (hit.outwardNormal.z < 0.0) {
-                        sumBack += tp;
+                        sumBack += beta;
                     } else {
-                        sumFront += tp;
+                        sumFront += beta;
                         if (rad > pc.farRadiusSplit) {
-                            sumFar += tp;
+                            sumFar += beta;
                         }
-                        float lum = max(cybssrdfLuminance(tp), 0.0);
+                        float lum = max(cybssrdfLuminance(beta), 0.0);
                         if (lum > 1e-6) {
                             frontWeightSum += lum;
                             if (rand01(rng) * frontWeightSum <= lum) {
@@ -229,33 +248,47 @@ void mainRandomWalkGen(uint3 tid : SV_DispatchThreadID) {
                             }
                         }
                     }
-                    break;
                 }
+            }
+        } else {
+            // Internal scatter
+            pos += dir * tScatter;
+            float3 tr = exp(-sigmaT * tScatter);
+            float pdfScat = dot(pCh, sigmaRel * tr);
+            if (pdfScat <= 1e-12) {
+                ended = true;
+            } else {
+                beta = (beta * alpha * sigmaRel * tr) / pdfScat;
+                float u1 = rand01(rng);
+                float u2 = rand01(rng);
+                dir = cybssrdfSampleHG(dir, opt.anisotropy, u1, u2);
 
-                // Internal scatter
-                pos += dir * tScatter;
-                float3 tr = exp(-sigmaT * tScatter);
-                float pdfScat = dot(pCh, sigmaT * tr);
-                if (pdfScat <= 1e-12) {
-                    break;
-                }
-                beta = (beta * alpha * sigmaT * tr) / pdfScat;
-                dir = cybssrdfSampleHG(dir, opt.anisotropy, rand01(rng), rand01(rng));
-
-                if (b >= pc.rrStart) {
-                    float qSurv = clamp(max(beta.x, max(beta.y, beta.z)), 0.05, 0.95);
+                // Survival reaches 1 (see traceRandomWalkSingle): a ceiling would let weights grow without bound
+                if (bounce >= pc.rrStart) {
+                    float qSurv = clamp(max(beta.x, max(beta.y, beta.z)), pc.rrMin, 1.0);
                     if (rand01(rng) >= qSurv) {
-                        break;
+                        ended = true;
+                    } else {
+                        beta /= qSurv;
                     }
-                    beta /= qSurv;
                 }
             }
         }
+
+        ++bounce;
+        if (ended || bounce >= pc.maxBounces) {
+            ++walk;
+            bounce = 0u;
+            pos = startPos;
+            dir = initDir;
+            beta = float3(t12);
+        }
     }
 
-    float3 front = clamp(sumFront * invWalks, float3(0.0), float3(0.995));
-    float3 back = clamp(sumBack * invWalks, float3(0.0), float3(0.995) - front);
-    float3 farV = clamp(sumFar * invWalks, float3(0.0), front);
+    // Plain averages, not capped to 1 (see estimateRandomWalkTarget): a cap on noisy values darkens the mean
+    float3 front = sumFront * invWalks;
+    float3 back = sumBack * invWalks;
+    float3 farV = sumFar * invWalks;
 
     CyBssrdfTrainTarget tgt;
     tgt.targetFrontR = front.x;

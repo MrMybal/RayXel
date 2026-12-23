@@ -7,3 +7,12 @@ results/*.ppm
 .vscode/
 .idea/
 compile_commands.json
+CMakeUserPresets.json
+.env
+.env.*
+*.log
+*.pem
+*.pfx
+*.key
+node_modules/
+/.CyDocBuild/internal/

@@ -42,9 +42,9 @@ bool cynrcEmitsTrainSample(NrcTrainVertex v, bool globalFactorize) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainResolveTraining(uint3 dtid : SV_DispatchThreadID) {
+public void mainResolveTraining(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint recCount = min(gRecordCount[0], pc.maxRecords);
-    uint r = dtid.x;
+    uint r = cynnlLinearThreadIndex(gid, gtid, 64u); // the groups may be folded into (x, y)
     if (r >= recCount) {
         return;
     }

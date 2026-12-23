@@ -1,4 +1,6 @@
 #include "cytexyr/cook/TextureCooker.h"
+#include "detail/FiniteValues.h"
+#include "detail/SvtTiles.h"
 #include "detail/Trace.h"
 
 #include "cytexyr/cook/SvtBaker.h"
@@ -75,6 +77,44 @@ ColorSpace defaultOutputColorSpace(TextureUsage usage, ColorSpace source, PixelF
     return colorPrimariesOf(source) == ColorPrimaries::displayP3 ? ColorSpace::displayP3 : ColorSpace::srgb;
 }
 
+/// encodeImage() for a chain whose large mips are already encoded as SVT tiles: their blocks are
+/// copied from the tiles (blocks are independent, the result is the same) and only the others are
+/// encoded.
+Status encodeAroundTiles(const Image& chain, PixelFormat format, const BlockEncodeSettings& settings,
+                         const CytexSvtPayload& svt, bool wrappedBorders, Image& out) {
+    const PixelFormatInfo& info = pixelFormatInfo(format);
+    ImageDesc d = chain.desc();
+    d.format = format;
+    Image result;
+    CYTEXYR_RETURN_IF_ERROR(Image::create(d, result));
+    const auto fromTiles = [&](std::uint32_t mip) {
+        const Extent3D e = chain.mipExtent(mip);
+        // A tile completes the last blocks of a mip with its border. Clamped, that is what
+        // encodeSurface() does too; wrapped, those blocks would differ.
+        const bool wholeBlocks = e.width % info.blockWidth == 0 && e.height % info.blockHeight == 0;
+        return mip < svt.tiledMipCount && (wholeBlocks || !wrappedBorders);
+    };
+    std::vector<std::uint8_t> blocks;
+    for (std::uint32_t layer = 0; layer < d.layers; ++layer) {
+        for (std::uint32_t mip = 0; mip < d.mipLevels; ++mip) {
+            if (!fromTiles(mip)) {
+                const Extent3D e = chain.mipExtent(mip);
+                CYTEXYR_RETURN_IF_ERROR(encodeSurface(chain.pixelsF(layer, mip), e.width, e.height, format, settings, blocks));
+                CYTEXYR_RETURN_IF_ERROR(result.setData(layer, mip, blocks));
+            }
+        }
+    }
+    for (const CytexSvtTileData& tile : svt.tiles) {
+        if (fromTiles(tile.mip)) {
+            const Extent3D e = chain.mipExtent(tile.mip);
+            detail::copySvtTileInterior(info, svt.tileSize, svt.border, e.width, e.height, tile.tileX, tile.tileY,
+                                        tile.bytes.data(), result.data(tile.layer, tile.mip).data());
+        }
+    }
+    out = std::move(result);
+    return Status::success();
+}
+
 } // namespace
 
 Status cookTexture(const Image& source, const TexCookSettings& settings, CookedTexture& out) {
@@ -112,45 +152,58 @@ Status cookTexture(const Image& source, const TexCookSettings& settings, CookedT
     }
     // 2. Strict linear working space (filtering always happens in linear light).
     if (!dataUsage) {
+        for (std::uint32_t layer = 0; layer < work.layers(); ++layer) {
+            for (std::uint32_t mip = 0; mip < work.mipLevels(); ++mip) {
+                detail::makeFinite(work.pixelsF(layer, mip), work.data(layer, mip).size() / 4);
+            }
+        }
         CYTEXYR_RETURN_IF_ERROR(convertColorSpace(work, linearColorSpaceOf(outputCs), CpuBackend::automatic));
     }
+
+    MipSettings ms = settings.mips;
+    ms.normalMap = ms.normalMap || usage == TextureUsage::normalMap;
+    if (ms.jobs == nullptr) {
+        ms.jobs = settings.jobs;
+    }
+
+    Image toksvigNormals; // reduced copy, when mip 0 is reduced
 
     // 3. Optional downscale of mip 0.
     if (settings.maxDimension > 0 && std::max(work.width(), work.height()) > settings.maxDimension &&
         work.dimension() != TextureDimension::texture3D) {
-        const float s = static_cast<float>(settings.maxDimension) / static_cast<float>(std::max(work.width(), work.height()));
-        const std::uint32_t nw = std::max(1u, static_cast<std::uint32_t>(static_cast<float>(work.width()) * s));
-        const std::uint32_t nh = std::max(1u, static_cast<std::uint32_t>(static_cast<float>(work.height()) * s));
-        ImageDesc d = work.desc();
-        d.width = nw;
-        d.height = work.dimension() == TextureDimension::textureCube ||
-                           work.dimension() == TextureDimension::textureCubeArray
-                       ? nw
-                       : nh;
-        d.mipLevels = 1;
-        Image resized;
-        CYTEXYR_RETURN_IF_ERROR(Image::create(d, resized));
-        for (std::uint32_t layer = 0; layer < work.layers(); ++layer) {
-            ImageDesc ld = work.desc();
-            ld.dimension = TextureDimension::texture2D;
-            ld.layers = 1;
-            ld.mipLevels = 1;
-            Image one(ld);
-            std::memcpy(one.pixelsF(), work.pixelsF(layer, 0), work.data(layer, 0).size());
-            Image r;
-            CYTEXYR_RETURN_IF_ERROR(resizeImage(one, d.width, d.height, MipFilter::kaiser, settings.mips.wrap, r));
-            std::memcpy(resized.pixelsF(layer, 0), r.pixelsF(), r.data().size());
+        const std::uint64_t longest = std::max(work.width(), work.height());
+        const auto reduced = [&](std::uint32_t size) { // nearest; the longest side gets maxDimension exactly
+            return std::max(1u, static_cast<std::uint32_t>((std::uint64_t{size} * settings.maxDimension + longest / 2) / longest));
+        };
+        const std::uint32_t nw = reduced(work.width());
+        const std::uint32_t nh = reduced(work.height());
+        MipSettings rs = ms; // the reduced mip 0 is built like a mip
+        rs.filter = MipFilter::kaiser;
+        const Image* normals = ms.toksvigNormalMap;
+        if (normals != nullptr && normals->width() == nw && normals->height() == nh) {
+            rs.toksvigNormalMap = nullptr; // made for the reduced image: serves the mips below
+        } else if (normals != nullptr) {
+            // The mips below need the normals of the reduced image; what the reduction averages out of
+            // the full ones widens the roughness of mip 0.
+            Image full;
+            CYTEXYR_RETURN_IF_ERROR(toRgba32f(*normals, full));
+            MipSettings ns;
+            ns.filter = MipFilter::box;
+            ns.wrap = ms.wrap;
+            ns.backend = ms.backend;
+            ns.jobs = ms.jobs;
+            ns.normalMap = true;
+            ns.normalsUnorm = ms.toksvigNormalsUnorm;
+            CYTEXYR_RETURN_IF_ERROR(resizeImage(full, nw, nh, ns, toksvigNormals));
+            ms.toksvigNormalMap = &toksvigNormals;
         }
+        Image resized;
+        CYTEXYR_RETURN_IF_ERROR(resizeImage(work, nw, nh, rs, resized));
         work = std::move(resized);
     }
 
     // 4. Mips in linear light.
     if (settings.generateMips) {
-        MipSettings ms = settings.mips;
-        ms.normalMap = ms.normalMap || usage == TextureUsage::normalMap;
-        if (ms.jobs == nullptr) {
-            ms.jobs = settings.jobs;
-        }
         CYTEXYR_RETURN_IF_ERROR(generateMipmaps(work, ms));
     }
 
@@ -164,16 +217,11 @@ Status cookTexture(const Image& source, const TexCookSettings& settings, CookedT
                  ? toSrgbFormat(format)
                  : toLinearFormat(format);
 
-    // 6. Block encode.
+    // 6. Block encode, after the optional SVT tiles: the mips they cover are not encoded twice.
     BlockEncodeSettings bs;
     bs.quality = settings.quality;
     bs.jobs = settings.jobs;
     CookedTexture cooked;
-    CYTEXYR_RETURN_IF_ERROR(encodeImage(work, format, bs, cooked.image));
-    cooked.image.setColorSpace(work.colorSpace());
-    cooked.image.setUsage(usage);
-
-    // 7. Optional SVT tiles.
     if (settings.svtTileSize != 0) {
         SvtBakeSettings sv;
         sv.tileSize = settings.svtTileSize;
@@ -182,6 +230,13 @@ Status cookTexture(const Image& source, const TexCookSettings& settings, CookedT
         sv.encode = bs;
         CYTEXYR_RETURN_IF_ERROR(bakeSvtTiles(work, format, sv, cooked.svt));
     }
+    if (cooked.svt.tiledMipCount != 0 && isCompressedFormat(format)) {
+        CYTEXYR_RETURN_IF_ERROR(encodeAroundTiles(work, format, bs, cooked.svt, settings.mips.wrap == MipWrap::wrap, cooked.image));
+    } else {
+        CYTEXYR_RETURN_IF_ERROR(encodeImage(work, format, bs, cooked.image));
+    }
+    cooked.image.setColorSpace(work.colorSpace());
+    cooked.image.setUsage(usage);
     out = std::move(cooked);
     return Status::success();
 }

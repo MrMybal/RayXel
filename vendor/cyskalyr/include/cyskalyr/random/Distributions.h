@@ -142,13 +142,14 @@ template <Real T = f32, RandomGenerator G> [[nodiscard]] constexpr TVec3<T> insi
 
 namespace detail {
 
-/// The unit vector of polar angle given by its cosine and of the given azimuth, around `axis`
-/// (unit): cosPolar * axis + sinPolar * (cos * u + sin * v) with (u, v, axis) orthonormal.
+/// The unit vector of polar angle given by its cosine and its sine (>= 0) and of the given azimuth,
+/// around `axis` (unit): cosPolar * axis + sinPolar * (cos * u + sin * v) with (u, v, axis)
+/// orthonormal.
 template <Real T>
-[[nodiscard]] constexpr TVec3<T> aroundAxis(const TVec3<T>& axis, T cosPolar, const SinCos<T>& azimuth) noexcept {
+[[nodiscard]] constexpr TVec3<T> aroundAxis(const TVec3<T>& axis, T cosPolar, T sinPolar,
+                                            const SinCos<T>& azimuth) noexcept {
     const TVec3<T> u = normalize(anyPerpendicular(axis));
     const TVec3<T> v = cross(axis, u);
-    const T sinPolar = sqrt((max)(T(0), T(1) - cosPolar * cosPolar));
     return axis * cosPolar + (u * azimuth.cos + v * azimuth.sin) * sinPolar;
 }
 
@@ -167,16 +168,19 @@ template <Real T, RandomGenerator G>
     // The square of the cosine is uniform in (0, 1].
     const T cosPolar = sqrt(uniform01Open<T>(rng));
     const SinCos<T> azimuth = sinCos(Constants<T>::twoPi * uniform01<T>(rng));
-    return detail::aroundAxis(normal, cosPolar, azimuth);
+    const T sinPolar = sqrt((max)(T(0), T(1) - cosPolar * cosPolar));
+    return detail::aroundAxis(normal, cosPolar, sinPolar, azimuth);
 }
 /// A unit vector uniform over the cone of half angle `halfAngle` (radians, in [0, pi]) around
-/// `axis` (unit): uniform over the solid angle, not denser near the axis.
+/// `axis` (unit): uniform over the solid angle, not denser near the axis, for the narrowest cones
+/// too.
 template <Real T, RandomGenerator G>
 [[nodiscard]] constexpr TVec3<T> inCone(G& rng, const TVec3<T>& axis, T halfAngle) noexcept {
-    const T cosLimit = cos(halfAngle);
-    const T cosPolar = T(1) - uniform01<T>(rng) * (T(1) - cosLimit);
+    // The height of the cap, 1 - cos, is uniform. Drawn as such: a cosine near 1 has no digit left.
+    const T sinHalf = sin(halfAngle * T(0.5));
+    const T height = (T(2) * sinHalf * sinHalf) * uniform01<T>(rng);
     const SinCos<T> azimuth = sinCos(Constants<T>::twoPi * uniform01<T>(rng));
-    return detail::aroundAxis(axis, cosPolar, azimuth);
+    return detail::aroundAxis(axis, T(1) - height, sqrt((max)(T(0), height * (T(2) - height))), azimuth);
 }
 
 /// A rotation uniform over all rotations (Shoemake): a unit quaternion uniform over the 3-sphere.

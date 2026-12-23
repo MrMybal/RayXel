@@ -17,13 +17,18 @@ struct TemporalPC {
     float normalRejectThreshold;
     float varianceClampGamma;
     float depthToMeters; // host depth unit -> meters
+    float historyExposure; // exposureScale of this frame / exposureScale of the history
+    float previousDepthX;  // VkGbufferViews::previousDepth, for depths in meters
+    float previousDepthY;
+    float previousDepthZ;
+    float previousDepthW;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<TemporalPC> pc;
 
-[[vk::binding(0, 0)]]  StructuredBuffer<Cy3dgneResidualPacket>   gRawResiduals;
-[[vk::binding(1, 0)]]  StructuredBuffer<Cy3dgneResidualPacket>   gPrevResiduals;
+[[vk::binding(0, 0)]]  StructuredBuffer<Cy3dgnePackedResidual>   gRawResiduals;
+[[vk::binding(1, 0)]]  StructuredBuffer<Cy3dgnePackedResidual>   gPrevResiduals;
 [[vk::binding(2, 0)]]  StructuredBuffer<float2>                  gMotionVectors;
 [[vk::binding(3, 0)]]  StructuredBuffer<float>                   gDepth;
 [[vk::binding(4, 0)]]  StructuredBuffer<float4>                  gPrevGeom;      // (normal.xyz, depth) of frame N-1
@@ -31,12 +36,24 @@ ConstantBuffer<TemporalPC> pc;
 [[vk::binding(6, 0)]]  RWStructuredBuffer<float4>                gOutGeom;       // (normal.xyz, depth) of frame N
 [[vk::binding(7, 0)]]  StructuredBuffer<uint>                    gMaterialClassId;
 [[vk::binding(8, 0)]]  StructuredBuffer<uint>                    gPrevMaterialClassId;
-[[vk::binding(9, 0)]]  RWStructuredBuffer<Cy3dgneResidualPacket> gOutStabilized;
+[[vk::binding(9, 0)]]  RWStructuredBuffer<Cy3dgnePackedResidual> gOutStabilized;
 [[vk::binding(10, 0)]] RWStructuredBuffer<uint>                  gOutMaterialClassId;
 
 // 3x3 neighbourhood of an 8x8 group: 10x10 tile of raw residuals (clamp-to-edge, as the CPU path)
 static const uint kTile = 10u;
 groupshared float sTile[kTile * kTile * CY3DGNE_RESIDUAL_DIM];
+
+// Without invalid values (see cy3dgne.slang)
+float3 loadNormal(uint i) { return cy3dgneSanitizeNormalMetallic(gNormalMetallic[i]).xyz; }
+float loadDepth(uint i) { return cy3dgneDepthMeters(gDepth[i], pc.depthToMeters); }
+
+// Relative difference between the depth of this pixel and the depth stored in the history (meters). The
+// stored one is compared with the depth that a still point had in the previous camera, and with the
+// current depth, which a surface that moves with the camera keeps. Same as historyDepthDiff (temporal.cpp).
+float historyDepthDiff(float currD, float prevD, float u, float v) {
+    float expected = currD * (pc.previousDepthX * u + pc.previousDepthY * v + pc.previousDepthZ) + pc.previousDepthW;
+    return min(abs(currD - prevD), abs(expected - prevD)) / max(currD, 0.05);
+}
 
 void unpackPacket(Cy3dgneResidualPacket p, out float v[CY3DGNE_RESIDUAL_DIM]) {
     v[0]  = p.r0.x; v[1]  = p.r0.y; v[2]  = p.r0.z; v[3]  = p.r0.w;
@@ -54,6 +71,12 @@ Cy3dgneResidualPacket packPacket(float v[CY3DGNE_RESIDUAL_DIM], float validMask)
     return p;
 }
 
+// Additive channels of unpackPacket() (dStruct, dBounce, dSss): amounts of light, which depend on the
+// exposure. The others (cAo, gTone) are factors.
+bool isAdditiveChannel(uint k) {
+    return (k >= 1u && k <= 6u) || (k >= 8u && k <= 10u);
+}
+
 void samplePrevBilinear(float px, float py, uint w, uint h, out float dst[CY3DGNE_RESIDUAL_DIM]) {
     float gx = px - 0.5;
     float gy = py - 0.5;
@@ -69,10 +92,10 @@ void samplePrevBilinear(float px, float py, uint w, uint h, out float dst[CY3DGN
 
     float v00[CY3DGNE_RESIDUAL_DIM], v10[CY3DGNE_RESIDUAL_DIM];
     float v01[CY3DGNE_RESIDUAL_DIM], v11[CY3DGNE_RESIDUAL_DIM];
-    unpackPacket(gPrevResiduals[cy0 * w + cx0], v00);
-    unpackPacket(gPrevResiduals[cy0 * w + cx1], v10);
-    unpackPacket(gPrevResiduals[cy1 * w + cx0], v01);
-    unpackPacket(gPrevResiduals[cy1 * w + cx1], v11);
+    unpackPacket(cy3dgneUnpackResidual(gPrevResiduals[cy0 * w + cx0]), v00);
+    unpackPacket(cy3dgneUnpackResidual(gPrevResiduals[cy0 * w + cx1]), v10);
+    unpackPacket(cy3dgneUnpackResidual(gPrevResiduals[cy1 * w + cx0]), v01);
+    unpackPacket(cy3dgneUnpackResidual(gPrevResiduals[cy1 * w + cx1]), v11);
 
     float ox = 1.0 - tx;
     float oy = 1.0 - ty;
@@ -144,7 +167,7 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
 
     // This frame's geometry becomes the next frame's disocclusion reference (replaces 3 buffer copies).
     if (inRange) {
-        gOutGeom[idx] = float4(gNormalMetallic[idx].xyz, gDepth[idx] * pc.depthToMeters);
+        gOutGeom[idx] = float4(loadNormal(idx), loadDepth(idx));
         gOutMaterialClassId[idx] = gMaterialClassId[idx];
     }
 
@@ -160,16 +183,17 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
         uint gx = uint(clamp(int(gid.x * 8u + tx) - 1, 0, int(pc.width) - 1));
         uint gy = uint(clamp(int(gid.y * 8u + ty) - 1, 0, int(pc.height) - 1));
         float v[CY3DGNE_RESIDUAL_DIM];
-        unpackPacket(gRawResiduals[gy * pc.width + gx], v);
+        unpackPacket(cy3dgneUnpackResidual(gRawResiduals[gy * pc.width + gx]), v);
         [ForceUnroll]
         for (uint k = 0u; k < CY3DGNE_RESIDUAL_DIM; ++k) sTile[i * CY3DGNE_RESIDUAL_DIM + k] = v[k];
     }
     GroupMemoryBarrierWithGroupSync();
     if (!inRange) return;
 
-    Cy3dgneResidualPacket curPkt = gRawResiduals[idx];
+    Cy3dgnePackedResidual curPacked = gRawResiduals[idx];
+    Cy3dgneResidualPacket curPkt = cy3dgneUnpackResidual(curPacked);
     if (curPkt.r3.y <= 0.0) {
-        gOutStabilized[idx] = curPkt;
+        gOutStabilized[idx] = curPacked;
         return;
     }
 
@@ -179,9 +203,10 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
     float prevU = currU + mv.x;
     float prevV = currV + mv.y;
 
-    // Out-of-screen rejection, written so that NaN / Inf motion vectors are rejected too
-    if (!(prevU >= 0.0 && prevU <= 1.0 && prevV >= 0.0 && prevV <= 1.0)) {
-        gOutStabilized[idx] = curPkt;
+    // Out-of-screen rejection. The bits are tested first: a driver may assume that no value is NaN.
+    if (!cy3dgneIsFinite(mv.x) || !cy3dgneIsFinite(mv.y) ||
+        !(prevU >= 0.0 && prevU <= 1.0 && prevV >= 0.0 && prevV <= 1.0)) {
+        gOutStabilized[idx] = curPacked;
         return;
     }
 
@@ -190,17 +215,17 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
     uint prevIdx = py * pc.width + px;
 
     if (gPrevMaterialClassId[prevIdx] != gMaterialClassId[idx]) {
-        gOutStabilized[idx] = curPkt;
+        gOutStabilized[idx] = curPacked;
         return;
     }
 
     float4 prevGeom = gPrevGeom[prevIdx];
-    float currD = gDepth[idx] * pc.depthToMeters;
+    float currD = loadDepth(idx);
     float prevD = prevGeom.w;
-    float relDepthDiff = abs(currD - prevD) / max(currD, 0.05);
+    float relDepthDiff = historyDepthDiff(currD, prevD, currU, currV);
     float depthW = 1.0 - clamp(relDepthDiff / max(pc.depthRejectThreshold, 1e-4), 0.0, 1.0);
 
-    float3 cn = gNormalMetallic[idx].xyz;
+    float3 cn = loadNormal(idx);
     float3 pn = prevGeom.xyz;
     float ndot = cn.x * pn.x + cn.y * pn.y + cn.z * pn.z;
     float normRange = max(1.0 - pc.normalRejectThreshold, 1e-4);
@@ -208,7 +233,7 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
 
     float alpha = clamp(pc.historyAlpha, 0.0, 0.98) * depthW * normW;
     if (alpha <= 1e-4) {
-        gOutStabilized[idx] = curPkt;
+        gOutStabilized[idx] = curPacked;
         return;
     }
 
@@ -240,6 +265,10 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
 
     float histV[CY3DGNE_RESIDUAL_DIM];
     sampleCatmullRom5Tap(prevU, prevV, pc.width, pc.height, histV);
+    [ForceUnroll]
+    for (uint k = 0u; k < CY3DGNE_RESIDUAL_DIM; ++k) {
+        if (isAdditiveChannel(k)) histV[k] *= pc.historyExposure;
+    }
 
     float curV[CY3DGNE_RESIDUAL_DIM];
     unpackPacket(curPkt, curV);
@@ -255,9 +284,10 @@ public void mainTemporalStabilize(uint3 tid : SV_DispatchThreadID, uint3 gid : S
         // mu can exceed nbMax by one rounding step on flat neighbourhoods (and gamma < 0 inverts
         // the window): keep lo <= hi, clamp() is undefined otherwise (same fix as temporal.cpp).
         float hi = max(lo, min(nbMax[k], mu + pc.varianceClampGamma * sigma));
-        float clampedHist = clamp(histV[k], lo, hi);
+        // A history that is not finite is ignored
+        float clampedHist = cy3dgneIsFinite(histV[k]) ? clamp(histV[k], lo, hi) : curV[k];
         outV[k] = lerp(curV[k], clampedHist, alpha);
     }
 
-    gOutStabilized[idx] = packPacket(outV, curPkt.r3.y);
+    gOutStabilized[idx] = cy3dgnePackResidual(packPacket(outV, curPkt.r3.y));
 }

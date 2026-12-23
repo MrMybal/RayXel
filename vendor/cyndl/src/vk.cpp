@@ -76,7 +76,7 @@ struct VkNdlSession::Impl {
     VkOptions opts;
     vk::VkNetwork net;
     vk::DescriptorArena arena;
-    vk::GpuBuffer inputs, low, trainX, trainY, meta, dummy;
+    vk::GpuBuffer inputs, low, trainX, trainY, meta, dummy, live;
     vk::ComputeKernel pack, compose, prepare, primary, trace, reference, fp16, coop;
 
     vk::ComputeKernel kernel(const char* name, uint buffers, std::span<const uint> spec = {}) {
@@ -115,7 +115,8 @@ struct VkNdlSession::Impl {
         inputs = alloc(o.maxInferBatchSize, net.inputDim() * 4);
         low = alloc(o.maxInferBatchSize, sizeof(Lobes));
         dummy = alloc(1, 32);
-        pack = kernel("PackGbufferInputs", 2);
+        live = buffer(ctx, 16, false, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        pack = kernel("PackGbufferInputs", 4);
         compose = kernel("BilateralUpsampleAndCompose", 5);
         if (o.training) {
             trainX = alloc(o.maxTrainBatchSize, net.inputDim() * 4);
@@ -158,13 +159,17 @@ struct VkNdlSession::Impl {
         return a;
     }
     void run(VkCommandBuffer cmd, vk::ComputeKernel& k, Params a,
-             std::initializer_list<BufferSlice> bindings) {
+             std::initializer_list<BufferSlice> bindings, VkBuffer groups = VK_NULL_HANDLE) {
         require(k.valid(), "Kernel not enabled in VkOptions or unsupported on this device");
         uint x = (a.count + 127) / 128;
         require(x <= ctx.limits().maxComputeWorkGroupCount[0], "Too many dispatch groups");
         ctx.barrierAllComputeTransfer(cmd);
         check(k.bind(cmd, {bindings.begin(), bindings.size()}, &a, sizeof(a), &arena));
-        k.dispatch(cmd, x);
+        if (groups) {
+            ctx.barrierComputeToIndirectAndCompute(cmd);
+            ctx.table().vkCmdDispatchIndirect(cmd, groups, 4);
+        } else
+            k.dispatch(cmd, x);
         ctx.barrierComputeToCompute(cmd);
     }
 };
@@ -240,14 +245,24 @@ void VkNdlSession::recordRenderLighting(VkCommandBuffer cmd, const VkRender& r) 
         if (r.profiler)
             r.profiler->writeTimestamp(cmd, r.firstQuery + i);
     };
-    auto x = p->inputs.slice(), y = p->low.slice();
+    auto x = p->inputs.slice(), y = p->low.slice(), live = p->live.slice();
     stamp(0);
-    p->run(cmd, p->pack, pc, {r.gbuffer, x});
+    // The packing adds the thin pixels to the points of the reduced image.
+    p->ctx.barrierAllComputeTransfer(cmd);
+    const std::array<uint, 4> start{n, (n + 127) / 128, 1, 1};
+    p->ctx.table().vkCmdUpdateBuffer(cmd, live.buffer, 0, sizeof(start), start.data());
+    pc.count = full;
+    p->run(cmd, p->pack, pc, {r.gbuffer, x, r.outHdr, live});
     stamp(1);
-    if (r.path == InferPath::Batch) {
+    const uint most = std::min(full, p->opts.maxInferBatchSize);
+    pc.count = most;
+    if (r.path != InferPath::Batch)
+        p->run(cmd, r.path == InferPath::InlineFp16 ? p->fp16 : p->coop, pc, {x, y, p->meta.slice()},
+               live.buffer);
+    else if (n == full)
         check(p->net.recordInfer(cmd, x, y, n, p->opts.config.ema));
-    } else
-        p->run(cmd, r.path == InferPath::InlineFp16 ? p->fp16 : p->coop, pc, {x, y, p->meta.slice()});
+    else
+        check(p->net.recordInferIndirect(cmd, x, y, live, most, p->opts.config.ema));
     stamp(2);
     pc.count = full;
     p->run(cmd, p->compose, pc,
@@ -260,7 +275,7 @@ void VkNdlSession::recordGBuffer(VkCommandBuffer cmd, Extent e, BufferSlice g) {
 }
 uint64_t VkNdlSession::allocatedDeviceBytes() const {
     return p->net.allocatedDeviceMemoryBytes() + p->inputs.size() + p->low.size() + p->trainX.size() +
-           p->trainY.size() + p->dummy.size();
+           p->trainY.size() + p->dummy.size() + p->live.size();
 }
 void VkNdlSession::recordGBuffer(VkCommandBuffer cmd, Extent e, BufferSlice g, scene::ReflectionView view) {
     p->validate(g, uint64_t(e.count()) * sizeof(GBuffer));

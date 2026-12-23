@@ -20,8 +20,9 @@ struct RandomWalkGenPC {
     float farRadiusSplit;
     float boundaryEps;
     uint32_t useFixedQueries;
+    float rrMin;
 };
-static_assert(sizeof(RandomWalkGenPC) == 40, "RandomWalkGenPC layout mismatch");
+static_assert(sizeof(RandomWalkGenPC) == 44, "RandomWalkGenPC layout mismatch");
 
 struct BssrdfLossGradPC {
     uint32_t sampleCount;
@@ -40,6 +41,12 @@ struct BssrdfLossGradPC {
     float invSampleCount;
 };
 static_assert(sizeof(BssrdfLossGradPC) == 56, "BssrdfLossGradPC layout mismatch");
+
+// Threads per group of both kernels. dispatchLinear folds large counts into rows within the device limits; the
+// kernels rebuild the query index with cynnlLinearThreadIndex.
+constexpr uint64_t workgroupCount(uint32_t sampleCount) noexcept {
+    return (static_cast<uint64_t>(sampleCount) + 63u) / 64u;
+}
 
 } // namespace
 
@@ -109,12 +116,13 @@ Status VkRandomWalkGenerator::recordGenerate(VkCommandBuffer cmd,
     pc.farRadiusSplit = cfg.farRadiusSplit;
     pc.boundaryEps = cfg.boundaryEpsilon;
     pc.useFixedQueries = 0u;
+    pc.rrMin = cfg.russianRouletteMin;
 
     const std::array<cynnl::vk::BufferSlice, 3> bufs = {outFeatures, outTargets, dummyFixed_.slice()};
     if (auto st = kernel_.bind(cmd, bufs, &pc, sizeof(pc), &arena_, cynnl::vk::BindingHint::Transient); !st.ok()) {
         return st;
     }
-    kernel_.dispatch(cmd, (sampleCount + 63u) / 64u, 1u, 1u);
+    kernel_.dispatchLinear(cmd, workgroupCount(sampleCount));
     return Status::success();
 }
 
@@ -144,12 +152,13 @@ Status VkRandomWalkGenerator::recordEstimateFixed(VkCommandBuffer cmd,
     pc.farRadiusSplit = cfg.farRadiusSplit;
     pc.boundaryEps = cfg.boundaryEpsilon;
     pc.useFixedQueries = 1u;
+    pc.rrMin = cfg.russianRouletteMin;
 
     const std::array<cynnl::vk::BufferSlice, 3> bufs = {outFeatures, outTargets, fixedQueries};
     if (auto st = kernel_.bind(cmd, bufs, &pc, sizeof(pc), &arena_, cynnl::vk::BindingHint::Transient); !st.ok()) {
         return st;
     }
-    kernel_.dispatch(cmd, (sampleCount + 63u) / 64u, 1u, 1u);
+    kernel_.dispatchLinear(cmd, workgroupCount(sampleCount));
     return Status::success();
 }
 
@@ -220,7 +229,7 @@ Status VkBssrdfLossGradKernel::recordLossAndGrad(VkCommandBuffer cmd,
     if (auto st = kernel_.bind(cmd, bufs, &pc, sizeof(pc), &arena_, cynnl::vk::BindingHint::Transient); !st.ok()) {
         return st;
     }
-    kernel_.dispatch(cmd, (sampleCount + 63u) / 64u, 1u, 1u);
+    kernel_.dispatchLinear(cmd, workgroupCount(sampleCount));
     return Status::success();
 }
 

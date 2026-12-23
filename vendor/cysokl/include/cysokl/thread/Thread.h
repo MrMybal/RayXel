@@ -28,7 +28,9 @@ public:
 
     struct Desc {
         const char* name = "Thread"; ///< Copied; cut to 63 bytes.
-        usize stackSize = 0;         ///< Bytes; 0 keeps the system default.
+        /// Bytes of address space reserved for the stack, rounded up by the system; memory is only
+        /// used as the stack grows. 0 keeps the system default.
+        usize stackSize = 0;
     };
 
     Thread() noexcept = default;
@@ -50,7 +52,8 @@ public:
     Thread(const Thread&) = delete;
     Thread& operator=(const Thread&) = delete;
 
-    /// Starts the thread. InvalidState when this object already runs one.
+    /// Starts the thread. InvalidState when this object already runs one, InvalidArgument when the
+    /// system cannot give the stack size (4 GiB or more on Windows, a few pages or less elsewhere).
     [[nodiscard]] CYSOKL_API Status start(Entry entry, const Desc& desc) noexcept;
     [[nodiscard]] Status start(Entry entry) noexcept { return start(std::move(entry), Desc{}); }
 

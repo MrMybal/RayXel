@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 namespace cyncc::vk {
@@ -21,8 +22,8 @@ namespace {
 struct IndirectDispatchPC {
     uint32_t maxCount;
     uint32_t workgroupSize;
+    uint32_t maxGroupsX;
     uint32_t pad0;
-    uint32_t pad1;
 };
 static_assert(sizeof(IndirectDispatchPC) == 16);
 
@@ -32,8 +33,14 @@ struct AccumulatePC {
     uint32_t fineTableMask;
     uint32_t coarseTableMask;
     float invFineCellSize;
+    Vec3 gridOrigin;
+    float fluxToFixed;
+    float maxFixedFlux;
+    float offsetToFixed;
+    float normalToFixed;
+    uint32_t pad0;
 };
-static_assert(sizeof(AccumulatePC) == 64);
+static_assert(sizeof(AccumulatePC) == 96);
 
 struct ResolvePC {
     NccSpaceParams space;
@@ -48,9 +55,38 @@ struct ResolvePC {
     uint32_t frameSeed;
     float negativeTargetFloor;
     uint32_t maxPrevCells;
-    uint32_t pad0;
+    float maxTargetIrradiance;
+    Vec3 gridOrigin;
+    float invFineCellSize;
+    float fluxFromFixed;
+    float offsetFromFixed;
+    uint32_t maxVacatedCells;
+    uint32_t negativeStage;
 };
-static_assert(sizeof(ResolvePC) == 96);
+static_assert(sizeof(ResolvePC) == 128); // what every device guarantees
+
+// Scales of the integer sums of the hash grids (shaders/kernels/density_cells.slang). Each is the largest
+// that keeps maxPhotons photons in one cell inside the integer.
+struct DensityFixedPoint {
+    float fluxToFixed;
+    float maxFixedFlux;
+    float offsetToFixed;
+    float normalToFixed;
+};
+
+DensityFixedPoint densityFixedPoint(uint32_t maxPhotons, float fineCellSize, float maxTargetIrradiance) noexcept {
+    // Flux: 64 bits. A photon of 4 areas * maxTargetIrradiance saturates the target of its fine cell alone,
+    // whatever the blend with the coarse one: 16 times more loses nothing. The network is read in FP16, so
+    // no larger clamp is of use (it would only coarsen the steps).
+    const double photons = std::max(1u, maxPhotons);
+    const double area = double(fineCellSize) * double(fineCellSize);
+    const double maxFlux = 64.0 * area * std::clamp(double(maxTargetIrradiance), 1e-6, 65504.0);
+    const double maxFixedFlux = 9223372036854775808.0 / photons; // 2^63
+    // Offset (-0.5 .. 0.5) and unit normal: signed 32 bits, the precision of a float at most
+    const double unit = std::min(2147483648.0 / photons - 1.0, 16777216.0); // 2^31, 2^24
+    return {static_cast<float>(maxFixedFlux / maxFlux), static_cast<float>(maxFixedFlux),
+            static_cast<float>(2.0 * unit), static_cast<float>(unit)};
+}
 
 struct PrepareQueriesPC {
     NccSpaceParams space;
@@ -113,8 +149,14 @@ struct InlineEvalPC {
 };
 static_assert(sizeof(InlineEvalPC) == 64);
 
-constexpr uint32_t kGpuHashCellBytes = 64u;
+constexpr uint32_t kGpuFineCellBytes = 72u;
+constexpr uint32_t kGpuCoarseCellBytes = 32u;
 constexpr uint32_t kMaxPrevCells = 8192u;
+
+// NccDeviceData of the EMA weights, then of the trained ones: a storage buffer offset may need 256
+constexpr VkDeviceSize kDeviceDataStride = 512u;
+static_assert(sizeof(NccDeviceData) <= kDeviceDataStride);
+constexpr VkDeviceSize deviceDataOffset(bool useEma) noexcept { return useEma ? 0u : kDeviceDataStride; }
 
 std::span<const uint32_t> resolveProgramSpirv(const cynnl::vk::VkContext& ctx,
                                               const cynnl::vk::IShaderBinarySource* sessionSource,
@@ -218,7 +260,7 @@ struct VkNccSession::Impl : cynnl::HostAllocated {
     // Resolved training pool & CyNNL gather batch buffers
     cynnl::vk::GpuBuffer trainInputsBuf{};
     cynnl::vk::GpuBuffer trainTargetsBuf{};
-    cynnl::vk::GpuBuffer trainCountersBuf{}; // uint[4]: [0]=total, [1]=uniquePos, [2]=negCount, [3]=pad
+    cynnl::vk::GpuBuffer trainCountersBuf{}; // One NccDensityCounters
     cynnl::vk::GpuBuffer gatherInputsBuf{};
     cynnl::vk::GpuBuffer gatherTargetsBuf{};
     cynnl::vk::GpuBuffer gatherCountBuf{};
@@ -261,7 +303,7 @@ struct VkNccSession::Impl : cynnl::HostAllocated {
 
     Status buildIndirect(VkCommandBuffer cmd, cynnl::vk::BufferSlice countSlice, uint32_t maxCount, uint32_t wgSize) {
         const std::array<cynnl::vk::BufferSlice, 2> bufs = {countSlice, indirectCmdBuf.slice()};
-        IndirectDispatchPC pc{maxCount, wgSize, 0u, 0u};
+        IndirectDispatchPC pc{maxCount, wgSize, cynnl::vk::effectiveMaxGroupCountX(ctx.limits()), 0u};
         if (Status st = kIndirectDispatch.bind(cmd, bufs, &pc, sizeof(pc), &arena); !st.ok()) {
             return st;
         }
@@ -382,7 +424,7 @@ Result<VkNccSession> VkNccSession::create(const cynnl::vk::VkContext& ctx, const
     } while (0)
 
     CYNCC_MAKE_KERNEL(kIndirectDispatch, "cyncc_indirect_dispatch", 2u, sizeof(IndirectDispatchPC));
-    CYNCC_MAKE_KERNEL(kHashAccumulate,   "cyncc_hash_accumulate",   4u, sizeof(AccumulatePC));
+    CYNCC_MAKE_KERNEL(kHashAccumulate,   "cyncc_hash_accumulate",   5u, sizeof(AccumulatePC));
     CYNCC_MAKE_KERNEL(kResolvePositives, "cyncc_resolve_positives", 11u, sizeof(ResolvePC));
     CYNCC_MAKE_KERNEL(kResolveNegatives, "cyncc_resolve_negatives", 11u, sizeof(ResolvePC));
     CYNCC_MAKE_KERNEL(kBalancePositives, "cyncc_balance_positives", 11u, sizeof(ResolvePC));
@@ -442,17 +484,17 @@ Result<VkNccSession> VkNccSession::create(const cynnl::vk::VkContext& ctx, const
     CYNCC_ALLOC_BUF(negativeBuf,      VkDeviceSize(std::max(info.maxNegatives, 1u)) * sizeof(NccNegativeSample), storageUsage);
     CYNCC_ALLOC_BUF(negativeCountBuf, 16u, storageUsage);
 
-    CYNCC_ALLOC_BUF(fineTableBuf,   VkDeviceSize(info.config.density.fineTableSize) * kGpuHashCellBytes, internalUsage);
-    CYNCC_ALLOC_BUF(coarseTableBuf, VkDeviceSize(info.config.density.coarseTableSize) * kGpuHashCellBytes, internalUsage);
+    CYNCC_ALLOC_BUF(fineTableBuf,   VkDeviceSize(info.config.density.fineTableSize) * kGpuFineCellBytes, internalUsage);
+    CYNCC_ALLOC_BUF(coarseTableBuf, VkDeviceSize(info.config.density.coarseTableSize) * kGpuCoarseCellBytes, internalUsage);
     for (int i = 0; i < 2; ++i) {
-        CYNCC_ALLOC_BUF(prevCellsBuf[i],     VkDeviceSize(kMaxPrevCells) * sizeof(NccNegativeSample), internalUsage);
+        CYNCC_ALLOC_BUF(prevCellsBuf[i],     VkDeviceSize(kMaxPrevCells + kMaxVacatedCells) * sizeof(NccNegativeSample), internalUsage);
         CYNCC_ALLOC_BUF(prevCellCountBuf[i], 16u, internalUsage);
     }
 
     const uint32_t maxTrainPool = info.config.density.maxTrainSamples;
     CYNCC_ALLOC_BUF(trainInputsBuf,   VkDeviceSize(maxTrainPool) * kNccInputDim * sizeof(float), internalUsage);
     CYNCC_ALLOC_BUF(trainTargetsBuf,  VkDeviceSize(maxTrainPool) * kNccOutputDim * sizeof(float), internalUsage);
-    CYNCC_ALLOC_BUF(trainCountersBuf, 16u, internalUsage);
+    CYNCC_ALLOC_BUF(trainCountersBuf, sizeof(NccDensityCounters), internalUsage);
 
     CYNCC_ALLOC_BUF(gatherInputsBuf,  VkDeviceSize(info.config.trainBatchSize) * kNccInputDim * sizeof(float), internalUsage);
     CYNCC_ALLOC_BUF(gatherTargetsBuf, VkDeviceSize(info.config.trainBatchSize) * kNccOutputDim * sizeof(float), internalUsage);
@@ -473,7 +515,7 @@ Result<VkNccSession> VkNccSession::create(const cynnl::vk::VkContext& ctx, const
     CYNCC_ALLOC_BUF(dummyBuf, 64u, internalUsage);
 
     if (info.deviceAddressBuffers) {
-        CYNCC_ALLOC_BUF(deviceDataBuf, sizeof(NccDeviceData), storageUsage);
+        CYNCC_ALLOC_BUF(deviceDataBuf, 2u * kDeviceDataStride, storageUsage);
     }
 #undef CYNCC_ALLOC_BUF
 
@@ -492,6 +534,8 @@ void VkNccSession::beginFrame(uint32_t frameSlot) noexcept {
 void VkNccSession::recordBeginFrame(VkCommandBuffer cmd) {
     if (!impl_) return;
     const auto& tbl = impl_->ctx.table();
+    // The frame before may still read these counters and NccDeviceData, from any stage of the host
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     tbl.vkCmdFillBuffer(cmd, impl_->photonCountBuf.handle(), 0, 16u, 0u);
     tbl.vkCmdFillBuffer(cmd, impl_->queryCountBuf.handle(), 0, 16u, 0u);
     tbl.vkCmdFillBuffer(cmd, impl_->negativeCountBuf.handle(), 0, 16u, 0u);
@@ -503,9 +547,12 @@ void VkNccSession::recordBeginFrame(VkCommandBuffer cmd) {
     }
 
     if (impl_->deviceAddressEnabled) {
-        auto dd = impl_->buildDeviceDataStruct(/*useEma=*/true);
-        if (dd.ok()) {
-            tbl.vkCmdUpdateBuffer(cmd, impl_->deviceDataBuf.handle(), 0, sizeof(NccDeviceData), &dd.value());
+        for (const bool useEma : {true, false}) {
+            auto dd = impl_->buildDeviceDataStruct(useEma);
+            if (dd.ok()) {
+                tbl.vkCmdUpdateBuffer(cmd, impl_->deviceDataBuf.handle(), deviceDataOffset(useEma),
+                                      sizeof(NccDeviceData), &dd.value());
+            }
         }
     }
     impl_->ctx.memoryBarrier(cmd,
@@ -523,6 +570,7 @@ cynnl::vk::BufferSlice VkNccSession::negativeCountBuffer() const noexcept { retu
 cynnl::vk::BufferSlice VkNccSession::resolvedTrainInputsBuffer() const noexcept { return impl_ ? impl_->trainInputsBuf.slice() : cynnl::vk::BufferSlice{}; }
 cynnl::vk::BufferSlice VkNccSession::resolvedTrainTargetsBuffer() const noexcept { return impl_ ? impl_->trainTargetsBuf.slice() : cynnl::vk::BufferSlice{}; }
 cynnl::vk::BufferSlice VkNccSession::resolvedTrainCountBuffer() const noexcept { return impl_ ? impl_->trainCountersBuf.slice(0, 4u) : cynnl::vk::BufferSlice{}; }
+cynnl::vk::BufferSlice VkNccSession::densityCountersBuffer() const noexcept { return impl_ ? impl_->trainCountersBuf.slice() : cynnl::vk::BufferSlice{}; }
 
 Status VkNccSession::recordResolveTargetsOnly(VkCommandBuffer cmd,
                                               cynnl::vk::VkTimestampProfiler* profiler,
@@ -537,30 +585,45 @@ Status VkNccSession::recordResolveTargetsOnly(VkCommandBuffer cmd,
     const uint32_t curSlot = prevSlot ^ 1u;
 
     // 1. Clear spatial hash grids, train counters, and current-frame cell list
-    impl_->ctx.barrierComputeToTransfer(cmd);
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     tbl.vkCmdFillBuffer(cmd, impl_->fineTableBuf.handle(), 0, impl_->fineTableBuf.size(), 0u);
     tbl.vkCmdFillBuffer(cmd, impl_->coarseTableBuf.handle(), 0, impl_->coarseTableBuf.size(), 0u);
-    tbl.vkCmdFillBuffer(cmd, impl_->trainCountersBuf.handle(), 0, 16u, 0u);
+    tbl.vkCmdFillBuffer(cmd, impl_->trainCountersBuf.handle(), 0, sizeof(NccDensityCounters), 0u);
     tbl.vkCmdFillBuffer(cmd, impl_->prevCellCountBuf[curSlot].handle(), 0, 16u, 0u);
     impl_->ctx.barrierTransferToCompute(cmd);
+
+    // The grids move every frame, on the same path as the CPU session (see densityGridOrigin)
+    const float fineCellSize = std::max(dcfg.fineCellSize, 1e-5f);
+    const Vec3 gridOrigin = densityGridOrigin(
+        impl_->config.space, fineCellSize, densityFrameSeed(impl_->config.seed, impl_->frameIndex));
+
+    const float maxTargetIrradiance = std::min(dcfg.maxIrradianceClamp, impl_->config.space.maxCausticIrradiance);
+    const DensityFixedPoint fixedPoint =
+        densityFixedPoint(impl_->createInfo.maxPhotons, fineCellSize, maxTargetIrradiance);
 
     // 2. Accumulate photons into fine & coarse spatial hash tables (indirect on photonCount)
     if (Status st = impl_->buildIndirect(cmd, impl_->photonCountBuf.slice(), impl_->createInfo.maxPhotons, 128u); !st.ok()) {
         return st;
     }
     {
-        const std::array<cynnl::vk::BufferSlice, 4> bufs = {
+        const std::array<cynnl::vk::BufferSlice, 5> bufs = {
             impl_->photonBuf.slice(),
             impl_->photonCountBuf.slice(),
             impl_->fineTableBuf.slice(),
-            impl_->coarseTableBuf.slice()
+            impl_->coarseTableBuf.slice(),
+            impl_->trainCountersBuf.slice()
         };
         AccumulatePC pc{};
         pc.space = impl_->config.space;
         pc.maxPhotons = impl_->createInfo.maxPhotons;
         pc.fineTableMask = dcfg.fineTableSize - 1u;
         pc.coarseTableMask = dcfg.coarseTableSize - 1u;
-        pc.invFineCellSize = 1.0f / std::max(dcfg.fineCellSize, 1e-5f);
+        pc.invFineCellSize = 1.0f / fineCellSize;
+        pc.gridOrigin = gridOrigin;
+        pc.fluxToFixed = fixedPoint.fluxToFixed;
+        pc.maxFixedFlux = fixedPoint.maxFixedFlux;
+        pc.offsetToFixed = fixedPoint.offsetToFixed;
+        pc.normalToFixed = fixedPoint.normalToFixed;
         if (Status st = impl_->kHashAccumulate.bind(cmd, bufs, &pc, sizeof(pc), &impl_->arena); !st.ok()) {
             return st;
         }
@@ -588,7 +651,7 @@ Status VkNccSession::recordResolveTargetsOnly(VkCommandBuffer cmd,
     rpc.space = impl_->config.space;
     rpc.fineTableSize = dcfg.fineTableSize;
     rpc.coarseTableSize = dcfg.coarseTableSize;
-    rpc.fineCellSize = dcfg.fineCellSize;
+    rpc.fineCellSize = fineCellSize;
     rpc.minFinePhotons = dcfg.minFinePhotons;
     rpc.maxTrainSamples = dcfg.maxTrainSamples;
     rpc.targetNegativeSamples = dcfg.targetNegativeSamples;
@@ -597,27 +660,37 @@ Status VkNccSession::recordResolveTargetsOnly(VkCommandBuffer cmd,
     rpc.frameSeed = static_cast<uint32_t>(impl_->config.seed ^ (impl_->frameIndex * 2654435761ull + 17ull));
     rpc.negativeTargetFloor = dcfg.negativeTargetFloor;
     rpc.maxPrevCells = kMaxPrevCells;
-    rpc.pad0 = 0u;
+    rpc.maxVacatedCells = kMaxVacatedCells;
+    rpc.gridOrigin = gridOrigin;
+    rpc.invFineCellSize = 1.0f / fineCellSize;
+    rpc.maxTargetIrradiance = maxTargetIrradiance;
+    rpc.fluxFromFixed = 1.0f / fixedPoint.fluxToFixed;
+    rpc.offsetFromFixed = 1.0f / fixedPoint.offsetToFixed;
 
     if (Status st = impl_->kResolvePositives.bind(cmd, resBufs, &rpc, sizeof(rpc), &impl_->arena); !st.ok()) {
         return st;
     }
-    impl_->kResolvePositives.dispatch(cmd, divUp(dcfg.fineTableSize, 128u), 1u, 1u);
+    impl_->kResolvePositives.dispatchLinear(cmd, divUp(dcfg.fineTableSize, 128u));
     impl_->ctx.barrierComputeToCompute(cmd);
 
-    const uint32_t negWork = kMaxPrevCells + impl_->createInfo.maxNegatives + dcfg.targetNegativeSamples;
-    if (Status st = impl_->kResolveNegatives.bind(cmd, resBufs, &rpc, sizeof(rpc), &impl_->arena); !st.ok()) {
-        return st;
+    // Vacated cells, candidates of the host, fallback: each takes what the ones before left of the budget
+    const uint32_t negWork[] = {kMaxPrevCells + kMaxVacatedCells, impl_->createInfo.maxNegatives, dcfg.targetNegativeSamples};
+    for (uint32_t stage = 0u; stage < std::size(negWork); ++stage) {
+        if (negWork[stage] == 0u) continue;
+        rpc.negativeStage = stage;
+        if (Status st = impl_->kResolveNegatives.bind(cmd, resBufs, &rpc, sizeof(rpc), &impl_->arena); !st.ok()) {
+            return st;
+        }
+        impl_->kResolveNegatives.dispatchLinear(cmd, divUp(negWork[stage], 128u));
+        impl_->ctx.barrierComputeToCompute(cmd);
     }
-    impl_->kResolveNegatives.dispatch(cmd, divUp(negWork, 128u), 1u, 1u);
-    impl_->ctx.barrierComputeToCompute(cmd);
 
     const uint32_t maxExtraPos = std::min(dcfg.targetNegativeSamples, dcfg.maxTrainSamples / 2u);
     if (maxExtraPos > 0u) {
         if (Status st = impl_->kBalancePositives.bind(cmd, resBufs, &rpc, sizeof(rpc), &impl_->arena); !st.ok()) {
             return st;
         }
-        impl_->kBalancePositives.dispatch(cmd, divUp(maxExtraPos, 128u), 1u, 1u);
+        impl_->kBalancePositives.dispatchLinear(cmd, divUp(maxExtraPos, 128u));
         impl_->ctx.barrierComputeToCompute(cmd);
     }
 
@@ -713,7 +786,7 @@ Status VkNccSession::recordQueryIndirect(VkCommandBuffer cmd,
     if (profiler) profiler->writeTimestamp(cmd, tsBaseIdx + 0u);
 
     // 1. Reset activeQueryCount & AABB-cull NccQuery[]
-    impl_->ctx.barrierComputeToTransfer(cmd);
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     tbl.vkCmdFillBuffer(cmd, impl_->queryActiveCountBuf.handle(), 0, 16u, 0u);
     impl_->ctx.barrierTransferToCompute(cmd);
 
@@ -807,7 +880,7 @@ Status VkNccSession::recordInlineEval(VkCommandBuffer cmd,
     }
 
     if (profiler) profiler->writeTimestamp(cmd, tsBaseIdx + 0u);
-    impl_->ctx.barrierComputeToCompute(cmd);
+    impl_->ctx.barrierAllComputeTransfer(cmd);
 
     bool runCoopVec = preferCoopVec && useBda && impl_->supportsInlineCoopVec && !impl_->coopVecInlineSpv.empty();
     if (runCoopVec && !impl_->coopVecInlineCompiled) {
@@ -830,7 +903,7 @@ Status VkNccSession::recordInlineEval(VkCommandBuffer cmd,
     pc.space = impl_->config.space;
     pc.sampleCount = sampleCount;
     pc.useBda = useBda ? 1u : 0u;
-    pc.deviceDataAddr = useBda ? impl_->deviceDataBuf.deviceAddress() : 0ull;
+    pc.deviceDataAddr = useBda ? deviceDataAddress(useEma) : 0ull;
 
     if (useBda) {
         if (!runCoopVec && !impl_->inlineBdaCompiled) {
@@ -850,7 +923,7 @@ Status VkNccSession::recordInlineEval(VkCommandBuffer cmd,
         if (Status st = kernel.bind(cmd, bufs, &pc, sizeof(pc), &impl_->arena); !st.ok()) {
             return st;
         }
-        kernel.dispatch(cmd, divUp(sampleCount, 64u), 1u, 1u);
+        kernel.dispatchLinear(cmd, divUp(sampleCount, 64u));
     } else {
         if (!impl_->inlineFp16Compiled) {
             cynnl::vk::ComputeKernelDesc desc{};
@@ -885,7 +958,7 @@ Status VkNccSession::recordInlineEval(VkCommandBuffer cmd,
         if (Status st = impl_->kInlineEvalFp16.bind(cmd, bufs, &pc, sizeof(pc), &impl_->arena); !st.ok()) {
             return st;
         }
-        impl_->kInlineEvalFp16.dispatch(cmd, divUp(sampleCount, 64u), 1u, 1u);
+        impl_->kInlineEvalFp16.dispatchLinear(cmd, divUp(sampleCount, 64u));
     }
 
     impl_->ctx.barrierComputeToCompute(cmd);
@@ -898,12 +971,14 @@ Result<NccDeviceData> VkNccSession::deviceData(bool useEma) const {
     return impl_->buildDeviceDataStruct(useEma);
 }
 
-VkDeviceAddress VkNccSession::deviceDataAddress() const noexcept {
-    return (impl_ && impl_->deviceAddressEnabled) ? impl_->deviceDataBuf.deviceAddress() : VkDeviceAddress{0};
+VkDeviceAddress VkNccSession::deviceDataAddress(bool useEma) const noexcept {
+    return (impl_ && impl_->deviceAddressEnabled) ? impl_->deviceDataBuf.deviceAddress() + deviceDataOffset(useEma)
+                                                  : VkDeviceAddress{0};
 }
 
-cynnl::vk::BufferSlice VkNccSession::deviceDataBuffer() const noexcept {
-    return (impl_ && impl_->deviceAddressEnabled) ? impl_->deviceDataBuf.slice() : cynnl::vk::BufferSlice{};
+cynnl::vk::BufferSlice VkNccSession::deviceDataBuffer(bool useEma) const noexcept {
+    return (impl_ && impl_->deviceAddressEnabled)
+               ? impl_->deviceDataBuf.slice(deviceDataOffset(useEma), sizeof(NccDeviceData)) : cynnl::vk::BufferSlice{};
 }
 
 bool VkNccSession::deviceAddressBuffersEnabled() const noexcept {
@@ -935,7 +1010,7 @@ Status VkNccSession::recordRasterCaustics(VkCommandBuffer cmd,
     if (profiler) profiler->writeTimestamp(cmd, tsBaseIdx + 0u);
 
     // 1. Clear active count & low-res irradiance grid
-    impl_->ctx.barrierComputeToTransfer(cmd);
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     tbl.vkCmdFillBuffer(cmd, impl_->rasterActiveCountBuf.handle(), 0, 16u, 0u);
     tbl.vkCmdFillBuffer(cmd, impl_->rasterLowResGridBuf.handle(), 0, VkDeviceSize(gridCount) * sizeof(Vec4), 0u);
     impl_->ctx.barrierTransferToCompute(cmd);
@@ -1044,7 +1119,9 @@ Status VkNccSession::recordDownloadToCpu(VkCommandBuffer cmd, cynnl::vk::BufferS
 
 Status VkNccSession::applyDownloadToCpu(const void* stagingData, uint64_t bytes, CpuNccSession& cpu) const {
     if (!impl_) return Status::error(StatusCode::InvalidArgument, "VkNccSession: not initialized");
-    return impl_->network.applyDownloadToCpu(stagingData, bytes, cpu.network());
+    Status st = impl_->network.applyDownloadToCpu(stagingData, bytes, cpu.network());
+    if (st.ok()) cpu.setSpaceParams(impl_->config.space); // the weights are of no use without their box
+    return st;
 }
 
 Status VkNccSession::recordResetCache(VkCommandBuffer cmd, const cynnl::vk::StagingRange& staging, uint64_t newSeed) {
@@ -1055,6 +1132,7 @@ Status VkNccSession::recordResetCache(VkCommandBuffer cmd, const cynnl::vk::Stag
     impl_->recordedSteps = 0ull;
     impl_->prevCellsCleared = false;
     const auto& tbl = impl_->ctx.table();
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     tbl.vkCmdFillBuffer(cmd, impl_->prevCellCountBuf[0].handle(), 0, 16u, 0u);
     tbl.vkCmdFillBuffer(cmd, impl_->prevCellCountBuf[1].handle(), 0, 16u, 0u);
     return impl_->network.recordReinitialize(cmd, staging, seed);
@@ -1080,7 +1158,9 @@ Status VkNccSession::uploadFromCpu(VkQueue queue, VkCommandPool pool, const CpuN
 
 Status VkNccSession::downloadToCpu(VkQueue queue, VkCommandPool pool, CpuNccSession& cpu) const {
     if (!impl_) return Status::error(StatusCode::InvalidArgument, "VkNccSession: not initialized");
-    return impl_->network.downloadToCpu(queue, pool, cpu.network());
+    Status st = impl_->network.downloadToCpu(queue, pool, cpu.network());
+    if (st.ok()) cpu.setSpaceParams(impl_->config.space);
+    return st;
 }
 
 Status VkNccSession::resetCache(VkQueue queue, VkCommandPool pool, uint64_t newSeed) {

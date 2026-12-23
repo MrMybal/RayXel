@@ -17,6 +17,7 @@ struct BakeResult {
     CpuNdlSession model;
     std::string device;
     float lastLoss;
+    std::string gpuError; // Backend::Auto only: why the GPU was not used
 };
 BakeResult bake(const BakeOptions&);
 } // namespace cyndl

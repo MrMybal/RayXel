@@ -1,10 +1,13 @@
 #include "rayxel/io/ExrWriter.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <execution>
 #include <fstream>
 #include <iomanip>
+#include <numeric>
 #include <sstream>
 
 namespace rayxel::io {
@@ -70,6 +73,41 @@ f32 hashToCryptomatteFloat(u32 hash) noexcept {
     return out;
 }
 
+u32 cryptomatteBits(u32 objectId) noexcept {
+    const std::string name = "object_" + std::to_string(objectId);
+    return std::bit_cast<u32>(hashToCryptomatteFloat(murmur3_32(name.data(), name.size())));
+}
+
+// OpenEXR RLE: low and high bytes apart, difference with the previous byte, then run lengths.
+// Returns false when the row does not shrink; the format then stores it as is.
+bool rleCompress(std::span<const u8> in, std::vector<u8>& scratch, std::vector<u8>& out) {
+    const std::size_t n = in.size(), half = (n + 1u) / 2u;
+    scratch.resize(n);
+    for (std::size_t i = 0u; i < n; ++i) scratch[i / 2u + (i % 2u) * half] = in[i];
+    for (std::size_t i = n; i-- > 1u;) scratch[i] = static_cast<u8>(scratch[i] - scratch[i - 1u] + 128u);
+
+    constexpr std::size_t kMinRun = 3u, kMaxRun = 127u;
+    out.clear();
+    out.reserve(n);
+    const u8* s = scratch.data();
+    for (std::size_t start = 0u; start < n;) {
+        std::size_t end = start + 1u;
+        while (end < n && s[end] == s[start] && end - start - 1u < kMaxRun) ++end;
+        if (end - start >= kMinRun) {
+            out.push_back(static_cast<u8>(end - start - 1u));
+            out.push_back(s[start]);
+        } else {
+            while (end < n && end - start < kMaxRun &&
+                   (end + 2u >= n || s[end] != s[end + 1u] || s[end + 1u] != s[end + 2u])) ++end;
+            out.push_back(static_cast<u8>(-static_cast<int>(end - start)));
+            out.insert(out.end(), s + start, s + end);
+        }
+        if (out.size() >= n) return false;
+        start = end;
+    }
+    return true;
+}
+
 class ByteWriter {
 public:
     void u8Val(u8 v) { buf_.push_back(v); }
@@ -100,9 +138,7 @@ private:
 } // namespace
 
 f32 cryptomatteIdFloat(u32 objectId) noexcept {
-    if (objectId == 0u) return 0.0f;
-    const std::string name = "object_" + std::to_string(objectId);
-    return hashToCryptomatteFloat(murmur3_32(name.data(), name.size()));
+    return objectId == 0u ? 0.0f : std::bit_cast<f32>(cryptomatteBits(objectId));
 }
 
 std::string cryptomatteManifestJson(std::span<const u32> uniqueObjectIds) {
@@ -113,9 +149,9 @@ std::string cryptomatteManifestJson(std::span<const u32> uniqueObjectIds) {
         if (id == 0u) continue;
         if (!first) oss << ",";
         first = false;
-        const std::string name = "object_" + std::to_string(id);
-        const u32 bits = murmur3_32(name.data(), name.size());
-        oss << "\"" << name << "\":\"" << std::hex << std::setw(8) << std::setfill('0') << bits << std::dec << "\"";
+        // Readers turn these bits into the pixel value as they are: they must be the adjusted ones.
+        oss << "\"object_" << id << "\":\"" << std::hex << std::setw(8) << std::setfill('0') << cryptomatteBits(id)
+            << std::dec << "\"";
     }
     oss << "}";
     return oss.str();
@@ -162,9 +198,9 @@ Status writeExrFile(const std::filesystem::path& path, const ExrImage& image) {
         hdr.raw(chBuf.data().data(), chBuf.size());
     }
 
-    // compression = NO_COMPRESSION (0)
+    // compression = RLE_COMPRESSION (1), one scanline per block
     hdr.writeAttrHeader("compression", "compression", 1);
-    hdr.u8Val(0u);
+    hdr.u8Val(1u);
 
     // dataWindow & displayWindow (box2i: xMin, yMin, xMax, yMax inclusive)
     auto writeBox2i = [&](const std::string& attrName) {
@@ -203,46 +239,54 @@ Status writeExrFile(const std::filesystem::path& path, const ExrImage& image) {
     // End of header
     hdr.u8Val(0u);
 
-    const u64 offsetTableOffset = static_cast<u64>(hdr.size());
-    const u64 offsetTableBytes = static_cast<u64>(image.height) * sizeof(u64);
-    const u64 scanlineDataBytes = static_cast<u64>(sorted.size()) * image.width * sizeof(f32);
-    const u64 scanlineBlockBytes = 8ull + scanlineDataBytes; // int32 y + int32 pixelDataSize + raw
-
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) {
-        return Status::error(StatusCode::IoError, "Failed to open EXR output file: " + path.string());
+        return Status::error(StatusCode::IoError, "Failed to open EXR output file: " + pathText(path));
     }
-
     out.write(reinterpret_cast<const char*>(hdr.data().data()), static_cast<std::streamsize>(hdr.size()));
 
-    // Scanline offset table
-    u64 curOff = offsetTableOffset + offsetTableBytes;
-    for (u32 y = 0u; y < image.height; ++y) {
-        out.write(reinterpret_cast<const char*>(&curOff), sizeof(curOff));
-        curOff += scanlineBlockBytes;
-    }
+    // Scanline offset table, filled once the compressed sizes are known.
+    std::vector<u64> offsets(image.height);
+    const auto tableBytes = static_cast<std::streamsize>(offsets.size() * sizeof(u64));
+    out.write(reinterpret_cast<const char*>(offsets.data()), tableBytes);
+    u64 position = static_cast<u64>(hdr.size()) + static_cast<u64>(tableBytes);
 
-    // Scanline blocks (each block: y, byteSize, then channel-planar float rows)
-    const i32 dataBytesI32 = static_cast<i32>(scanlineDataBytes);
-    std::vector<f32> rowBuf(image.width);
-    for (u32 y = 0u; y < image.height; ++y) {
-        const i32 yi = static_cast<i32>(y);
-        out.write(reinterpret_cast<const char*>(&yi), 4);
-        out.write(reinterpret_cast<const char*>(&dataBytesI32), 4);
-        const std::size_t rowOff = static_cast<std::size_t>(y) * image.width;
-        for (const ExrChannel* ch : sorted) {
-            for (u32 x = 0u; x < image.width; ++x) {
-                const f32 v = ch->pixels[rowOff + x];
-                rowBuf[x] = std::isfinite(v) ? v : 0.0f;
+    // Scanline blocks: y, byte size, then the rows of every channel.
+    struct Row { std::vector<f32> values; std::vector<u8> scratch, packed; bool compressed = false; };
+    std::vector<Row> rows(std::min(image.height, 64u));
+    std::vector<u32> slots(rows.size());
+    std::iota(slots.begin(), slots.end(), 0u);
+    for (u32 first = 0u; first < image.height; first += static_cast<u32>(rows.size())) {
+        const u32 count = std::min(static_cast<u32>(rows.size()), image.height - first);
+        std::for_each(std::execution::par, slots.begin(), slots.begin() + count, [&](u32 slot) {
+            Row& row = rows[slot];
+            row.values.resize(sorted.size() * image.width);
+            f32* dst = row.values.data();
+            for (const ExrChannel* ch : sorted) {
+                const f32* src = ch->pixels.data() + static_cast<std::size_t>(first + slot) * image.width;
+                for (u32 x = 0u; x < image.width; ++x) *dst++ = std::isfinite(src[x]) ? src[x] : 0.0f;
             }
-            out.write(reinterpret_cast<const char*>(rowBuf.data()),
-                      static_cast<std::streamsize>(image.width * sizeof(f32)));
+            const auto* bytes = reinterpret_cast<const u8*>(row.values.data());
+            row.compressed = rleCompress({bytes, row.values.size() * sizeof(f32)}, row.scratch, row.packed);
+        });
+        for (u32 slot = 0u; slot < count; ++slot) {
+            const Row& row = rows[slot];
+            const i32 y = static_cast<i32>(first + slot);
+            const i32 size = static_cast<i32>(row.compressed ? row.packed.size() : row.values.size() * sizeof(f32));
+            offsets[first + slot] = position;
+            position += 8u + static_cast<u64>(size);
+            out.write(reinterpret_cast<const char*>(&y), 4);
+            out.write(reinterpret_cast<const char*>(&size), 4);
+            out.write(row.compressed ? reinterpret_cast<const char*>(row.packed.data())
+                                     : reinterpret_cast<const char*>(row.values.data()), size);
         }
     }
+    out.seekp(static_cast<std::streamoff>(hdr.size()));
+    out.write(reinterpret_cast<const char*>(offsets.data()), tableBytes);
 
     out.close();
     if (!out.good()) {
-        return Status::error(StatusCode::IoError, "Failed writing EXR file: " + path.string());
+        return Status::error(StatusCode::IoError, "Failed writing EXR file: " + pathText(path));
     }
     return Status::ok();
 }

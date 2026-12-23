@@ -3,7 +3,7 @@
 #include <cynnl/version.hpp>
 #include <stdexcept>
 
-static_assert(CYNNL_VERSION == 400, "CyNDL requires CyNNL 0.4.0");
+static_assert(CYNNL_VERSION >= 400 && CYNNL_VERSION < 500, "CyNDL requires CyNNL 0.4.x");
 namespace cyndl {
 namespace {
 #include "shared.h"
@@ -98,11 +98,48 @@ Pixel compose(const GBuffer& g, Lobes b, float t) {
     return shade(g, b, t);
 }
 
-Frame reconstruct(Extent size, std::span<const GBuffer> g, std::span<const Lobes> low,
-                  const RenderOptions& opt) {
+namespace {
+// Calls use(index, weights) for the four low-resolution points around pixel i.
+template <class F>
+void aroundPixel(uint i, Extent size, Extent ls, uint s, std::span<const GBuffer> g, F&& use) {
+    float x = (float(i % size.width) - s / 2) / s, y = (float(i / size.width) - s / 2) / s;
+    int ix = int(floor(x)), iy = int(floor(y));
+    for (int j = 0; j < 4; ++j) {
+        int u = ix + (j & 1), v = iy + (j >> 1);
+        uint k = std::clamp(v, 0, int(ls.height) - 1) * ls.width + std::clamp(u, 0, int(ls.width) - 1);
+        float area = (1 - abs(x - u)) * (1 - abs(y - v));
+        use(k, bilateralWeights(g[i], g[anchor(k, ls, size, s)], area));
+    }
+}
+} // namespace
+Vector<uint> thinPixels(Extent size, std::span<const GBuffer> g, Resolution scale) {
+    const Extent ls = reduced(size, scale);
+    const uint n = size.count(), s = uint(scale);
+    if (g.size() != n)
+        throw std::invalid_argument("G-buffer size mismatch");
+    Vector<uint> list;
+    if (s == 1)
+        return list;
+    Vector<uint8_t> thin(n);
+    cynnl::parallelFor(n, [&](uint begin, uint end, uint) {
+        for (uint i = begin; i < end; ++i)
+            if (g[i].depth > 0) {
+                float sum = 0;
+                aroundPixel(i, size, ls, s, g, [&](uint, Vec3 w) { sum += w.x; });
+                thin[i] = unanchored(sum);
+            }
+    });
+    for (uint i = 0; i < n; ++i)
+        if (thin[i])
+            list.push_back(i);
+    return list;
+}
+namespace {
+Frame composeFrame(Extent size, std::span<const GBuffer> g, std::span<const Lobes> low,
+                   std::span<const uint> thin, const RenderOptions& opt) {
     Extent ls = reduced(size, opt.resolution);
     uint n = size.count(), s = uint(opt.resolution);
-    if (g.size() != n || low.size() != ls.count() ||
+    if (g.size() != n || low.size() != ls.count() + thin.size() ||
         (!opt.hybridDirectSunMask.empty() && opt.hybridDirectSunMask.size() != n))
         throw std::invalid_argument("Invalid reconstruction buffers");
     Frame result;
@@ -116,22 +153,19 @@ Frame reconstruct(Extent size, std::span<const GBuffer> g, std::span<const Lobes
                 if (s == 1)
                     b = low[i];
                 else {
-                    float x = (float(i % size.width) - s / 2) / s, y = (float(i / size.width) - s / 2) / s;
-                    int ix = int(floor(x)), iy = int(floor(y));
                     float sumD = 0, sumS = 0;
-                    for (int j = 0; j < 4; ++j) {
-                        int u = ix + (j & 1), v = iy + (j >> 1);
-                        uint k = std::clamp(v, 0, int(ls.height) - 1) * ls.width +
-                                 std::clamp(u, 0, int(ls.width) - 1);
-                        float area = (1 - abs(x - u)) * (1 - abs(y - v));
-                        auto w = bilateralWeights(g[i], g[anchor(k, ls, size, s)], area);
+                    aroundPixel(i, size, ls, s, g, [&](uint k, Vec3 w) {
                         b.diffuseIncident = b.diffuseIncident + low[k].diffuseIncident * w.x;
                         b.specularRadiance = b.specularRadiance + low[k].specularRadiance * w.y;
                         sumD += w.x;
                         sumS += w.y;
+                    });
+                    if (unanchored(sumD))
+                        b = low[ls.count() + (std::lower_bound(thin.begin(), thin.end(), i) - thin.begin())];
+                    else {
+                        b.diffuseIncident = b.diffuseIncident / max(sumD, 1e-12f);
+                        b.specularRadiance = b.specularRadiance / max(sumS, 1e-12f);
                     }
-                    b.diffuseIncident = b.diffuseIncident / max(sumD, 1e-12f);
-                    b.specularRadiance = b.specularRadiance / max(sumS, 1e-12f);
                 }
                 if (!opt.hybridDirectSunMask.empty())
                     b = correctSun(b, opt.hybridDirectSunMask[i]);
@@ -142,6 +176,11 @@ Frame reconstruct(Extent size, std::span<const GBuffer> g, std::span<const Lobes
         }
     });
     return result;
+}
+} // namespace
+Frame reconstruct(Extent size, std::span<const GBuffer> g, std::span<const Lobes> low,
+                  const RenderOptions& opt) {
+    return composeFrame(size, g, low, thinPixels(size, g, opt.resolution), opt);
 }
 CpuNdlSession::CpuNdlSession(Config c)
     : cfg_(c), net_(checked(cynnl::CpuNetwork::create(networkConfig(c)))) {}
@@ -167,15 +206,16 @@ float CpuNdlSession::train(std::span<const Sample> batch) {
 Frame CpuNdlSession::renderLighting(Extent size, std::span<const GBuffer> g, const LightCond& l,
                                     const RenderOptions& opt) const {
     Extent ls = reduced(size, opt.resolution);
-    if (g.size() != size.count())
-        throw std::invalid_argument("G-buffer size mismatch");
-    uint d = net_.inputDim(), n = ls.count();
+    const auto thin = thinPixels(size, g, opt.resolution);
+    const uint d = net_.inputDim(), points = ls.count(), n = points + uint(thin.size());
     Vector<Lobes> low(n);
     auto ws = checked(cynnl::CpuInferWorkspace::create(net_, std::min(n, 8192u)));
     auto st = net_.inferChunked(
         [&](uint64_t first, uint count, std::span<float> x) {
             for (uint i = 0; i < count; ++i) {
-                auto a = pack(cfg_, g[anchor(uint(first) + i, ls, size, uint(opt.resolution))], l);
+                const uint k = uint(first) + i;
+                const uint pixel = k < points ? anchor(k, ls, size, uint(opt.resolution)) : thin[k - points];
+                auto a = pack(cfg_, g[pixel], l);
                 std::copy_n(a.data(), d, x.data() + i * d);
             }
         },
@@ -188,6 +228,6 @@ Frame CpuNdlSession::renderLighting(Extent size, std::span<const GBuffer> g, con
         n, ws, cfg_.ema);
     if (!st)
         throw std::runtime_error(st.message);
-    return reconstruct(size, g, low, opt);
+    return composeFrame(size, g, low, thin, opt);
 }
 } // namespace cyndl

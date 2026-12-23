@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "rayxel/core/Status.h"
 #include "rayxel/core/Types.h"
 #include "rayxel/neural/NeuralHub.h"
@@ -8,7 +10,9 @@
 #include "rayxel/rhi/Swapchain.h"
 #include "rayxel/scene/Scene.h"
 
+#include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +47,7 @@ enum class ToneMapOperator : u32 {
     AgX = 0u,
     ACES = 1u,
     Linear = 2u,
+    Filmic = 3u,
 };
 
 enum class AovType : u32 {
@@ -109,11 +114,14 @@ struct RenderStats {
     u32 accumulatedSamples = 0u;
     u32 frameIndex = 0u;
     u32 stableFrames = 0u;
-    u32 ndlTrainingPaths = 0u;
+    u32 ndlTrainingPaths = 0u; // zero while frozen
+    u32 ndlTracedPaths = 0u; // for the training and the correction of the image, which goes on while frozen
     u32 ndlProbePaths = 0u;
     u32 ndlPoints = 0u; // configured batch after clipping to the image, even while frozen
     u64 ndlUpdates = 0u;
     u64 ndlFrames = 0u;
+    bool ndlPretrained = false;
+    u32 neuralMaterials = 0u; // CyNM networks evaluated by the last step
     f64 lastStepMs = 0.0;
     std::string dofStatus;
     f64 gpuDofMs = 0;
@@ -156,23 +164,32 @@ public:
     // Resets progressive accumulation on next renderStep.
     void resetAccumulation() noexcept { forceReset_ = true; }
 
+    // Shows the last rendered frame with another view, tone curve or exposure (RenderSettings::exposure).
+    // Nothing is traced: a finished image stays finished.
+    [[nodiscard]] Status setDisplay(AovType aov, ToneMapOperator toneMap, f32 exposure);
+
     [[nodiscard]] const RenderStats& stats() const noexcept { return stats_; }
     [[nodiscard]] rhi::TextureHandle displayTexture() const noexcept { return displayTex_; }
     [[nodiscard]] rhi::TextureHandle aovTexture(AovType aov) const noexcept;
 
     // CPU readbacks (waits for GPU idle on the session's last submission)
     [[nodiscard]] Status readDisplayRgba8(std::vector<u8>& outRgba8);
+    [[nodiscard]] Status readDisplayRgba8(std::span<u8> outRgba8); // width * height * 4 bytes, e.g. shared memory
     [[nodiscard]] Status readInterpolatedRgba8(std::vector<u8>& outRgba8);
     [[nodiscard]] Status readAovRgba32f(AovType aov, std::vector<f32>& outRgba32f);
+    [[nodiscard]] Status readAovRgba32f(AovType aov, std::span<f32> outRgba32f); // width * height * 4 values
 
     [[nodiscard]] Status exportLens(std::string_view path);
     // Built-in image export helpers (PPM 8-bit sRGB, Radiance HDR RGBE linear, Multi-layer OpenEXR + Cryptomatte)
-    [[nodiscard]] Status saveDisplayPpm(std::string_view filePath);
-    [[nodiscard]] Status saveCombinedHdr(std::string_view filePath);
-    [[nodiscard]] Status saveMultiLayerExr(std::string_view filePath);
+    [[nodiscard]] Status saveDisplayPpm(const std::filesystem::path& filePath);
+    [[nodiscard]] Status saveCombinedHdr(const std::filesystem::path& filePath);
+    [[nodiscard]] Status saveMultiLayerExr(const std::filesystem::path& filePath);
 
 private:
+    [[nodiscard]] Status createResources();
     [[nodiscard]] Status readTextureRgba8(rhi::TextureHandle texture, std::vector<u8>& outRgba8);
+    [[nodiscard]] Status readTextureRgba8(rhi::TextureHandle texture, std::span<u8> outRgba8);
+    [[nodiscard]] Status readback(rhi::TextureHandle texture, Extent2D extent, void* dst, u64 bytes);
     [[nodiscard]] Status loadComputePipeline(std::string_view spvPath, std::string_view entry,
                                              std::string_view debugName,
                                              rhi::ShaderHandle& outShader,
@@ -183,6 +200,7 @@ private:
     void destroyResolutionResources();
     [[nodiscard]] Status publishOidn(const std::vector<f32>& rgba);
     [[nodiscard]] Status readRawAov(AovType aov, std::vector<f32>& out, bool beforeDof = false);
+    [[nodiscard]] Status readRawAov(AovType aov, std::span<f32> out, bool beforeDof = false);
 
     struct DofPush {
         u32 src, depth, dst, width;
@@ -212,10 +230,11 @@ private:
     rhi::Device& device_;
     std::string shaderDir_;
     bool initialized_ = false;
+    bool created_ = false; // something to release, even after a failed initialize()
 
     // Shaders & Pipelines
     rhi::ShaderHandle shGen_{}, shPrepIsect_{}, shPrepShade_{}, shPrepShadow_{};
-    rhi::ShaderHandle shIsect_{}, shShadeBg_{}, shShadeSurf_{}, shShadow_{};
+    rhi::ShaderHandle shIsect_{}, shShadeBg_{}, shShadeSurf_{}, shShadeNeural_{}, shShadow_{};
     rhi::ShaderHandle shPrepNeural_{}, shFinalizeTrain_{}, shTraceCaustics_{};
     neural::NdlBuffers ndlBuffers_{};
     u32 ndlPathCapacity_ = 0u;
@@ -238,15 +257,17 @@ private:
     rhi::ShaderHandle shRestirGbuf_{}, shRestirDiInit_{}, shRestirDiReuse_{};
     rhi::ShaderHandle shRestirGiInit_{}, shRestirGiReuse_{};
     rhi::ShaderHandle shPtTemporal_{}, shPtSpatial_{};
+    rhi::ShaderHandle shPtSunTemporal_{}, shPtSunSpatial_{};
     rhi::ShaderHandle shPresentVs_{}, shPresentFs_{};
 
     rhi::PipelineHandle pipeGen_{}, pipePrepIsect_{}, pipePrepShade_{}, pipePrepShadow_{};
-    rhi::PipelineHandle pipeIsect_{}, pipeShadeBg_{}, pipeShadeSurf_{}, pipeShadow_{};
+    rhi::PipelineHandle pipeIsect_{}, pipeShadeBg_{}, pipeShadeSurf_{}, pipeShadeNeural_{}, pipeShadow_{};
     rhi::PipelineHandle pipePrepNeural_{}, pipeFinalizeTrain_{}, pipeTraceCaustics_{};
     rhi::PipelineHandle pipeAccum_{}, pipePackPostAovs_{}, pipeResolvePostHdr_{}, pipeToneMap_{};
     rhi::PipelineHandle pipeRestirGbuf_{}, pipeRestirDiInit_{}, pipeRestirDiReuse_{};
     rhi::PipelineHandle pipeRestirGiInit_{}, pipeRestirGiReuse_{};
     rhi::PipelineHandle pipePtTemporal_{}, pipePtSpatial_{};
+    rhi::PipelineHandle pipePtSunTemporal_{}, pipePtSunSpatial_{};
     rhi::PipelineHandle pipePresent_{};
     rhi::Format presentPipelineFormat_ = rhi::Format::Undefined;
     rhi::SamplerHandle linearSampler_{};
@@ -268,6 +289,8 @@ private:
     rhi::BufferHandle neuralParamsBuf_{};
     rhi::BufferHandle postParamsBuf_{};
     rhi::BufferHandle restirParamsBuf_{};
+    rhi::BufferHandle readbackBuf_{};
+    u64 readbackBytes_ = 0;
 
     // Primary surface G-Buffer & ReSTIR DI/GI spatiotemporal reservoir ping-pong buffers
     rhi::BufferHandle primarySurfBuf_[2]{};
@@ -283,10 +306,12 @@ private:
     bool lastUsedPostProcess_ = false;
     struct OidnState;
     std::shared_ptr<OidnState> oidnState_;
+    bool oidnGpuFailed_ = false; // do not start a GPU device again for every frame
     std::string oidnBackend_;
     ToneMapOperator lastToneMap_ = ToneMapOperator::AgX;
     AovType lastDisplayAov_ = AovType::Combined;
-    f32 lastExposure_ = 1.0f;
+    f32 lastExposure_ = 1.0f, lastCameraExposure_ = 1.0f;
+    std::array<u32, 16> lastToneMapPass_{}; // push constants
 
     rhi::TextureHandle accumHdrTex_{};
     rhi::TextureHandle reconstructedHdrTex_{};
@@ -309,7 +334,10 @@ private:
     bool lastRandomWalkSss_ = false;
     f32 lastIndirectClamp_ = 0.0f;
     f32 lastFireflyClamp_ = 0.0f;
-    u64 lastContentVersion_ = 0ull;
+    u64 lastContentVersion_ = 0ull, lastWorldVersion_ = 0ull;
+    u32 lastNdlTraced_ = 0u;
+    u64 failedMaterials_ = 0ull; // content version whose CyNM networks could not be loaded
+    bool contentEdited_ = false;
     const scene::Scene* lastScene_ = nullptr;
     u32 lastPostMask_ = 0u;
     u64 lastSceneVersion_ = 0ull;

@@ -40,6 +40,12 @@ struct VkNpgCreateInfo {
     // ExternalVkContext::shaderSource, then the embedded SPIR-V. Not owned; read during create()
     // only.
     const IShaderBinarySource* shaderSource = nullptr;
+    // false: the guide is only evaluated in the host's own shaders (inlineBindings(),
+    // inlineGuideAddress()). The session then keeps no scratch for batched queries
+    // (maxInferBatchSize x (network inputs + outputs) FP32: about 159 MB for the default capacity),
+    // maxInferBatchSize is not held against the device's buffer range, and recordQueryGuide and
+    // recordQueryGuideIndirect return InvalidArgument. Training and inline queries do not change.
+    bool batchedQueries = true;
 };
 // Everything an inline shader needs with bound buffers (cynpg.slang / cynpg_coopvec.slang): the
 // CynnlInlineEvalDesc buffer, the network buffers of CynnlInlineBuffers, and the session's lobe
@@ -156,6 +162,11 @@ class VkNpgSession {
     [[nodiscard]] const NpgConfig& config() const;
     // dL/dOutput of the last recorded training step, FP32 [count][outputDim], batch-mean scaled.
     [[nodiscard]] BufferSlice outputGradientsBuffer() const;
+    // Running mean of the training weights (NpgConfig::normalizeTrainingWeight; empty without it):
+    // four floats, the accumulated mean, its normalization, the running mean the weights are
+    // divided by, and the mean of the last batch. All zero after an initialization, an upload or a
+    // reset.
+    [[nodiscard]] BufferSlice weightMeanBuffer() const;
     // Network outputs of the last training forward (VkNetwork::trainOutputsBuffer()).
     [[nodiscard]] BufferSlice trainOutputsBuffer() const;
     // Synchronous (tools and tests): submit and wait. In a frame: recordTrainStateReadback and

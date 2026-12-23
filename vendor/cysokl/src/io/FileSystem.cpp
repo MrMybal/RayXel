@@ -128,6 +128,48 @@ constexpr u32 kTransientRetries = 7;
     return true;
 }
 
+#ifndef FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+#define FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE 0x00000010 // Windows 10 1809 and later
+#endif
+
+/// Removes a file or an empty directory marked read-only, which DeleteFile and RemoveDirectory
+/// refuse. The mark is ignored rather than cleared: it belongs to the file, so clearing it would
+/// also change the other names (hard links) of a file that stays. Returns the system's error.
+[[nodiscard]] DWORD removeReadOnly(const NativePath& native, DWORD attributes) noexcept {
+    // The link itself, not what it leads to; backup semantics open a directory too.
+    const HANDLE handle = ::CreateFileW(native.data(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return ::GetLastError();
+    }
+    FILE_DISPOSITION_INFO_EX disposition{};
+    disposition.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    DWORD error = ERROR_SUCCESS;
+    if (::SetFileInformationByHandle(handle, FileDispositionInfoEx, &disposition, sizeof(disposition)) == 0) {
+        error = ::GetLastError();
+    }
+    ::CloseHandle(handle);
+    if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION) {
+        return error;
+    }
+
+    // An older Windows, or a file system without that request (FAT, some network shares): the mark
+    // has to be cleared, for every name of the file, and is put back when the removal fails.
+    const DWORD writable = attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+    if (::SetFileAttributesW(native.data(), writable != 0 ? writable : FILE_ATTRIBUTE_NORMAL) == 0) {
+        return ::GetLastError();
+    }
+    const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if ((directory ? ::RemoveDirectoryW(native.data()) : ::DeleteFileW(native.data())) != 0) {
+        return ERROR_SUCCESS;
+    }
+    error = ::GetLastError();
+    ::SetFileAttributesW(native.data(), attributes);
+    return error;
+}
+
 [[nodiscard]] i64 unixNanoseconds(FILETIME time) noexcept {
     // FILETIME counts 100 ns steps from 1601-01-01; 1970-01-01 is 116444736000000000 steps later.
     const u64 ticks = (static_cast<u64>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
@@ -191,6 +233,42 @@ constexpr u32 kTransientRetries = 7;
 }
 
 [[nodiscard]] int descriptorOf(iptr native) noexcept { return static_cast<int>(native); }
+
+/// open(), not interrupted by a signal. `permissions` are those of a file it creates.
+[[nodiscard]] int openDescriptor(const Path& path, int flags, mode_t permissions) noexcept {
+    int descriptor = -1;
+    do {
+        descriptor = ::open(path.c_str(), flags | O_CLOEXEC, permissions);
+    } while (descriptor < 0 && errno == EINTR);
+    return descriptor;
+}
+
+[[nodiscard]] bool sameIdentity(const struct stat& a, const struct stat& b) noexcept {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+[[nodiscard]] Status copyContent(int source, int target) noexcept {
+    u8 buffer[64 * 1024];
+    for (;;) {
+        const ssize_t count = ::read(source, buffer, sizeof(buffer));
+        if (count == 0) {
+            return Status::success();
+        }
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return systemError(errno, "cannot read the file");
+        }
+        for (ssize_t done = 0; done < count;) {
+            const ssize_t written = ::write(target, buffer + done, static_cast<usize>(count - done));
+            if (written < 0 && errno != EINTR) {
+                return systemError(errno, "cannot write the file");
+            }
+            done += written > 0 ? written : 0;
+        }
+    }
+}
 
 [[nodiscard]] FileType typeOf(mode_t mode) noexcept {
     if (S_ISREG(mode)) {
@@ -275,6 +353,54 @@ bool isFile(const Path& path) noexcept {
 bool isDirectory(const Path& path) noexcept {
     const Result<FileInfo> info = stat(path);
     return info.ok() && info.value().type == FileType::Directory;
+}
+
+namespace {
+
+/// What identifies a file on its system: the volume and the file's number on it.
+struct FileIdentity {
+    u64 volume = 0;
+    u64 index = 0;
+};
+
+bool identify(const Path& path, FileIdentity& identity) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+#if CYSOKL_OS_WINDOWS
+    NativePath native;
+    toNative(path, native);
+    // FILE_FLAG_BACKUP_SEMANTICS opens a directory too; no access is asked for, only the handle.
+    const HANDLE handle = ::CreateFileW(native.data(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION information{};
+    const bool known = ::GetFileInformationByHandle(handle, &information) != 0;
+    ::CloseHandle(handle);
+    if (!known) {
+        return false;
+    }
+    identity.volume = information.dwVolumeSerialNumber;
+    identity.index = (static_cast<u64>(information.nFileIndexHigh) << 32) | information.nFileIndexLow;
+#else
+    struct stat info {};
+    if (::stat(path.c_str(), &info) != 0) {
+        return false;
+    }
+    identity.volume = static_cast<u64>(info.st_dev);
+    identity.index = static_cast<u64>(info.st_ino);
+#endif
+    return true;
+}
+
+} // namespace
+
+bool sameFile(const Path& a, const Path& b) noexcept {
+    FileIdentity x;
+    FileIdentity y;
+    return identify(a, x) && identify(b, y) && x.volume == y.volume && x.index == y.index;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -379,11 +505,17 @@ namespace {
         return systemError(::GetLastError(), "nothing to remove");
     }
     const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool readOnly = (attributes & FILE_ATTRIBUTE_READONLY) != 0;
     for (u32 attempt = 0;; ++attempt) {
-        if ((directory ? ::RemoveDirectoryW(native.data()) : ::DeleteFileW(native.data())) != 0) {
+        DWORD error = ERROR_SUCCESS;
+        if (readOnly) {
+            error = removeReadOnly(native, attributes);
+        } else if ((directory ? ::RemoveDirectoryW(native.data()) : ::DeleteFileW(native.data())) == 0) {
+            error = ::GetLastError();
+        }
+        if (error == ERROR_SUCCESS) {
             break;
         }
-        const DWORD error = ::GetLastError();
         // A file deleted while someone still holds it disappears only when they let go: its
         // directory looks non-empty until then. Worth waiting for only after emptying it.
         const bool pendingChildren = afterEmptying && error == ERROR_DIR_NOT_EMPTY;
@@ -457,6 +589,58 @@ Status rename(const Path& from, const Path& to) noexcept {
     return Status::success();
 }
 
+#if !CYSOKL_OS_WINDOWS
+namespace {
+
+/// copyFile(), once the source is open.
+[[nodiscard]] Status copyOpened(int source, const Path& to) noexcept {
+    struct stat sourceInfo {};
+    struct stat targetInfo {};
+    if (::fstat(source, &sourceInfo) != 0) {
+        return systemError(errno, "cannot read the file information");
+    }
+    if (S_ISDIR(sourceInfo.st_mode)) {
+        return Status(ErrorCode::InvalidArgument, "the path is a directory");
+    }
+    // Opening the destination for writing empties it: when both names lead to one file (the same
+    // path, a link), the source was emptied before a byte of it was read. Windows refuses that
+    // copy too.
+    if (::stat(to.c_str(), &targetInfo) == 0 && sameIdentity(sourceInfo, targetInfo)) {
+        return Status(ErrorCode::InvalidArgument, "the source and the destination are the same file");
+    }
+    // The copy has the permissions of the source (a script stays executable, a private file stays
+    // private), from its creation on: nobody can open it in between.
+    const bool regular = S_ISREG(sourceInfo.st_mode);
+    const auto permissions = static_cast<mode_t>(regular ? sourceInfo.st_mode & 0777 : 0644);
+    const int target = openDescriptor(to, O_WRONLY | O_CREAT | O_TRUNC, static_cast<mode_t>(permissions | S_IWUSR));
+    if (target < 0) {
+        return systemError(errno, "cannot open the file");
+    }
+    const bool known = ::fstat(target, &targetInfo) == 0;
+    const bool ownFile = known && S_ISREG(targetInfo.st_mode); // not a device, a pipe...
+    if (regular && ownFile) {
+        // An existing file, or one the process's umask restricted. Some file systems have no
+        // permissions (FAT): the copy is good all the same.
+        static_cast<void>(::fchmod(target, permissions));
+    }
+    Status status = copyContent(source, target);
+    if (::close(target) != 0 && status.ok()) {
+        status = systemError(errno, "cannot close the file");
+    }
+    if (status.failed() && ownFile) {
+        // Half a file looks like a whole one: it goes away. Only the file that was written does; a
+        // link to it, or what may have taken its name since, stays.
+        struct stat named {};
+        if (::lstat(to.c_str(), &named) == 0 && sameIdentity(named, targetInfo)) {
+            ::unlink(to.c_str());
+        }
+    }
+    return status;
+}
+
+} // namespace
+#endif
+
 Status copyFile(const Path& from, const Path& to, bool overwrite) noexcept {
     if (from.empty() || to.empty()) {
         return Status(ErrorCode::InvalidArgument, "empty path");
@@ -474,19 +658,13 @@ Status copyFile(const Path& from, const Path& to, bool overwrite) noexcept {
     if (!overwrite && exists(to)) {
         return Status(ErrorCode::AlreadyExists, "the destination exists");
     }
-    File source;
-    File target;
-    CY_TRY(source.open(from, OpenMode::Read));
-    CY_TRY(target.open(to, OpenMode::Write));
-    u8 buffer[64 * 1024];
-    for (;;) {
-        CY_TRY_ASSIGN(const usize count, source.read(Span<u8>(buffer, sizeof(buffer))));
-        if (count == 0) {
-            break;
-        }
-        CY_TRY(target.writeAll(Span<const u8>(buffer, count)));
+    const int source = openDescriptor(from, O_RDONLY, 0);
+    if (source < 0) {
+        return systemError(errno, "cannot open the file");
     }
-    return target.close();
+    const Status status = copyOpened(source, to);
+    ::close(source);
+    return status;
 #endif
 }
 
@@ -533,6 +711,20 @@ Status writeFileAtomic(const Path& path, Span<const u8> bytes) noexcept {
                                        static_cast<unsigned long long>(currentProcessId()),
                                        gTemporaryCounter.fetch_add(1, std::memory_order_relaxed));
     const Path temporary(name.view());
+#if !CYSOKL_OS_WINDOWS
+    // A file that is replaced gives its permissions to the new one, from its creation on: what is
+    // private is never readable by others, not even beside its destination.
+    struct stat replaced {};
+    const bool replaces = ::stat(path.c_str(), &replaced) == 0 && S_ISREG(replaced.st_mode);
+    const auto permissions = static_cast<mode_t>(replaced.st_mode & 0777);
+    if (replaces) {
+        const int created =
+            openDescriptor(temporary, O_WRONLY | O_CREAT | O_EXCL, static_cast<mode_t>(permissions | S_IWUSR));
+        if (created >= 0) {
+            ::close(created);
+        } // else open() below fails too, and tells why
+    }
+#endif
     Status status;
     {
         File file;
@@ -548,6 +740,11 @@ Status writeFileAtomic(const Path& path, Span<const u8> bytes) noexcept {
             status = closed;
         }
     }
+#if !CYSOKL_OS_WINDOWS
+    if (status.ok() && replaces) {
+        static_cast<void>(::chmod(temporary.c_str(), permissions)); // what the umask or S_IWUSR changed
+    }
+#endif
     if (status.ok()) {
         status = rename(temporary, path);
     }
@@ -663,10 +860,7 @@ Status File::open(const Path& path, OpenMode mode) noexcept {
         case OpenMode::Append:    flags = O_WRONLY | O_CREAT | O_APPEND; break;
         case OpenMode::ReadWrite: flags = O_RDWR; break;
     }
-    int descriptor = -1;
-    do {
-        descriptor = ::open(path.c_str(), flags | O_CLOEXEC, 0644);
-    } while (descriptor < 0 && errno == EINTR);
+    const int descriptor = openDescriptor(path, flags, 0644);
     if (descriptor < 0) {
         return systemError(errno, "cannot open the file");
     }

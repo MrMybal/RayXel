@@ -3,6 +3,7 @@
 
 #include "cy3dgne/core/pyramid.hpp"
 #include "cy3dgne/core/residual.hpp"
+#include "residual_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -143,11 +144,11 @@ void buildGbufferPyramidCpu(const GbufferView& gbuf, PyramidCpu& dst) {
                 const size_t iU = static_cast<size_t>(ym) * w + x;
                 const size_t iD = static_cast<size_t>(yp) * w + x;
 
-                const float dC = gbuf.depth[iC] * gbuf.depthToMeters;
-                const float dL = gbuf.depth[iL] * gbuf.depthToMeters;
-                const float dR = gbuf.depth[iR] * gbuf.depthToMeters;
-                const float dU = gbuf.depth[iU] * gbuf.depthToMeters;
-                const float dD = gbuf.depth[iD] * gbuf.depthToMeters;
+                const float dC = detail::depthMeters(gbuf.depth[iC], gbuf.depthToMeters);
+                const float dL = detail::depthMeters(gbuf.depth[iL], gbuf.depthToMeters);
+                const float dR = detail::depthMeters(gbuf.depth[iR], gbuf.depthToMeters);
+                const float dU = detail::depthMeters(gbuf.depth[iU], gbuf.depthToMeters);
+                const float dD = detail::depthMeters(gbuf.depth[iD], gbuf.depthToMeters);
 
                 const float avgD = 0.25f * (dL + dR + dU + dD);
                 const float minD = std::min(std::min(dL, dR), std::min(dU, dD));
@@ -157,18 +158,18 @@ void buildGbufferPyramidCpu(const GbufferView& gbuf, PyramidCpu& dst) {
                 const float depthGrad0 = std::tanh((maxD - minD) / denomD);
                 const float cavity0 = std::clamp(((dC - avgD) / denomD) * 4.0f, -1.0f, 1.0f);
 
-                const Float4& nC = gbuf.normalMetallic[iC];
-                const Float4& nL = gbuf.normalMetallic[iL];
-                const Float4& nR = gbuf.normalMetallic[iR];
-                const Float4& nU = gbuf.normalMetallic[iU];
-                const Float4& nD = gbuf.normalMetallic[iD];
+                const Float4 nC = detail::sanitizeNormalMetallic(gbuf.normalMetallic[iC]);
+                const Float4 nL = detail::sanitizeNormalMetallic(gbuf.normalMetallic[iL]);
+                const Float4 nR = detail::sanitizeNormalMetallic(gbuf.normalMetallic[iR]);
+                const Float4 nU = detail::sanitizeNormalMetallic(gbuf.normalMetallic[iU]);
+                const Float4 nD = detail::sanitizeNormalMetallic(gbuf.normalMetallic[iD]);
                 const float ax = 0.2f * (nC.x + nL.x + nR.x + nU.x + nD.x);
                 const float ay = 0.2f * (nC.y + nL.y + nR.y + nU.y + nD.y);
                 const float az = 0.2f * (nC.z + nL.z + nR.z + nU.z + nD.z);
                 const float nLen = std::sqrt(ax * ax + ay * ay + az * az);
                 const float normalVar0 = std::clamp(1.0f - nLen, 0.0f, 1.0f);
 
-                const Float4& col = gbuf.baseColorHDR[iC];
+                const Float4 col = detail::exposed(gbuf.baseColorHDR[iC], gbuf.exposureScale);
                 const float localLuma0 = hdrLogCompress(rgbLuma(col.x, col.y, col.z));
 
                 dst.level0[iC] = {depthGrad0, normalVar0, cavity0, localLuma0};
@@ -199,7 +200,7 @@ void buildGbufferPyramidCpu(const GbufferView& gbuf, PyramidCpu& dst) {
 
                 for (int k = 0; k < 4; ++k) {
                     const size_t p = idx[k];
-                    const Float4& c = gbuf.baseColorHDR[p];
+                    const Float4 c = detail::exposed(gbuf.baseColorHDR[p], gbuf.exposureScale);
                     const float cr = std::clamp(c.x, 0.0f, 64.0f);
                     const float cg = std::clamp(c.y, 0.0f, 64.0f);
                     const float cb = std::clamp(c.z, 0.0f, 64.0f);
@@ -207,7 +208,7 @@ void buildGbufferPyramidCpu(const GbufferView& gbuf, PyramidCpu& dst) {
                     sumG += cg;
                     sumB += cb;
 
-                    const float d = gbuf.depth[p] * gbuf.depthToMeters;
+                    const float d = detail::depthMeters(gbuf.depth[p], gbuf.depthToMeters);
                     sumD += d;
                     minD = std::min(minD, d);
                     maxD = std::max(maxD, d);
@@ -219,7 +220,7 @@ void buildGbufferPyramidCpu(const GbufferView& gbuf, PyramidCpu& dst) {
                         sssW += 1.0f;
                     }
 
-                    const Float4& n = gbuf.normalMetallic[p];
+                    const Float4 n = detail::sanitizeNormalMetallic(gbuf.normalMetallic[p]);
                     sumNx += n.x;
                     sumNy += n.y;
                     sumNz += n.z;
@@ -252,10 +253,10 @@ void extractPixelFeaturesCpu(
     uint32_t y,
     float outFeatures[kFeatureDim]) noexcept {
     const size_t idx = static_cast<size_t>(y) * gbuf.width + x;
-    const Float4& col = gbuf.baseColorHDR[idx];
-    const Float4& albR = gbuf.albedoRoughness[idx];
-    const Float4& normM = gbuf.normalMetallic[idx];
-    const float d = gbuf.depth[idx] * gbuf.depthToMeters;
+    const Float4 col = detail::exposed(gbuf.baseColorHDR[idx], gbuf.exposureScale);
+    const Float4 albR = detail::sanitizeAlbedoRoughness(gbuf.albedoRoughness[idx]);
+    const Float4 normM = detail::sanitizeNormalMetallic(gbuf.normalMetallic[idx]);
+    const float d = detail::depthMeters(gbuf.depth[idx], gbuf.depthToMeters);
     const uint32_t matId = gbuf.materialClassId[idx];
     const bool isSss = isSssMaterial(matId);
 

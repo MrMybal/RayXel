@@ -3146,7 +3146,20 @@ Result<u64> VulkanDevice::ensureAsScratchLocked(u64 sizeBytes) {
     return alignUp(addr, asScratchAlignment_);
 }
 
-Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& desc) {
+static void asBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src, VkAccessFlags2 writes,
+                      VkPipelineStageFlags2 dst, VkAccessFlags2 reads) {
+    VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = src;
+    barrier.srcAccessMask = writes;
+    barrier.dstStageMask = dst;
+    barrier.dstAccessMask = reads;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& desc, BlasBuildStats* stats) {
     RAYXEL_TRACE_SCOPE("RayXel.VulkanDevice.createBlas");
     if (!capabilities_.hasRayQuery || vkCreateAccelerationStructureKHR == nullptr) {
         return Result<AccelerationStructureHandle>::error(
@@ -3452,6 +3465,24 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
         flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     }
 
+    VkQueryPool sizes = VK_NULL_HANDLE;
+    if (desc.compact && !desc.allowUpdate && micromapBuilds.empty()) {
+        VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        query.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        query.queryCount = 1u;
+        if (vkCreateQueryPool(device_, &query, allocationCallbacks(), &sizes) == VK_SUCCESS) {
+            flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+        } else {
+            sizes = VK_NULL_HANDLE;
+        }
+    }
+    ScopeExit releaseQuery([&]() {
+        if (!sizes) return;
+        auto destroy = [this, sizes]() { vkDestroyQueryPool(device_, sizes, allocationCallbacks()); };
+        if (buildMayBeRunning) retireNative(destroy);
+        else destroy();
+    });
+
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -3528,12 +3559,73 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
         const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
         vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
 
+        if (sizes) {
+            auto cmd = vkCmd->vkCommandBuffer();
+            asBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            vkCmdResetQueryPool(cmd, sizes, 0, 1);
+            vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, 1, &vkAs,
+                VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, sizes, 0);
+        }
+
         Status st = submitAndWait(cmdRes.takeValue());
         if (!st.isOk()) {
             buildMayBeRunning = true;
             return st;
         }
     }
+
+    // Compact before publishing the address to any TLAS. Keep the original
+    // structure if there is little to gain or no space for a temporary copy.
+    const u64 buildBytes = storageDesc.size;
+    u64 compactBytes = 0;
+    if (sizes && vkGetQueryPoolResults(device_, sizes, 0, 1, sizeof(compactBytes), &compactBytes,
+                 sizeof(compactBytes), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+        compactBytes > 0 && compactBytes < buildBytes - buildBytes / 20) {
+        BufferDesc compactDesc = storageDesc;
+        compactDesc.size = alignUp(compactBytes, 256ull);
+        auto dst = createBuffer(compactDesc);
+        if (dst) {
+            BufferHandle copyStorage = dst.value();
+            VkAccelerationStructureKHR copyAs = VK_NULL_HANDLE;
+            ScopeExit releaseCopy([&]() {
+                if (copyAs) {
+                    auto destroy = [this, copyAs]() {
+                        vkDestroyAccelerationStructureKHR(device_, copyAs, allocationCallbacks());
+                    };
+                    if (buildMayBeRunning) retireNative(destroy);
+                    else destroy();
+                }
+                releaseBuffer(copyStorage);
+            });
+            createInfo.buffer = getBuffer(copyStorage)->buffer;
+            createInfo.size = compactBytes;
+            if (vkCreateAccelerationStructureKHR(device_, &createInfo, allocationCallbacks(), &copyAs) == VK_SUCCESS) {
+                auto list = beginCommandList(QueueType::Graphics);
+                if (!list) return list.status();
+                auto cmd = static_cast<VulkanCommandList*>(list.value().get())->vkCommandBuffer();
+                VkCopyAccelerationStructureInfoKHR copy{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+                copy.src = vkAs;
+                copy.dst = copyAs;
+                copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+                vkCmdCopyAccelerationStructureKHR(cmd, &copy);
+                if (Status st = submitAndWait(list.takeValue()); !st) {
+                    buildMayBeRunning = true;
+                    return st;
+                }
+                std::swap(copyAs, vkAs);
+                std::swap(copyStorage, storageBuf);
+                storageDesc.size = compactDesc.size;
+                setVkObjectName(device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
+                                reinterpret_cast<u64>(vkAs), desc.debugName);
+            } else {
+                copyAs = VK_NULL_HANDLE;
+            }
+        }
+    }
+    if (stats) *stats = {buildBytes, storageDesc.size};
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
@@ -4012,10 +4104,38 @@ Status VulkanDevice::refitBlas(AccelerationStructureHandle blas, const BlasDesc&
 }
 
 Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& desc) {
-    RAYXEL_TRACE_SCOPE("RayXel.VulkanDevice.createTlas");
+    return buildTlas(desc, {});
+}
+
+Status VulkanDevice::refitTlas(AccelerationStructureHandle tlas, const TlasDesc& desc) {
+    if (!tlas.valid()) return Status::error(StatusCode::InvalidArgument, "Invalid TLAS for refit");
+    auto result = buildTlas(desc, tlas);
+    return result ? Status::ok() : result.status();
+}
+
+Result<AccelerationStructureHandle> VulkanDevice::buildTlas(const TlasDesc& desc,
+                                                           AccelerationStructureHandle previous) {
+    RAYXEL_TRACE_SCOPE("RayXel.VulkanDevice.buildTlas");
     if (!capabilities_.hasRayQuery || vkCreateAccelerationStructureKHR == nullptr) {
         return Result<AccelerationStructureHandle>::error(StatusCode::UnsupportedFeature,
                                                           "RT TLAS not supported on this GPU");
+    }
+
+    DeviceLostNotifyScope lostScope(*this);
+    // Keep the mapped input protected through the wait, including simultaneous refits.
+    std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
+    BufferHandle instBuf{};
+    VkAccelerationStructureKHR vkAs = VK_NULL_HANDLE;
+    if (previous.valid()) {
+        ResourceReadLock lock(resourceMutex_);
+        const auto* as = accelStructs_.get(previous);
+        // All instances are active (zero BLAS addresses are rejected below).
+        if (!as || !as->isTlas || !as->allowUpdate || !desc.allowUpdate ||
+            as->instanceCount != desc.instances.size()) {
+            return Status::error(StatusCode::InvalidArgument, "Incompatible TLAS refit");
+        }
+        vkAs = as->handle;
+        instBuf = as->tlasUpdateInput;
     }
 
     std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
@@ -4032,29 +4152,31 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         vi.mask = inst.mask;
         vi.instanceShaderBindingTableRecordOffset = 0u;
         vi.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                   (inst.forceOpaque ? static_cast<VkGeometryInstanceFlagsKHR>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR)
-                                      : 0u);
+                   (inst.forceNoOpaque ? static_cast<VkGeometryInstanceFlagsKHR>(VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR)
+                    : inst.forceOpaque ? static_cast<VkGeometryInstanceFlagsKHR>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR)
+                                       : 0u);
         vi.accelerationStructureReference = blasAddr;
         vkInstances.push_back(vi);
     }
 
-    DeviceLostNotifyScope lostScope(*this);
-
     const u32 instCount = static_cast<u32>(desc.instances.size());
-    BufferDesc instBufDesc{};
-    instBufDesc.size = alignUp(
-        std::max<u64>(64ull, vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR)) + 16ull,
-        16ull);
-    instBufDesc.usage = BufferUsage::AccelerationStructureBuildInput |
-                        BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst;
-    instBufDesc.memory = MemoryUsage::CpuToGpu;
-    instBufDesc.registerBindless = false;
-    instBufDesc.debugName = "RayXel.TlasInstances";
-    auto instBufRes = createBuffer(instBufDesc);
-    if (!instBufRes) {
-        return instBufRes.status();
+    bool keepInput = previous.valid();
+    if (!keepInput) {
+        BufferDesc instBufDesc{};
+        instBufDesc.size = alignUp(
+            std::max<u64>(64ull, vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR)) + 16ull,
+            16ull);
+        instBufDesc.usage = BufferUsage::AccelerationStructureBuildInput |
+                            BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst;
+        instBufDesc.memory = MemoryUsage::CpuToGpu;
+        instBufDesc.registerBindless = false;
+        instBufDesc.debugName = "RayXel.TlasInstances";
+        auto instBufRes = createBuffer(instBufDesc);
+        if (!instBufRes) {
+            return instBufRes.status();
+        }
+        instBuf = instBufRes.value();
     }
-    const BufferHandle instBuf = instBufRes.value();
     // The build was submitted and its wait failed: see createBlas().
     bool buildMayBeRunning = false;
     auto releaseBuffer = [&](BufferHandle b) {
@@ -4064,7 +4186,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
             destroyBuffer(b);
         }
     };
-    ScopeExit destroyInstances([&]() { releaseBuffer(instBuf); });
+    ScopeExit destroyInstances([&]() { if (!keepInput) releaseBuffer(instBuf); });
     if (!vkInstances.empty()) {
         Status upSt = uploadBuffer(instBuf, vkInstances.data(),
                                    vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
@@ -4088,7 +4210,9 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
                       (desc.allowUpdate ? static_cast<VkBuildAccelerationStructureFlagsKHR>(
                                              VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
                                        : 0u);
-    buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.mode = previous.valid() ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                                      : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.srcAccelerationStructure = vkAs;
     buildInfo.geometryCount = 1u;
     buildInfo.pGeometries = &geom;
 
@@ -4097,22 +4221,10 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     vkGetAccelerationStructureBuildSizesKHR(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                                             &buildInfo, &instCount, &sizeInfo);
 
-    BufferDesc storageDesc{};
-    storageDesc.size = alignUp(std::max<u64>(256ull, sizeInfo.accelerationStructureSize), 256ull);
-    storageDesc.usage =
-        BufferUsage::AccelerationStructureStorage | BufferUsage::ShaderDeviceAddress;
-    storageDesc.memory = MemoryUsage::GpuOnly;
-    storageDesc.registerBindless = false;
-    storageDesc.debugName = desc.debugName + ".Storage";
-    auto storageRes = createBuffer(storageDesc);
-    if (!storageRes) {
-        return storageRes.status();
-    }
-    const BufferHandle storageBuf = storageRes.value();
-    VkAccelerationStructureKHR vkAs = VK_NULL_HANDLE;
+    BufferHandle storageBuf{};
     bool succeeded = false;
     ScopeExit cleanupOnFailure([&]() {
-        if (succeeded) {
+        if (succeeded || previous.valid()) {
             return;
         }
         if (vkAs != VK_NULL_HANDLE) {
@@ -4124,36 +4236,49 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
                 vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
             }
         }
-        releaseBuffer(storageBuf);
+        if (storageBuf.valid()) releaseBuffer(storageBuf);
     });
 
-    const VulkanBuffer* storageVk = getBuffer(storageBuf);
-    if (storageVk == nullptr) {
-        return Status::error(StatusCode::InternalError, "TLAS storage buffer lost");
-    }
-    VkAccelerationStructureCreateInfoKHR createInfo{
-        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-    createInfo.buffer = storageVk->buffer;
-    createInfo.offset = 0ull;
-    createInfo.size = sizeInfo.accelerationStructureSize;
-    createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    if (!previous.valid()) {
+        BufferDesc storageDesc{};
+        storageDesc.size = alignUp(std::max<u64>(256ull, sizeInfo.accelerationStructureSize), 256ull);
+        storageDesc.usage =
+            BufferUsage::AccelerationStructureStorage | BufferUsage::ShaderDeviceAddress;
+        storageDesc.memory = MemoryUsage::GpuOnly;
+        storageDesc.registerBindless = false;
+        storageDesc.debugName = desc.debugName + ".Storage";
+        auto storageRes = createBuffer(storageDesc);
+        if (!storageRes) {
+            return storageRes.status();
+        }
+        storageBuf = storageRes.value();
+        const VulkanBuffer* storageVk = getBuffer(storageBuf);
+        if (storageVk == nullptr) {
+            return Status::error(StatusCode::InternalError, "TLAS storage buffer lost");
+        }
+        VkAccelerationStructureCreateInfoKHR createInfo{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        createInfo.buffer = storageVk->buffer;
+        createInfo.offset = 0ull;
+        createInfo.size = sizeInfo.accelerationStructureSize;
+        createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 
-    const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, allocationCallbacks(), &vkAs);
-    if (res != VK_SUCCESS) {
-        vkAs = VK_NULL_HANDLE;
-        return vkErrorStatus(StatusCode::AllocationFailed, res,
-                             "vkCreateAccelerationStructureKHR(TLAS)");
+        const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, allocationCallbacks(), &vkAs);
+        if (res != VK_SUCCESS) {
+            vkAs = VK_NULL_HANDLE;
+            return vkErrorStatus(StatusCode::AllocationFailed, res,
+                                 "vkCreateAccelerationStructureKHR(TLAS)");
+        }
+        setVkObjectName(device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
+                        reinterpret_cast<u64>(vkAs), desc.debugName);
     }
-    setVkObjectName(device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
-                    reinterpret_cast<u64>(vkAs), desc.debugName);
 
     VkAccelerationStructureBuildRangeInfoKHR range{};
     range.primitiveCount = instCount;
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
 
     {
-        std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
-        auto scratchRes = ensureAsScratchLocked(sizeInfo.buildScratchSize);
+        auto scratchRes = ensureAsScratchLocked(previous.valid() ? sizeInfo.updateScratchSize : sizeInfo.buildScratchSize);
         if (!scratchRes) {
             return scratchRes.status();
         }
@@ -4165,13 +4290,22 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
             return cmdRes.status();
         }
         auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
-        vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
+        auto cmd = vkCmd->vkCommandBuffer();
+        asBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+        vkCmdBuildAccelerationStructuresKHR(cmd, 1u, &buildInfo, &pRange);
+        asBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
         Status st = submitAndWait(cmdRes.takeValue());
         if (!st.isOk()) {
             buildMayBeRunning = true;
             return st;
         }
     }
+
+    if (previous.valid()) return previous;
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
@@ -4188,6 +4322,11 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         return Result<AccelerationStructureHandle>::error(
             StatusCode::OutOfBounds, "createTlas: bindless acceleration structure heap full");
     }
+    if (desc.allowUpdate) {
+        keepInput = true;
+        out.tlasUpdateInput = instBuf;
+    }
+    out.instanceCount = instCount;
     out.isTlas = true;
     out.allowUpdate = desc.allowUpdate;
     out.buildFlags = buildInfo.flags;
@@ -4229,6 +4368,10 @@ void VulkanDevice::destroyAccelerationStructureNative(VulkanAccelerationStructur
     if (as.micromapStorageBuffer.valid()) {
         destroyBuffer(as.micromapStorageBuffer);
         as.micromapStorageBuffer = {};
+    }
+    if (as.tlasUpdateInput.valid()) {
+        destroyBuffer(as.tlasUpdateInput);
+        as.tlasUpdateInput = {};
     }
     if (as.clasClustersStorageBuffer.valid()) {
         destroyBuffer(as.clasClustersStorageBuffer);
@@ -4760,16 +4903,32 @@ Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return Status::error(StatusCode::IoError,
-                             "Failed to open pipeline cache file for writing: " + p.string());
+    // Several processes share this file (editor views, a sandbox next to a test): write it apart and
+    // swap it in, so that no reader ever finds half a cache.
+    std::filesystem::path partial = p;
+    partial += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp";
+    {
+        std::ofstream ofs(partial, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return Status::error(StatusCode::IoError,
+                                 "Failed to open pipeline cache file for writing: " + pathText(partial));
+        }
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        ofs.close();
+        std::error_code ec;
+        if (!ofs) {
+            std::filesystem::remove(partial, ec);
+            return Status::error(StatusCode::IoError,
+                                 "Failed to write pipeline cache file: " + pathText(partial));
+        }
     }
-    ofs.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
-    if (!ofs.good()) {
-        return Status::error(StatusCode::IoError,
-                             "Failed to write pipeline cache file: " + p.string());
+    std::error_code ec;
+    std::filesystem::rename(partial, p, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(partial, ignored);
+        return Status::error(StatusCode::IoError, "Failed to replace pipeline cache file: " + pathText(p));
     }
     return Status::ok();
 }

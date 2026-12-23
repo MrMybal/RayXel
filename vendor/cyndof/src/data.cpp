@@ -1,5 +1,5 @@
 #include <cyndof/train/data.hpp>
-#include <fstream>
+#include "files.hpp"
 #include <bit>
 namespace cyndof {
 namespace {
@@ -93,23 +93,22 @@ void writeCapture(const std::filesystem::path &path, const Capture &a) {
         (!a.sharp.empty() && a.sharp.size() != n) || (!a.target.empty() && a.target.size() != n) ||
         (!a.guide.empty() && a.guide.size() != n))
         throw std::invalid_argument("capture size");
-    std::ofstream out(path, std::ios::binary);
-    auto put = [&](auto &v) {
-        if (v.size())
-            out.write((const char *)v.data(), v.size() * sizeof(v[0]));
-    };
-    out.write((char *)&h, sizeof h);
-    put(a.raw);
-    put(a.samples);
-    put(a.sharp);
-    put(a.target);
-    for (auto g : a.guide) {
-        const float row[] = {g.z,        g.motion.x, g.motion.y, std::bit_cast<float>(g.id),
-                             g.normal.r, g.normal.g, g.normal.b, float(g.reliable)};
-        out.write((const char *)row, 32);
-    }
-    if (!out.flush())
-        throw std::runtime_error("capture write");
+    detail::replaceFile(path, "capture", [&](std::ofstream &out) {
+        auto put = [&](auto &v) {
+            if (v.size())
+                out.write((const char *)v.data(), v.size() * sizeof(v[0]));
+        };
+        out.write((char *)&h, sizeof h);
+        put(a.raw);
+        put(a.samples);
+        put(a.sharp);
+        put(a.target);
+        for (auto g : a.guide) {
+            const float row[] = {g.z,        g.motion.x, g.motion.y, std::bit_cast<float>(g.id),
+                                 g.normal.r, g.normal.g, g.normal.b, float(g.reliable)};
+            out.write((const char *)row, 32);
+        }
+    });
 }
 Capture readCapture(const std::filesystem::path &path) {
     std::ifstream in(path, std::ios::binary);

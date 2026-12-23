@@ -144,7 +144,7 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
                 for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = cynnlSanitizeInput(gInputs[inBase + d]);
+                float x = cynnlTriangleWaveInput(gInputs[inBase + d]);
                 float scale = 1.0;
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
@@ -180,6 +180,9 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
                 float len = sqrt(x * x + y * y + z * z);
                 float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
                 x *= invLen; y *= invLen; z *= invLen;
+            } else {
+                float3 v = cynnlSphericalHarmonicsInput(float3(x, y, z));
+                x = v.x; y = v.y; z = v.z;
             }
             uint L = sl.numLevelsOrFreqs;
             writeSharedEnc(rowBase, outBase + 0u, 0.28209479177387814);
@@ -208,8 +211,8 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_GRID_2D: {
-            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
-            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float u = cynnlGridCoord(gInputs[inBase + 0u], sl.gridFlags);
+            float v = cynnlGridCoord(gInputs[inBase + 1u], sl.gridFlags);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -222,6 +225,8 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
                 uint iy = min(uint(floor(py)), N - 1u);
                 float fx = px - float(ix);
                 float fy = py - float(iy);
+                uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+                uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
                 float w00 = (1.0 - fx) * (1.0 - fy);
                 float w10 = fx * (1.0 - fy);
@@ -230,18 +235,20 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
 
                 uint base = pc.netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
                 uint i00 = base + (iy * gStride + ix) * F;
-                uint i10 = base + (iy * gStride + (ix + 1u)) * F;
-                uint i01 = base + ((iy + 1u) * gStride + ix) * F;
-                uint i11 = base + ((iy + 1u) * gStride + (ix + 1u)) * F;
+                uint i10 = base + (iy * gStride + ix1) * F;
+                uint i01 = base + (iy1 * gStride + ix) * F;
+                uint i11 = base + (iy1 * gStride + ix1) * F;
 
-                if (F == 2u) {
+                // Pairs need an even index: a grid with F = 1 can end on an odd one.
+                bool pairs = ((F | base) & 1u) == 0u;
+                if (F == 2u && pairs) {
                     float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00) +
                                  w10 * cynnlLoadHalf2At(gEncParamsFp16, i10) +
                                  w01 * cynnlLoadHalf2At(gEncParamsFp16, i01) +
                                  w11 * cynnlLoadHalf2At(gEncParamsFp16, i11);
                     writeSharedEnc(rowBase, outBase + l * 2u + 0u, val.x);
                     writeSharedEnc(rowBase, outBase + l * 2u + 1u, val.y);
-                } else if ((F & 1u) == 0u) {
+                } else if (pairs) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00 + f) +
                                      w10 * cynnlLoadHalf2At(gEncParamsFp16, i10 + f) +
@@ -317,7 +324,9 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
                 float w001 = wx0 * wy0 * wz1, w101 = wx1 * wy0 * wz1;
                 float w011 = wx0 * wy1 * wz1, w111 = wx1 * wy1 * wz1;
 
-                if (F == 2u) {
+                // Pairs need an even index: a grid with F = 1 can end on an odd one.
+                bool pairs = ((F | base) & 1u) == 0u;
+                if (F == 2u && pairs) {
                     float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000) +
                                  w100 * cynnlLoadHalf2At(gEncParamsFp16, c100) +
                                  w010 * cynnlLoadHalf2At(gEncParamsFp16, c010) +
@@ -328,7 +337,7 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
                                  w111 * cynnlLoadHalf2At(gEncParamsFp16, c111);
                     writeSharedEnc(rowBase, outBase + l * 2u + 0u, val.x);
                     writeSharedEnc(rowBase, outBase + l * 2u + 1u, val.y);
-                } else if ((F & 1u) == 0u) {
+                } else if (pairs) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000 + f) +
                                      w100 * cynnlLoadHalf2At(gEncParamsFp16, c100 + f) +

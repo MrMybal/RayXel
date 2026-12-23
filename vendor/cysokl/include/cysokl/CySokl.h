@@ -50,6 +50,7 @@
 #include "cysokl/thread/SpinLock.h"
 #include "cysokl/thread/Mutex.h"
 #include "cysokl/thread/Thread.h"
+#include "cysokl/thread/AddressWait.h"
 
 #include "cysokl/time/Clock.h"
 

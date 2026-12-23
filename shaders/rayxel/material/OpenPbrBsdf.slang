@@ -376,6 +376,12 @@ public struct OpenPbrSlab : ISlab {
     float transmissionW() {
         return clamp(mat.diffuseAndSubsurface.y, 0.0, 1.0);
     }
+    // Coverage-only surfaces tint their diffuse contribution. Light that
+    // passes through continues unbent, without a second blend on exit.
+    bool straightTransmission() { return (mat.surfaceFlags & 8u) != 0u; }
+    float transmissionForSide(bool frontFace) {
+        return (!frontFace && (mat.surfaceFlags & 16u) != 0u) ? 1.0 : transmissionW();
+    }
     float coatW() {
         return clamp(mat.thinFilmParams.z, 0.0, 1.0);
     }
@@ -404,6 +410,14 @@ public struct OpenPbrSlab : ISlab {
             return 1.0;
         }
         return 1.0 - fw * min(fuzzDirectionalAlbedo(muV, fuzzRough()), 1.0);
+    }
+
+    // Share of the light arriving along the view direction that enters the diffuse base.
+    public float3 baseEntry(float NdotV) {
+        float mu = clamp(NdotV, 1e-4, 1.0);
+        float rough = clamp(mat.baseParams.y, 0.04, 1.0);
+        return coatTint() * ((1.0 - coatAlbedo(mu)) * fuzzTransmittance(mu) * (1.0 - dielectricSpecAlbedo(mu, rough)) *
+                             (1.0 - metallicW()) * (1.0 - transmissionW()));
     }
 
     // Total directional albedo of the dielectric specular lobe (single + multiple scattering)
@@ -472,7 +486,7 @@ public struct OpenPbrSlab : ISlab {
         getAnisoAlpha(ax, ay, rough);
         float mu = clamp(NdotV, 1e-4, 1.0);
         float m = metallicW();
-        float transW = transmissionW();
+        float transW = transmissionForSide(frontFace);
         float E_spec = dielectricSpecAlbedo(mu, rough);
         if (!frontFace) {
             E_spec = clamp(max(E_spec, fresnelDielectricSided(mu, iorV(), false) * specWeight()), 0.0, 0.999);
@@ -487,7 +501,7 @@ public struct OpenPbrSlab : ISlab {
         float wCoat = E_coat;
 
         // Keep every ACTIVE lobe sampleable (finite variance) with a small floor.
-        wSpec = max(wSpec, 0.02);
+        wSpec = straightTransmission() ? 0.0 : max(wSpec, 0.02);
         wTrans = ((1.0 - m) * transW > 1e-4) ? max(wTrans, 0.02) : 0.0;
         wDiff = (diffShare > 1e-4 || fuzzW() > 1e-4) ? max(wDiff, 0.02) : 0.0;
         wCoat = (coatW() > 1e-4) ? max(wCoat, 0.02) : 0.0;
@@ -498,7 +512,7 @@ public struct OpenPbrSlab : ISlab {
         p.trans = wTrans / total;
         p.diff = wDiff / total;
         p.coat = wCoat / total;
-        p.transDelta = (rough < kDeltaTransmissionRoughness);
+        p.transDelta = straightTransmission() || (rough < kDeltaTransmissionRoughness);
         return p;
     }
 
@@ -574,7 +588,7 @@ public struct OpenPbrSlab : ISlab {
         float metallic = metallicW();
         float ior = iorV();
         float specW = specWeight();
-        float transW = transmissionW();
+        float transW = transmissionForSide(frontFace);
         OpenPbrLobeProbabilities lp = computeLobeProbabilities(V.z, frontFace);
 
         if (L.z < 0.0) {
@@ -714,8 +728,9 @@ public struct OpenPbrSlab : ISlab {
     // probabilities; the returned weight is f * |cos| / pdf_mixture for every non-delta lobe
     // (so sample() is exactly consistent with eval()), and throughput / p_trans for the Dirac
     // refraction of a smooth dielectric (isDelta = true).
-    public BsdfSample sampleWithSide(float3 woWorld, float3 N, float3 T, float3 B, float2 u,
-                                     float uLobe, bool frontFace) {
+    public BsdfSample sampleWithSplit(float3 woWorld, float3 N, float3 T, float3 B, float2 u,
+                                     float uLobe, bool frontFace, out float3 diffuseFraction) {
+        diffuseFraction = float3(0.0);
         BsdfSample s = makeInvalidBsdfSample(N);
 
         float3 V = float3(dot(woWorld, T), dot(woWorld, B), dot(woWorld, N));
@@ -744,6 +759,14 @@ public struct OpenPbrSlab : ISlab {
             L = sampleCosineHemisphere(u, dummyPdf);
         } else {
             // Transmission lobe
+            if (straightTransmission()) {
+                s.wi = -woWorld;
+                s.isTransmission = true;
+                s.isDelta = true;
+                s.pdf = lp.trans;
+                s.weight = float3(transmissionForSide(frontFace) / max(lp.trans, 1e-6));
+                return s;
+            }
             float etaRefract = frontFace ? (1.0 / ior) : ior; // eta_V / eta_L
             if (lp.transDelta) {
                 float3 Lt = refract(-V, float3(0.0, 0.0, 1.0), etaRefract);
@@ -780,9 +803,16 @@ public struct OpenPbrSlab : ISlab {
         s.wi = normalize(T * L.x + B * L.y + N * L.z);
         s.isTransmission = (L.z < 0.0);
         BsdfEval e = evalWithSide(woWorld, s.wi, N, T, B, frontFace);
+        diffuseFraction = saturate(e.fDiffuse / max(e.f, float3(1e-8)));
         s.pdf = e.pdf;
         s.weight = (e.pdf > 1e-7) ? (e.f * abs(L.z) / e.pdf) : float3(0.0);
         return s;
+    }
+
+    public BsdfSample sampleWithSide(float3 woWorld, float3 N, float3 T, float3 B, float2 u,
+                                     float uLobe, bool frontFace) {
+        float3 unused;
+        return sampleWithSplit(woWorld, N, T, B, u, uLobe, frontFace, unused);
     }
 
     public BsdfSample sample(float3 woWorld, float3 N, float3 T, float3 B, float2 u, float uLobe) {

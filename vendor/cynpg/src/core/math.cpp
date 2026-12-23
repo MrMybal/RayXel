@@ -242,11 +242,14 @@ double computeKlOutputGradient(std::span<const float> pred, uint32_t count, Vec3
             j < 5 * count ? float(std::clamp(kl.gradient[j], -double(clip), double(clip))) : 0.f;
     return kl.loss;
 }
-double trainingWeight(Vec3 li, float pdf, float maxWeight, float eps) {
+double importanceWeight(Vec3 li, float pdf, float eps) {
     if (!finite(li) || !std::isfinite(pdf) || pdf <= 0)
         return 0;
-    return std::clamp(double(std::max(0.f, luminance(li))) / std::max(double(pdf), double(eps)),
-                      0.0, double(maxWeight));
+    return std::min(double(std::max(0.f, luminance(li))) / std::max(double(pdf), double(eps)),
+                    1e30);
+}
+double trainingWeight(Vec3 li, float pdf, float maxWeight, float eps, double mean) {
+    return mean > 0 ? std::min(importanceWeight(li, pdf, eps) / mean, double(maxWeight)) : 0;
 }
 GradientCheck checkKlGradient(std::span<const float> raw, uint32_t count, Vec3 dir, double weight,
                               double step, double tolerance) {

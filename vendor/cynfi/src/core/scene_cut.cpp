@@ -10,11 +10,17 @@ namespace cynfi {
 
 namespace {
 
+// Same as limitLuma in luma_pyramid.slang.
+inline float limitLuma(float v, float maxLuma) noexcept {
+    return std::isfinite(v) ? std::clamp(v, 0.0f, maxLuma) : 0.0f;
+}
+
 inline float sampleLumaBilinear(std::span<const float> img,
                                 uint32_t w,
                                 uint32_t h,
                                 float fx,
-                                float fy) noexcept {
+                                float fy,
+                                float maxLuma) noexcept {
     const float cx = std::clamp(fx, 0.0f, static_cast<float>(w - 1u));
     const float cy = std::clamp(fy, 0.0f, static_cast<float>(h - 1u));
     const uint32_t x0 = static_cast<uint32_t>(std::floor(cx));
@@ -24,10 +30,10 @@ inline float sampleLumaBilinear(std::span<const float> img,
     const float wx = cx - static_cast<float>(x0);
     const float wy = cy - static_cast<float>(y0);
 
-    const float v00 = img[static_cast<size_t>(y0) * w + x0];
-    const float v10 = img[static_cast<size_t>(y0) * w + x1];
-    const float v01 = img[static_cast<size_t>(y1) * w + x0];
-    const float v11 = img[static_cast<size_t>(y1) * w + x1];
+    const float v00 = limitLuma(img[static_cast<size_t>(y0) * w + x0], maxLuma);
+    const float v10 = limitLuma(img[static_cast<size_t>(y0) * w + x1], maxLuma);
+    const float v01 = limitLuma(img[static_cast<size_t>(y1) * w + x0], maxLuma);
+    const float v11 = limitLuma(img[static_cast<size_t>(y1) * w + x1], maxLuma);
 
     return (1.0f - wy) * ((1.0f - wx) * v00 + wx * v10) +
            wy          * ((1.0f - wx) * v01 + wx * v11);
@@ -108,6 +114,22 @@ void buildLumaPyramidCpu(std::span<const Float4> rgba,
     }
 }
 
+float computeExposureScale(const LumaPyramid& pyr0, const LumaPyramid& pyr1) {
+    double sumW = 0.0;
+    double sumWLog = 0.0;
+    for (const auto* luma : {&pyr0.luma16, &pyr1.luma16}) {
+        for (float v : *luma) {
+            const float y = std::isfinite(v) ? std::clamp(v, 0.0f, kMaxFeatureColor) : 0.0f;
+            const float w = std::sqrt(std::sqrt(y));
+            sumW += static_cast<double>(w);
+            sumWLog += static_cast<double>(w * std::log(std::max(y, 1.0e-20f)));
+        }
+    }
+    if (!(sumW > 0.0)) return 1.0f; // black pair
+    const float scale = kExposureRefLuma * static_cast<float>(std::exp(-sumWLog / sumW));
+    return std::clamp(scale, 1.0f / kMaxExposureScale, kMaxExposureScale);
+}
+
 SceneCutStats detectSceneCutCpu(const LumaPyramid& pyr0,
                                 const LumaPyramid& pyr1,
                                 std::span<const Float2> mv0To1,
@@ -125,6 +147,12 @@ SceneCutStats detectSceneCutCpu(const LumaPyramid& pyr0,
     const bool hasMv01 = (mv0To1.size() >= fullN);
     const bool hasMv10 = (mv1To0.size() >= fullN);
 
+    // Linear luma has no upper bound: averaged as it is, one cell holding the sun outweighs the rest
+    // of the frame. Every cell is limited, before the bilinear lookup too.
+    st.exposureScale = computeExposureScale(pyr0, pyr1);
+    const float e = st.exposureScale;
+    const float maxLuma = kSceneCutMaxLuma / e;
+
     double sumY0 = 0.0;
     double sumY1 = 0.0;
     double sumRawSad = 0.0;
@@ -135,8 +163,8 @@ SceneCutStats detectSceneCutCpu(const LumaPyramid& pyr0,
     for (uint32_t y = 0; y < h16; ++y) {
         for (uint32_t x = 0; x < w16; ++x) {
             const size_t idx16 = static_cast<size_t>(y) * w16 + x;
-            const float y0 = pyr0.luma16[idx16];
-            const float y1 = pyr1.luma16[idx16];
+            const float y0 = limitLuma(pyr0.luma16[idx16], maxLuma);
+            const float y1 = limitLuma(pyr1.luma16[idx16], maxLuma);
             sumY0 += y0;
             sumY1 += y1;
             sumRawSad += std::fabs(y0 - y1);
@@ -158,7 +186,7 @@ SceneCutStats detectSceneCutCpu(const LumaPyramid& pyr0,
 
             const float wx = static_cast<float>(x) + mv.x * (1.0f / 16.0f);
             const float wy = static_cast<float>(y) + mv.y * (1.0f / 16.0f);
-            const float y1Warped = sampleLumaBilinear(pyr1.luma16, w16, h16, wx, wy);
+            const float y1Warped = sampleLumaBilinear(pyr1.luma16, w16, h16, wx, wy, maxLuma);
             sumWarpSad += std::fabs(y0 - y1Warped);
 
             bool div = (mag > cfg.maxSafeMvPx);
@@ -192,10 +220,11 @@ SceneCutStats detectSceneCutCpu(const LumaPyramid& pyr0,
     st.mvDivergence = static_cast<float>(divergentCount) * static_cast<float>(invN);
     st.maxFlowMagPx = maxMag;
 
+    // The luma statistics keep the units of the inputs; the thresholds apply at the reference exposure.
     st.isSceneCut =
-        (st.meanLumaDiff > cfg.meanLumaDiffThresh) ||
-        (st.warpedLumaSad > cfg.warpedLumaSadThresh) ||
-        (st.rawLumaSad > cfg.rawLumaSadThresh && st.mvDivergence > cfg.mvDivergenceThresh);
+        (st.meanLumaDiff * e > cfg.meanLumaDiffThresh) ||
+        (st.warpedLumaSad * e > cfg.warpedLumaSadThresh) ||
+        (st.rawLumaSad * e > cfg.rawLumaSadThresh && st.mvDivergence > cfg.mvDivergenceThresh);
 
     return st;
 }

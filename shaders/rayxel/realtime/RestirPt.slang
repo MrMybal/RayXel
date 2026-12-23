@@ -9,7 +9,7 @@ uint ptStreamSeed(uint seed, uint vertex, uint purpose) {
     return pcgHash(seed ^ pcgHash(vertex * 0x9E3779B9u + purpose * 0x632BE5ABu + 0x2545F491u));
 }
 
-PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, uint seed) {
+PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, GpuMaterial primary, uint seed) {
     PtReservoir r = {};
     r.seed = seed;
     r.M = r.W = 1.0;
@@ -21,36 +21,62 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, uint seed) {
     buildOrthonormalBasis(n, t, b);
     bool ff = (asuint(surf.geomNormalAndFlags.w) & 1u) != 0u;
     uint instId = asuint(surf.geomNormalAndFlags.w) >> 5u;
-    OpenPbrSlab slab = makePrimarySlab(surf, p.materials[asuint(surf.normalAndMatId.w)]);
+    OpenPbrSlab slab = makePrimarySlab(surf, primary);
     float3 beta = float3(1.0);
     float3 diffuseFraction = float3(0.0);
     RaytracingAccelerationStructure tlas = gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
 
+    // State of the last scattering vertex. The camera ray counts as one, so that a light seen straight
+    // through a sheet keeps its full weight.
+    uint straight = 0u;
+    bool lastDelta = true;
+    float lastPdf = 0.0, tMin = 1e-4;
+    float3 origin = float3(0.0);
+
     [loop]
-    for (uint v = 0u; v < p.maxBounces; ++v) {
+    for (uint v = 0u; v < p.maxBounces + min(straight, p.straightSheets); ++v) {
+        uint depth = v - straight;
+#ifdef RAYXEL_PT_SUN
+        // Known zero on every bounce. Keep transmission, metal, normal maps
+        // and alpha tests, including leaves encountered by secondary rays.
+        slab.mat.diffuseAndSubsurface.z = 0.0;
+        slab.mat.absorptionAndThinFilm.w = 0.0;
+        slab.mat.thinFilmParams.z = 0.0;
+        slab.mat.fuzzColorWeight.w = 0.0;
+#else
         if ((p.ptFlags & 2u) != 0u && permitsWalk(slab.mat, ff)) {
             // Independent stream keeps light and BSDF proposals stable on replay.
             RngState walkRng = RngState(ptStreamSeed(seed, v, 3u));
-            if (!scatterSubsurface(p.tlasIndex, p.instances, p.meshes, instId, slab, walkRng,
+            if (!scatterSubsurface(p.tlasIndex, p.camera.originAndNear.xyz, p.instances, p.meshes, instId, slab, walkRng,
                                    beta, pos, ng, n, wo, t, b)) break;
         }
+#endif
         RngState lightRng = RngState(ptStreamSeed(seed, v, 1u));
         if (p.lightCount > 0u) {
             uint idx = min(uint(lightRng.nextFloat() * p.lightCount), p.lightCount - 1u);
             GpuLight light = p.lights[idx];
-            LightSample ls = sampleLight(light, pos, lightRng.nextFloat2(), p.lightCount, (p.ptFlags & 1u) != 0u);
+#ifdef RAYXEL_PT_SUN
+            light.posAndType.w = asfloat(kLightDirectional);
+#endif
+            LightSample ls = sampleLight(light, pos, lightRng.nextFloat2(), p.lightCount, (p.ptFlags & 1u) != 0u, depth > 0u);
+            if (ls.valid && asuint(light.posAndType.w)==kLightDirectional)
+                ls.radiance*=cloudTransmission(*p.environment,pos,ls.wi);
             if (ls.valid) {
                 BsdfEval ev = slab.evalWithSide(wo, ls.wi, n, t, b, ff);
                 float3 scale = beta * abs(dot(n, ls.wi)) * ls.radiance;
                 // Compete only with directions that a continuation can actually sample.
-                if ((p.ptFlags & 1u) != 0u && v + 1u < p.maxBounces && ev.pdf > 1e-7 &&
+                if ((p.ptFlags & 1u) != 0u && depth + 1u < p.maxBounces && ev.pdf > 1e-7 && castsShadow(light) &&
                     (asuint(light.posAndType.w) == kLightAreaRect || isSphereLight(light))) {
                     scale *= powerHeuristic(ls.pdf / float(p.lightCount), ev.pdf);
                 }
                 float3 energy = max(ev.f * scale, float3(0.0));
                 float side = dot(ng, ls.wi) >= 0.0 ? 1.0 : -1.0;
-                if (any(energy > 0.0) &&
-                    traceVisibility(p, offsetRayOrigin(pos, ng, side), ls.wi, ls.dist)) {
+                if (any(energy > 0.0)) {
+                    if (castsShadow(light)) {
+                        float visibility = segmentTransmission(p, offsetRayOrigin(pos, ng, side), ls.wi, ls.dist);
+                        energy *= visibility;
+                        scale *= visibility;
+                    }
                     if (v == 0u) {
                         r.directD = clamp(ev.fDiffuse * scale, float3(0.0), energy);
                         r.directS = energy - r.directD;
@@ -61,24 +87,35 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, uint seed) {
                 }
             }
         }
-        if (v + 1u == p.maxBounces) break;
+        bool sheet = (slab.mat.surfaceFlags & 8u) != 0u;
+        bool lastBounce = depth + 1u >= p.maxBounces;
+        if (lastBounce && !sheet) break;
         RngState rng = RngState(ptStreamSeed(seed, v, 2u));
-        BsdfSample bs = slab.sampleWithSide(wo, n, t, b, rng.nextFloat2(), rng.nextFloat(), ff);
-        if (bs.pdf <= 1e-7 || !all(isfinite(bs.weight))) break;
+        // Sampling already evaluates the BSDF, including the split used for the AOVs.
+        float3 split;
+        BsdfSample bs = slab.sampleWithSplit(wo, n, t, b, rng.nextFloat2(), rng.nextFloat(), ff, split);
+        bool through = sheet && bs.isTransmission;
+        if (bs.pdf <= 1e-7 || !all(isfinite(bs.weight)) || (lastBounce && !through)) break;
         float3 wi = normalize(bs.wi);
-        if (v == 0u && !bs.isDelta && !bs.isTransmission) {
-            BsdfEval split = slab.evalWithSide(wo, wi, n, t, b, ff);
-            diffuseFraction = saturate(split.fDiffuse / max(split.f, float3(1e-8)));
+        if (through) {
+            ++straight;
+            tMin = max(length(pos - origin) * (1.0 + 1e-6), 0.0) + 1e-4;
+        } else {
+            origin = offsetRayOrigin(pos, ng, bs.isTransmission ? -1.0 : 1.0);
+            tMin = 1e-4;
+            lastDelta = bs.isDelta;
+            lastPdf = bs.pdf;
         }
+        if (v == 0u && !bs.isDelta && !bs.isTransmission) diffuseFraction = split;
         beta *= max(bs.weight, float3(0.0));
         if (!all(isfinite(beta)) || !any(beta > 0.0)) break;
         RayDesc ray;
-        ray.Origin = offsetRayOrigin(pos, ng, bs.isTransmission ? -1.0 : 1.0);
+        ray.Origin = origin;
         ray.Direction = wi;
-        ray.TMin = 1e-4;
+        ray.TMin = tMin;
         ray.TMax = p.camera.forwardAndFar.w;
         RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, tlasRay(ray, p.camera.originAndNear.xyz));
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 acceptCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
@@ -87,15 +124,20 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, uint seed) {
         }
         bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
         float dist = hit ? q.CommittedRayT() : ray.TMax;
-        AreaLightHit area = intersectAreaLights(p.lights, p.lightCount, ray.Origin, wi, dist, (p.ptFlags & 1u) != 0u);
+#ifdef RAYXEL_PT_SUN
+        AreaLightHit area = {};
+#else
+        AreaLightHit area = intersectAreaLights(p.lights, p.areaLightCount, ray.Origin, wi, dist, lastDelta || (p.ptFlags & 1u) != 0u,
+                                                v + 1u - straight > 1u, straight == v + 1u);
+#endif
         if (v == 0u) r.hitDist = area.hit ? area.t : dist;
         float3 Le = float3(0.0);
         if (area.hit) {
-            if (bs.isDelta) Le = area.radiance;
-            else if ((p.ptFlags & 1u) != 0u)
-                Le = area.radiance * powerHeuristic(bs.pdf, area.pdfSolidAngle / float(max(1u, p.lightCount)));
+            if (lastDelta) Le = area.radiance;
+            else if ((p.ptFlags & 1u) != 0u && area.shadows)
+                Le = area.radiance * powerHeuristic(lastPdf, area.pdfSolidAngle / float(max(1u, p.lightCount)));
         } else if (!hit) {
-            Le = evalEnvironment(*p.environment, wi);
+            Le = evalEnvironment(*p.environment, wi, straight == v + 1u);
         } else {
             instId = q.CommittedInstanceID();
             GpuInstance inst = p.instances[instId];
@@ -115,11 +157,8 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, uint seed) {
             if (dot(n, wo) < 0.0) n = -n;
             buildOrthonormalBasis(n, t, b);
             uint mat = mesh.triMaterials != nullptr ? mesh.triMaterials[tri] : inst.materialIndex;
-            float2 st = w * float2(a.u,a.v) + uv.x * float2(c.u,c.v) + uv.y * float2(d.u,d.v);
-            ResolvedSurfaceMaterial resolved = resolveMaterialTextures(p.materials[mat], st, n, t, b, 0.0);
-            slab.mat = resolved.mat;
-            n = resolved.normal;
-            ensureShadingFrameFacesView(wo, n, t, b);
+            slab = secondarySlab(p.materials[mat], inst, a, c, d, float3(w, uv), wo, n, t, b);
+            beta *= mediumTransmission(slab, ff, dist - tMin);
             Le = slab.emission();
         }
         float3 energy = beta * Le;
@@ -144,10 +183,10 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, uint seed) {
 
 #include "RestirPtReservoir.slang"
 
-void mergeReplay(RestirParams* p, GpuPrimarySurface surf, inout PtReservoir r,
+void mergeReplay(RestirParams* p, GpuPrimarySurface surf, GpuMaterial primary, inout PtReservoir r,
                  PtReservoir src, float u, float cap) {
     if (src.M <= 0.0 || src.W <= 0.0 || !isfinite(src.W)) return;
-    PtReservoir shifted = replay(p, surf, src.seed);
+    PtReservoir shifted = replay(p, surf, primary, src.seed);
     mergeEvaluatedPt(p, r, shifted, src, u, cap);
 }
 
@@ -161,25 +200,31 @@ void csRestirPtInitialTemporal(uint3 tid : SV_DispatchThreadID) {
     GpuPrimarySurface surf = p.curSurfaces[idx];
     PtReservoir r = {};
     if (surf.posAndDepth.w > 1e-4) {
+        GpuMaterial primary = primaryMaterial(p, surf, pix);
         RngState rng = RngState(pix, p.frameIndex, 0x5054u);
-        r = replay(p, surf, rng.nextUint());
-        // A fresh unit-weight proposal needs only its seed before replay.
+        // One replay call site for all proposals. Keep the seed and reservoir
+        // draws in their original order, including the last temporal proposal.
         [loop]
-        for (uint c = 1u; c < p.ptCandidates; ++c) {
-            PtReservoir fresh = {};
-            fresh.seed = rng.nextUint();
-            fresh.M = fresh.W = 1.0;
-            mergeReplay(p, surf, r, fresh, rng.nextFloat(), 1.0);
-        }
-        if (p.historyValid != 0u) {
-            float2 mv = gStorageTextures[NonUniformResourceIndex(p.aovMotionIndex)][pix].xy;
-            float2 prev = float2(pix) + 0.5 + mv * float2(p.width, p.height);
-            if (all(prev >= 0.0) && all(prev < float2(p.width, p.height))) {
+        for (uint c = 0u; c <= p.ptCandidates; ++c) {
+            PtReservoir src = {};
+            float cap = 1.0;
+            if (c == p.ptCandidates) {
+                if (p.historyValid == 0u) break;
+                float2 mv = gStorageTextures[NonUniformResourceIndex(p.aovMotionIndex)][pix].xy;
+                float2 prev = float2(pix) + 0.5 + mv * float2(p.width, p.height);
+                if (!all(prev >= 0.0) || !all(prev < float2(p.width, p.height))) break;
                 uint i = uint(prev.y) * p.width + uint(prev.x);
-                // Multiple fresh proposals reduce the need for correlated history.
-                if (surfacesCompatible(surf, p.prevSurfaces[i]))
-                    mergeReplay(p, surf, r, p.prevPt[i], rng.nextFloat(), p.ptCandidates > 1u ? 2.0 : 6.0);
+                if (!surfacesCompatible(surf, p.prevSurfaces[i])) break;
+                src = p.prevPt[i];
+                if (src.M <= 0.0 || src.W <= 0.0 || !isfinite(src.W)) break;
+                cap = p.ptCandidates > 1u ? 2.0 : 6.0;
+            } else {
+                src.seed = rng.nextUint();
+                src.M = src.W = 1.0;
             }
+            PtReservoir shifted = replay(p, surf, primary, src.seed);
+            if (c == 0u) r = shifted;
+            else mergeEvaluatedPt(p, r, shifted, src, rng.nextFloat(), cap);
         }
     }
     p.curPt[idx] = r;
@@ -195,13 +240,14 @@ void csRestirPtSpatialResample(uint3 tid : SV_DispatchThreadID) {
     GpuPrimarySurface surf = p.curSurfaces[idx];
     PtReservoir r = p.curPt[idx];
     if (r.M > 0.0) {
+        GpuMaterial primary = primaryMaterial(p, surf, pix);
         RngState rng = RngState(pix, p.frameIndex, 0x5350u);
         for (uint i = 0u; i < 2u; ++i) {
             int2 q = int2(pix) + int2(floor(rng.nextFloat2() * 15.0)) - 7;
             if (any(q < 0) || any(q >= int2(p.width, p.height))) continue;
             uint j = uint(q.y) * p.width + uint(q.x);
             if (j != idx && surfacesCompatible(surf, p.curSurfaces[j]))
-                mergeReplay(p, surf, r, p.curPt[j], rng.nextFloat(), 2.0);
+                mergeReplay(p, surf, primary, r, p.curPt[j], rng.nextFloat(), 2.0);
         }
     }
     p.outPt[idx] = r;

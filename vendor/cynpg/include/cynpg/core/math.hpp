@@ -130,8 +130,14 @@ KlResult computeKlGradient(std::span<const float> raw, uint32_t count, Vec3 dire
 double computeKlOutputGradient(std::span<const float> predictions, uint32_t count, Vec3 direction,
                                double weight, std::span<float> gradient, float gradientClip = 10,
                                float epsilon = 1e-12f, float kappaMax = 500);
+// Importance weight of an observation, luminance / pdf, in the unit of the radiance (at most 1e30);
+// 0 for an invalid one.
+double importanceWeight(Vec3 incidentRadiance, float generatingPdf, float epsilon = 1e-12f);
+// Its weight in the KL loss: relative to `mean` (the running mean of the importance weights, see
+// NpgConfig::normalizeTrainingWeight; 1 keeps the unit of the radiance), then capped to maxWeight.
+// 0 when mean is 0: nothing has been lit yet.
 double trainingWeight(Vec3 incidentRadiance, float generatingPdf, float maxWeight = 100,
-                      float epsilon = 1e-12f);
+                      float epsilon = 1e-12f, double mean = 1);
 struct GradientCheck {
     double maxAbsoluteError = 0, maxRelativeError = 0;
     uint32_t worstIndex = 0;

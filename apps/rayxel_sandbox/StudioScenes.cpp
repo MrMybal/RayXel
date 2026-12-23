@@ -1,4 +1,5 @@
 #include "StudioScenes.h"
+#include "rayxel/neural/NeuralHub.h"
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -88,6 +89,11 @@ struct Studio {
         m.coatWeight=coat; m.coatRoughness=.03f; m.transmissionWeight=transmit;
         m.transmissionColor=color;
         return add(scene.addMaterial(m));
+    }
+    // CyNM network from models/cynm. Without the file, a plain material of the same colour.
+    MaterialHandle network(const char* name, float tiling, Vec3f color, float rough, float metal=0) {
+        auto found=neural::addNeuralMaterial(scene,std::string("cynm/")+name+".cynm",tiling);
+        return found ? found.value() : surface(color,rough,metal);
     }
     MaterialHandle glow(Vec3f color, float strength) {
         MaterialDesc m;
@@ -285,6 +291,31 @@ void focus(Studio& s) {
     s.light({-2.8f,3.4f,2.4f},{0,.48f,0},2.1f,2.4f,500,{1,.84f,.62f});
     s.light({2.2f,3.9f,-2.5f},{0,.6f,0},.67f,2.8f,540,{.48f,.78f,1});
 }
+// Four CyNM networks on forms that show grazing light, curvature and folds.
+void materials(Studio& s) {
+    auto wall=s.surface({.075f,.078f,.09f},.62f);
+    auto floor=s.surface({.13f,.125f,.12f},.33f);
+    auto stand=s.surface({.7f,.67f,.61f},.4f);
+    auto paint=s.network("car-paint",3,{.45f,.03f,.03f},.25f,.4f);
+    auto velvet=s.network("velvet",4,{.2f,.02f,.05f},.9f);
+    auto metal=s.network("brushed-metal",2,{.7f,.7f,.72f},.3f,1);
+    auto cloth=s.network("woven-cloth",5,{.25f,.3f,.4f},.7f);
+    s.room(floor,wall,{.1f,.105f,.12f});
+    s.cylinder({.05f,0,-.95f},1.02f,.42f,stand);
+    s.sphere({.05f,1.44f,-.95f},1.02f,paint);
+    s.cylinder({-1.95f,0,-.15f},.8f,.2f,stand);
+    auto vase=s.add(s.scene.addMesh(pottery("Material vase",{{0,0},{.36f,0},{.42f,.02f},{.52f,.14f},
+        {.66f,.42f},{.7f,.72f},{.62f,1.02f},{.44f,1.28f},{.3f,1.5f},{.28f,1.68f},{.34f,1.84f},
+        {.32f,1.86f},{.24f,1.7f},{.25f,1.5f},{.38f,1.26f},{.2f,.3f},{0,.3f}})));
+    s.place(vase,metal,{-1.95f,.2f,-.15f},{1,1,1});
+    s.cylinder({2.0f,0,-.05f},.84f,.14f,stand);
+    s.ring({2.0f,.9f,-.05f},.5f,.27f,{.45f,.35f,1},cloth);
+    s.sphere({-.62f,.62f,1.45f},.62f,velvet);
+    s.sphere({.95f,.36f,1.6f},.36f,cloth);
+    s.sphere({1.72f,.23f,1.5f},.23f,paint);
+    s.sphere({.28f,.17f,2.05f},.17f,metal);
+    s.softboxes();
+}
 } // namespace
 
 Status loadSet(scene::Scene& scene, Set id) {
@@ -298,6 +329,7 @@ Status loadSet(scene::Scene& scene, Set id) {
         case Set::Porcelain: porcelain(s); break;
         case Set::Orbits: orbits(s); break;
         case Set::Focus: focus(s); break;
+        case Set::Materials: materials(s); break;
         default: return Status::error(StatusCode::InvalidArgument, "Invalid studio scene");
     }
     return s.status;

@@ -30,11 +30,7 @@ Vec2 haltonJitter2D(uint32_t frameIndex, uint32_t period) noexcept {
 }
 
 Vec3 karisTonemap(Vec3 hdr) noexcept {
-    const Vec3 c{
-        std::max(0.0f, hdr.x),
-        std::max(0.0f, hdr.y),
-        std::max(0.0f, hdr.z)
-    };
+    const Vec3 c = sanitizeRadiance(hdr); // +Inf would give Inf * 0 = NaN
     const float l = std::max(0.0f, luminance(c));
     const float inv = 1.0f / (1.0f + l);
     return c * inv;
@@ -139,7 +135,7 @@ Vec4 mulMat4Vec4(const Mat4& m, Vec4 v) noexcept {
 
 Vec2 projectWorldToUv(const Mat4& viewProj, Vec3 worldPos, bool& valid) noexcept {
     const Vec4 clip = mulMat4Vec4(viewProj, Vec4{worldPos, 1.0f});
-    if (clip.w <= 1e-5f) {
+    if (!(clip.w > 1e-5f)) {
         valid = false;
         return {0.5f, 0.5f};
     }
@@ -148,6 +144,18 @@ Vec2 projectWorldToUv(const Mat4& viewProj, Vec3 worldPos, bool& valid) noexcept
     const float ndcY = clip.y * invW;
     valid = true;
     return {ndcX * 0.5f + 0.5f, ndcY * 0.5f + 0.5f};
+}
+
+float expectedPrevDepth(Vec2 curUv, float depth, const CameraInfo& curCam, const CameraInfo& prevCam) noexcept {
+    const float tanHalf = std::tan(0.5f * curCam.fovYRad);
+    const float ndcX = curUv.x * 2.0f - 1.0f;
+    const float ndcY = 1.0f - curUv.y * 2.0f; // +Y up
+    // Not normalized: its component along `forward` is 1, so that `depth` is the view-space depth
+    const Vec3 ray = curCam.forward +
+                     curCam.right * (ndcX * tanHalf * curCam.aspect) +
+                     curCam.up * (ndcY * tanHalf);
+    const float w = mulMat4Vec4(prevCam.viewProj, Vec4{curCam.position + ray * depth, 1.0f}).w;
+    return (w > 1e-5f && std::isfinite(w)) ? w : depth;
 }
 
 Vec2 computeVirtualSpecularMv(
@@ -191,6 +199,9 @@ Vec2 computeVirtualSpecularMv(
     }
 
     const Vec2 virtualMv = prevVirtualUv - curUv;
+    if (!isFinite(virtualMv)) {
+        return surfaceMv;
+    }
 
     // Smoothly blend between virtual specular MV (low roughness) and surface MV (high roughness)
     const float rough2 = std::clamp(roughness * roughness, 0.0f, 1.0f);
@@ -315,14 +326,14 @@ void dilateMotionVectors(std::span<const float> depth,
     cynnl::parallelFor(height, [&](uint32_t yBegin, uint32_t yEnd, uint32_t) {
         for (uint32_t y = yBegin; y < yEnd; ++y) {
             for (uint32_t x = 0u; x < width; ++x) {
-                float minD = 1e30f;
+                float minD = 1e30f; // above every sanitized depth: a sky keeps its motion
                 Vec2 bestMv{0.0f, 0.0f};
                 for (int32_t dy = -1; dy <= 1; ++dy) {
                     const int32_t ny = std::clamp(static_cast<int32_t>(y) + dy, 0, ih - 1);
                     for (int32_t dx = -1; dx <= 1; ++dx) {
                         const int32_t nx = std::clamp(static_cast<int32_t>(x) + dx, 0, iw - 1);
                         const size_t nIdx = static_cast<size_t>(ny) * width + static_cast<size_t>(nx);
-                        const float d = depth[nIdx];
+                        const float d = sanitizeDepth(depth[nIdx]);
                         if (d < minD) {
                             minD = d;
                             bestMv = motionVectors[nIdx];
@@ -330,7 +341,7 @@ void dilateMotionVectors(std::span<const float> depth,
                     }
                 }
                 const size_t idx = static_cast<size_t>(y) * width + x;
-                outDilatedMv[idx] = bestMv;
+                outDilatedMv[idx] = sanitizeMotion(bestMv);
                 if (!outClosestDepth.empty()) {
                     outClosestDepth[idx] = minD;
                 }

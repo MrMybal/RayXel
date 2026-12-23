@@ -1,175 +1,115 @@
-# CyNVC — Cy Neural Visibility Cache
+<table width="100%">
+  <tr>
+    <td width="300" align="left" valign="top">
+      <a href="docs/TechnicalReference.md">Technical reference</a><br>
+      <a href="https://github.com/MrMybal/CyNVC">Repository</a><br><br>
+      <sub>README</sub><br>
+      <a href="README.md">English</a> · <a href="README.fr.md">Français</a>
+    </td>
+    <td width="400" align="center" valign="middle">
+      <strong>Cy Neural Visibility Cache</strong><br>
+      <sub>C++20 · CPU · Vulkan 1.3 · Slang</sub>
+    </td>
+    <td width="300" align="right" valign="top">
+      <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.1.0</strong></a><br><strong>Source build</strong></p>
+    </td>
+  </tr>
+</table>
 
-**CyNVC (Cy Neural Visibility Cache)** is a standalone, engine-agnostic, real-time **online neural light visibility cache** built on **[CyNNL 0.4.0](../CyNNL)** in **100% C++20 + Slang + Vulkan 1.3/1.4**, under the **MIT License**.
+<h1 align="center">CyNVC</h1>
 
-Inspired by *Neural Visibility Cache for Real-Time Light Sampling* (Bokšanský & Meister, AMD Research 2025), CyNVC trains a compact `HashGrid3D + Tiny MLP` online every frame directly from the shadow rays already traced by the renderer—requiring **zero baking** and **zero extra training rays**—to predict $V(x, l) \in [0, 1]$ between any shading point $x$ and hundreds or thousands of dynamic lights.
+**CyNVC** helps a renderer choose which light to sample when many lights are hidden behind walls or other objects. A small network learns from the shadow rays the renderer already traces and updates its predictions as the scene changes.
 
-By weighting WRS / ReSTIR DI candidates by $\max(V_{\text{ema}}(x, l), v_{\min})$ **before** tracing the shadow ray and validating the winning candidate with one real shadow ray, CyNVC eliminates wasted rays hitting occluded walls while staying **100% mathematically unbiased**.
+> **0.1.0** · The cache learns during rendering. The renderer still traces the selected shadow ray. See the [version notes and limitations](VERSION.md) and the [issue tracker](https://github.com/MrMybal/CyNVC/issues).
 
----
+| Reference view with the door open and 1,024 lights | Estimated visibility toward the room beyond the door |
+|:---:|:---:|
+| [![Reference view with the door open and 1,024 lights](assets/screenshots/gt_1024lights_door_open.png)](assets/screenshots/gt_1024lights_door_open.png) | [![Estimated visibility toward the room beyond the door](assets/screenshots/visibility_heatmap.png)](assets/screenshots/visibility_heatmap.png) |
 
-## Key Features
+## How the cache guides a shadow ray
 
-- **Strict MIT Clean-Room License**: Zero Python, zero PyTorch, zero CUDA, zero GPL/LGPL dependencies.
-- **Built on CyNNL 0.4.0 (zero duplication)**:
-  - **Split Forward / Backward with exact Binary Cross-Entropy on logits**:
-    $$\mathcal{L}_{\text{BCE}}(z, y) = \max(z, 0) - z y + \ln(1 + e^{-|z|}), \qquad \frac{\partial \mathcal{L}_{\text{BCE}}}{\partial z} = \sigma(z) - y$$
-    Overflow-free and non-saturating (a door suddenly opening produces a full gradient even from confident occluded predictions).
-  - **Fused Encoding + MLP inference** (`enableFusedInference = true`, FP16 `half2` `HashGrid3D`) with direct & indirect dispatches (`recordQueryIndirect`, `recordTrainIndirect`).
-  - **Unified Inline Slang API (`import cynvc;` / `import cynvc_coopvec;`)**: wraps CyNNL 0.4.0's `cynnlEvalInline` over both **Buffer Device Address** (`CynnlInlineAddresses`, zero network descriptors!) and bound descriptors (`CynnlInlineBuffers`), plus a preset-specialized `cynvcEvaluateVisibilityCoopVecFixed<PadIn, HidN>` fast path for inner WRS/ReSTIR loops.
-  - **Cyngine-native non-blocking conventions**: `ExternalVkContext`, `IParallelExecutor`, `setHostAllocator`, `StagingRange` non-blocking upload/download/reinit, `setWeightsFrozen`, `SpirvLibrary` (`CYNVC_EMBED_SPIRV=OFF`), and Slang flags `-profile spirv_1_6 -fvk-use-scalar-layout -fvk-use-entrypoint-name`.
-- **Two Encoding Modes**:
-  - **`EncodingMode::LightPos`** *(recommended for 100–10,000+ moving/dynamic lights)*:
-    - `LightPosFeature::DirDist` (default): `HashGrid3D(shadingPos)` + `SH(dir)` + `OneBlob(dist)` → 1 scalar logit.
-    - `LightPosFeature::DualHashGrid`: `HashGrid3D(shadingPos)` + `HashGrid3D(lightPos)` → 1 scalar logit.
-  - **`EncodingMode::LightCluster`** *(16–64 clusters/key lights)*:
-    - `HashGrid3D(shadingPos)` → **1 single MLP evaluation** predicts all $M \in [1, 64]$ cluster visibilities at once, trained with exact sparse masked BCE on the observed `clusterId`.
-- **Strict Mathematical Unbiasedness**:
-  - Defensive lower floor $V_{\text{eff}}(x, l) = \max(\sigma(z), v_{\min})$ ($v_{\min} \in [0.02, 0.1]$, default `0.025`) guarantees strictly positive target PDFs and instant adaptation when doors or occluders move.
-- **Headless CPU CI**: Full C++20 reference (`cynvc::core` + `cynvc-tests-cpu`) builds and tests with `-DCYNVC_ENABLE_VULKAN=OFF`.
+For each shading point, estimate visibility for the candidate lights. Use the estimate with a positive minimum weight when sampling candidates. Trace a shadow ray toward the winner, apply the reservoir weight and feed the observed visibility back into training.
 
----
-
-## Presets
-
-| Preset | `LightPos` Encoding (`DirDist`) | MLP (`ReLU`, raw logit output) | Target Role |
-| :--- | :--- | :--- | :--- |
-| **`Ultra`** | `HashGrid3D(10L×2F, T=2^15)` + `SH3(dir)` + `OneBlob8(dist)` | `3 × 64` | High-end desktop / maximum accuracy |
-| **`Balanced`** | `HashGrid3D(8L×2F, T=2^14)` + `SH2(dir)` + `OneBlob4(dist)` | `2 × 32` | Default real-time budget (< 0.3 ms train) |
-| **`Lite`** | `HashGrid3D(6L×2F, T=2^12)` *(or `TriangleWave`)* + `SH2(dir)` | `2 × 16` | Mobile / ARM64 / integrated GPU |
+- **Moving lights.** `LightPos` encodes each light by position. Enable tracking and call `notifyLightChanged()` or `notifyLightRemoved()` as the scene evolves.
+- **Grouped lights.** `LightCluster` predicts visibility for up to 64 clusters in one evaluation. Only the observed cluster supplies the training label.
+- **Moving worlds.** `moveWorldBox()` keeps the overlapping part of the cache as the camera moves. `setOrigin()` lets an engine work with camera-relative coordinates.
 
 ---
 
-## Repository Layout
+## Installation
 
-```
-CyNVC/
-├── CMakeLists.txt                   # cynvc::core, cynvc::vk, tests, bench
-├── CMakePresets.json                # cpu-release, cpu-debug, vk-release, vk-external-spirv
-├── cmake/
-│   ├── ImportCyNNL.cmake            # add_subdirectory(../CyNNL) or find_package(CyNNL 0.4 CONFIG)
-│   └── FetchDeps.cmake              # doctest (reuses CyNNL bundled doctest when available)
-├── include/cynvc/
-│   ├── core/                        # types, config, encoding, bce_loss, wrs, cpu_session, multi_room_scene
-│   └── vk/                          # shader_source (SpirvLibrary), session (VkNvcSession), multi_room_renderer
-├── shaders/
-│   ├── public/                      # cynvc_common.slang, cynvc.slang, cynvc_coopvec.slang
-│   └── kernels/                     # prepare_queries, postprocess_logits, prepare_train_samples,
-│                                    # compute_bce_grad, record_train_samples, multi_room_*, test_inline_eval
-├── src/
-│   ├── core/                        # Pure C++20 reference implementation
-│   └── vk/                          # Vulkan 1.3/1.4 runtime + programs.inc + Slang compilation
-├── tests/
-│   ├── cpu/                         # BCE finite-diff grad check, strict WRS unbiasedness, ROC/Brier, door adapt
-│   └── vulkan/                      # CPU/GPU parity (FP16/DP4a/CoopMat/CoopVec, BDA & Bound), indirect train, 1024-light building
-└── bench/                           # cynvc-bench (--dump-images <dir>, 1080p/1440p & 1024-light benchmarks)
+Build from source with a C++20 compiler, CMake 3.23 or newer and Ninja. On Windows, use an x64 Visual Studio developer shell. The CPU path runs without a GPU, Vulkan or Slang.
+
+Use [CyNNL 0.4.2](https://github.com/MrMybal/CyNNL) in a sibling directory.
+
+## Source, build and required libraries
+
+### Build and test on CPU
+
+Start in an empty directory. If you already have CyNNL, skip its clone and point `CYNNL_DIR` to the existing checkout.
+
+```sh
+git clone https://github.com/MrMybal/CyNNL.git
+git clone https://github.com/MrMybal/CyNVC.git
+cd CyNVC
+cmake -S . -B build/cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DCYNNL_DIR=../CyNNL -DCYNVC_ENABLE_VULKAN=OFF
+cmake --build build/cpu
+ctest --test-dir build/cpu --output-on-failure
 ```
 
----
+### Try the moving-door example
 
-## Building & Testing
-
-### Headless CPU-Only (CI Mode, Zero Vulkan)
-
-```bash
-cmake -S . -B build/cpu-release -DCYNVC_ENABLE_VULKAN=OFF -DCYNNL_DIR=../CyNNL
-cmake --build build/cpu-release --config Release --parallel
-ctest --test-dir build/cpu-release -C Release --output-on-failure
+```sh
+./build/cpu/cynvc-tests-cpu "--test-case=CPU online learning*"
 ```
 
-### Vulkan 1.3/1.4 + Slang (Tests & Benchmarks)
+This CPU test follows a door opening in a multi-room scene. It checks how the visibility estimate adapts and measures the variance of the sampled lighting. No pretrained file is needed.
 
-```bash
-cmake -S . -B build/vk-release -DCYNVC_ENABLE_VULKAN=ON -DCYNNL_DIR=../CyNNL
-cmake --build build/vk-release --config Release --parallel
-./build/vk-release/tests/vulkan/Release/cynvc-tests-vulkan
-./build/vk-release/bench/Release/cynvc-bench --dump-images dumps
+### Integrate with your renderer
+
+Link `cynvc::core` to call `CpuNvcSession::queryVisibility` and `trainStep`. For GPU work, link `cynvc::vk` and import `cynvc` in Slang. The multi-room scene lives in the test support code.
+
+<details>
+<summary><strong>Build the optional Vulkan backend</strong></summary>
+
+Use a Vulkan 1.3 or newer device and driver with the features required by your chosen backend. Put `slangc` on `PATH` or set `CYNNL_SLANGC_PATH` to the executable. The commands below disable automatic compiler downloads.
+
+```sh
+cmake -S . -B build/vk -G Ninja -DCMAKE_BUILD_TYPE=Release -DCYNNL_DIR=../CyNNL -DCYNVC_ENABLE_VULKAN=ON -DCYNNL_FETCH_SLANG=OFF
+cmake --build build/vk
+ctest --test-dir build/vk --output-on-failure
 ```
 
-### External SPIR-V Loading (`CYNVC_EMBED_SPIRV=OFF`)
+By default the library embeds SPIR-V. Set `-DCYNVC_EMBED_SPIRV=OFF` to load shader binaries at runtime.
 
-```bash
-cmake -S . -B build/vk-external -DCYNVC_ENABLE_VULKAN=ON -DCYNVC_EMBED_SPIRV=OFF -DCYNNL_DIR=../CyNNL
-cmake --build build/vk-external --config Release --parallel
-```
-
-Select a specific GPU at runtime using `CYNNL_VK_DEVICE="RTX 3090"` or `CYNNL_VK_DEVICE="Radeon"` (or `--device` in `cynvc-bench`).
-
----
-
-## Inline Slang Integration (`import cynvc;`)
-
-Evaluate visibility directly inside your WRS / ReSTIR shading shader with zero intermediate query buffers:
-
-```slang
-import cynvc;
-#if defined(CYNVC_COOPVEC)
-import cynvc_coopvec;
-#endif
-
-// Works identically with CynnlInlineAddresses (BDA) or CynnlInlineBuffers (bound descriptors):
-CynvcReservoir r = cynvcEmptyReservoir();
-for (uint k = 0u; k < candidateCount; ++k) {
-    uint lightIdx = sampleCandidateLight(rng);
-    float pUnocc = evalUnoccludedTargetPdf(hit, gLights[lightIdx]);
-    float vis = cynvcEvaluateVisibility(gNvcParams[0], gEvalDesc[0], net,
-                                        hit.position, gLights[lightIdx].pos, gLights[lightIdx].clusterId);
-    float pGuided = cynvcGuidedTargetPdf(pUnocc, vis, gNvcParams[0].minVisibility);
-    cynvcWeightedReservoirUpdate(r, lightIdx, pGuided, proposalPdf, rng.nextFloat());
-}
-
-// Trace 1 real shadow ray to the winning candidate -> 100% unbiased + free online training sample!
-bool visible = traceShadowRay(hit.position, hit.normal, gLights[r.lightIndex].pos);
-float3 directLight = visible ? evalUnoccludedRgb(hit, gLights[r.lightIndex]) * cynvcReservoirUnbiasedWeight(r) : 0.0;
-cynvcAppendTrainSample(gTrainBuf, gTrainCount, maxTrainSamples, rng.nextUint(), acceptProb,
-                       hit.position, gLights[r.lightIndex].pos, gLights[r.lightIndex].clusterId,
-                       visible ? 1.0 : 0.0);
-```
-
----
-
-## Benchmarks & Multi-Room 1,024-Light Validation
-
-### Hardware Benchmark Timings (`cynvc-bench`)
-
-#### NVIDIA GeForce RTX 3090 (Vulkan 1.4, `CoopVec` + `CoopMat 16×16×16`)
-
-| Mode | Preset | Infer | Train | 1080p Query (ms) | 1440p Query (ms) | Train 1×16k (ms) | Train 2×16k (ms) | VRAM (MB) |
-| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `LightPos` | `Ultra` | `coopvec` | `coopmat` | 4.739 | 8.795 | 0.433 | 0.862 | 50.34 |
-| `LightPos (CM)` | `Ultra` | `coopmat` | `coopmat` | 6.657 | 10.931 | 0.396 | 0.790 | 50.34 |
-| `LightPos` | `Balanced` | `coopvec` | `coopmat` | **1.888** | **4.178** | **0.253** | **0.504** | 26.69 |
-| `LightPos (CM)` | `Balanced` | `coopmat` | `coopmat` | 2.472 | 5.177 | **0.241** | **0.480** | 26.69 |
-| `LightPos` | `Lite` | `coopvec` | `coopmat` | 2.217 | 4.504 | 0.187 | 0.372 | 16.33 |
-| `LightPos (CM)` | `Lite` | `coopmat` | `coopmat` | **1.684** | **3.114** | **0.174** | **0.346** | 16.33 |
-| `Cluster16` | `Balanced` | `coopvec` | `coopmat` | **2.783** | **4.940** | **0.245** | **0.487** | 36.81 |
-
-#### AMD Radeon(TM) Graphics iGPU (Vulkan 1.4, `CoopMat 16×16×16`)
-
-| Mode | Preset | Infer | Train | 1080p Query (ms) | 1440p Query (ms) | Train 1×16k (ms) | Train 2×16k (ms) | VRAM (MB) |
-| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `LightPos` | `Ultra` | `coopmat` | `coopmat` | 378.80 | 672.35 | 20.75 | 48.61 | 50.34 |
-| `LightPos` | `Balanced` | `coopmat` | `coopmat` | 157.80 | 293.39 | 12.15 | 29.42 | 26.69 |
-| `LightPos` | `Lite` | `coopmat` | `coopmat` | 83.88 | 143.52 | 5.15 | 15.18 | 16.33 |
-| `Cluster16` | `Balanced` | `coopmat` | `coopmat` | 158.57 | 293.03 | 15.19 | 22.61 | 36.81 |
-
-### 8-Room Building, 1,024 Lights + Dynamic Door (Equal Budget: 1 Shadow Ray / Pixel, $K = 32$ WRS Candidates)
-
-| Estimator (RTX 3090, 640×360) | MSE ↓ | RelMSE ↓ | Useful Shadow-Ray Hit Rate ↑ | Online Train (`2×16k`) |
-| :--- | ---: | ---: | ---: | ---: |
-| Uniform Light Sampling (1 ray) | 0.080 | 11.706 | 13.08% | — |
-| Power-Only WRS / RIS ($K=32$) | 0.016 | 2.496 | 30.00% | — |
-| **CyNVC-Guided WRS (online, f30)** | **0.007** | **1.251** | **71.92%** | **0.55 ms** |
-| **Dynamic Door Open → Shock (f30)** | 0.077 | 3.500 | 75.26% | 0.54 ms |
-| **Dynamic Door Open → Adapted (f45)** | **0.026** | **1.583** | **75.37%** | **0.54 ms** |
-
-- **11.4× lower MSE** vs Uniform Sampling, **2.25×–2.78× lower MSE** vs Power-Only RIS (1 shadow ray/pixel).
-- **Useful shadow ray hit rate** jumps from **13.1% (Uniform) / 30.0% (Power-Only RIS)** to **71.9%–75.5%**.
-- **Dynamic door adaptation**: After opening the door to the bright adjacent room at frame 30, MSE drops **3.0×–3.2×** within 15 frames of online training from real shadow rays alone.
-- **PPM Visual Dumps** (`--dump-images <dir>`): `gt_1024lights.ppm`, `gt_1024lights_door_open.ppm`, `ris_power_only_1ray.ppm`, `cynvc_guided_1ray_f30.ppm`, `cynvc_door_open_f45.ppm`, and `visibility_heatmap.ppm`.
+</details>
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+CyNVC is distributed under the [MIT License](LICENSE). Keep the copyright and permission notices when redistributing the code.
+
+### Libraries and tools
+
+| Component · source | License · terms | Use and scope |
+|---|---|---|
+| [CyNNL 0.4.2](https://github.com/MrMybal/CyNNL) | [MIT](https://github.com/MrMybal/CyNNL/blob/main/LICENSE) | Neural network runtime on CPU and, optionally, Vulkan. |
+| [Vulkan-Headers 1.4.350](https://github.com/MrMybal/CyNNL/tree/main/third_party/vulkan-headers) | [Apache-2.0 OR MIT](https://github.com/MrMybal/CyNNL/blob/main/third_party/vulkan-headers/LICENSE.md) | Vulkan declarations for GPU builds. |
+| [volk 1.4.350](https://github.com/MrMybal/CyNNL/tree/main/third_party/volk) | [MIT](https://github.com/MrMybal/CyNNL/blob/main/third_party/volk/LICENSE.md) | Loads Vulkan entry points in GPU builds. |
+| [doctest 2.4.11](https://github.com/MrMybal/CyNNL/tree/main/third_party/doctest) | [MIT](https://github.com/MrMybal/CyNNL/blob/main/third_party/doctest/LICENSE.txt) | Test suites only. |
+| [Slang 2026.23.1](https://github.com/shader-slang/slang/tree/v2026.23.1) | [Apache-2.0 WITH LLVM-exception](https://github.com/shader-slang/slang/blob/v2026.23.1/LICENSE) | Compiles GPU shaders to SPIR-V at build time. |
+
+## References and links
+
+- [Technical reference, examples and measurements](docs/TechnicalReference.md)
+- [CPU session](include/cynvc/core/cpu_session.hpp)
+- [Sampling weights](include/cynvc/core/wrs.hpp)
+- [Vulkan session](include/cynvc/vk/session.hpp)
+- [Online learning example](tests/cpu/test_cpu_session.cpp)
+- [Public Slang module](shaders/public/cynvc.slang)
+- [CyNNL dependency notices](https://github.com/MrMybal/CyNNL/blob/main/third_party/README.md)
+- [Version notes](VERSION.md)
+- [Source repository](https://github.com/MrMybal/CyNVC)
+- [Issues](https://github.com/MrMybal/CyNVC/issues)

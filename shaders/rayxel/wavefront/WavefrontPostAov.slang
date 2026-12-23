@@ -100,8 +100,8 @@ void csWavefrontPackPostAovs(uint3 tid : SV_DispatchThreadID) {
     if (upscale) {
         WavefrontParams* scene = p.scene;
         float2 uv = (float2(outPix) + 0.5) / float2(p.outputWidth, p.outputHeight);
-        ps = tracePrimary(cam, uv, outPix >> 1u, scene.frameIndex, scene.tlasIndex, scene.meshes, scene.instances, scene.materials,
-                          scene.lights, scene.lightCount, scene.environment, scene.hasMotion,
+        ps = tracePrimary(cam, p.outputHeight, uv, outPix >> 1u, scene.frameIndex, scene.tlasIndex, scene.meshes, scene.instances, scene.materials,
+                          scene.lights, scene.areaLightCount, scene.environment, scene.hasMotion,
                           albRough, nrmDepth, mvUv);
         hasHit = ps.posAndDepth.w > 1e-4;
         linearDepth = hasHit ? max(dot(ps.posAndDepth.xyz, cam.forwardAndFar.xyz), 0.01) : nrmDepth.w;

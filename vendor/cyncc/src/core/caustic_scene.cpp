@@ -9,7 +9,6 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
-#include <mutex>
 
 namespace cyncc {
 
@@ -474,11 +473,11 @@ void CausticScene::traceCausticPhotons(uint32_t photonBudget,
     const CauchyParams glassCauchy{params_.glassCauchyA, params_.enableDispersion ? params_.glassCauchyB : 0.0f};
     const auto glassIorRgb = cauchyIorRgb(glassCauchy);
 
-    std::mutex mergeMutex;
-    outHits.reserve(photonBudget);
-
-    cynnl::parallelFor(photonBudget, [&](uint32_t first, uint32_t last, uint32_t) {
-        std::vector<NccPhotonHit> localHits;
+    // Keep the density estimator's accumulation order independent of worker completion.
+    const uint32_t workers = cynnl::parallelWorkerCount(photonBudget);
+    std::vector<std::vector<NccPhotonHit>> chunks(workers);
+    cynnl::parallelForWorkers(photonBudget, workers, [&](uint32_t first, uint32_t last, uint32_t worker) {
+        auto& localHits = chunks[worker];
         localHits.reserve(last - first);
 
         for (uint32_t i = first; i < last; ++i) {
@@ -495,7 +494,10 @@ void CausticScene::traceCausticPhotons(uint32_t photonBudget,
             const float cosMax = std::sqrt(std::max(0.0f, 1.0f - sinMax * sinMax));
 
             float solidAngle = 0.0f;
-            Vec3 rd = sampleCone(axis, cosMax, rand01(rng), rand01(rng), solidAngle);
+            // Draw azimuth first to preserve the seeded GCC/MSVC sample sequence.
+            const float azimuth = rand01(rng);
+            const float elevation = rand01(rng);
+            Vec3 rd = sampleCone(axis, cosMax, elevation, azimuth, solidAngle);
             Vec3 ro = params_.lightPos;
 
             // Chromatic dispersion: pick one spectral channel (R/G/B) with 3x flux weight -> unbiased RGB!
@@ -560,12 +562,11 @@ void CausticScene::traceCausticPhotons(uint32_t photonBudget,
                 }
             }
         }
-
-        if (!localHits.empty()) {
-            std::lock_guard<std::mutex> lock(mergeMutex);
-            outHits.insert(outHits.end(), localHits.begin(), localHits.end());
-        }
     });
+    outHits.reserve(photonBudget);
+    for (const auto& chunk : chunks) {
+        outHits.insert(outHits.end(), chunk.begin(), chunk.end());
+    }
 }
 
 void CausticScene::generateFloorNegativeCandidates(uint32_t count,
@@ -709,7 +710,9 @@ void CausticScene::renderPathTracingCpu(uint32_t width,
                 Vec3 accum{0.0f, 0.0f, 0.0f};
                 for (uint32_t s = 0u; s < spp; ++s) {
                     uint32_t rng = wangHash((py * width + px) * 1973u + s * 9277u + static_cast<uint32_t>(seed));
-                    SceneCameraRay ray = generateCameraRay(px, py, width, height, rand01(rng), rand01(rng));
+                    const float jitterY = rand01(rng);
+                    const float jitterX = rand01(rng);
+                    SceneCameraRay ray = generateCameraRay(px, py, width, height, jitterX, jitterY);
                     Vec3 ro = ray.origin;
                     Vec3 rd = ray.dir;
                     Vec3 throughput{1.0f, 1.0f, 1.0f};
@@ -737,7 +740,9 @@ void CausticScene::renderPathTracingCpu(uint32_t width,
                                 rad += throughput * kd * 0.03f;
                             }
                             throughput *= kd;
-                            rd = sampleCosineHemisphere(h.normal, rand01(rng), rand01(rng));
+                            const float azimuth = rand01(rng);
+                            const float radius = rand01(rng);
+                            rd = sampleCosineHemisphere(h.normal, radius, azimuth);
                             ro = h.pos + h.normal * 1e-4f;
                             continue;
                         }

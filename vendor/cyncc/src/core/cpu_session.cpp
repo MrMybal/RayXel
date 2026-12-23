@@ -46,7 +46,7 @@ Result<CpuTrainFrameResult> CpuNccSession::trainFrame(std::span<const NccPhotonH
     combinedNegatives.insert(combinedNegatives.end(), prevFrameCells_.begin(), prevFrameCells_.end());
     combinedNegatives.insert(combinedNegatives.end(), negativeCandidates.begin(), negativeCandidates.end());
 
-    const uint64_t frameSeed = config_.seed ^ (frameIndex_ * 0x9E3779B97F4A7C15ull + 0xBF58476D1CE4E5B9ull);
+    const uint64_t frameSeed = densityFrameSeed(config_.seed, frameIndex_);
     estimator_.resolve(photons, combinedNegatives, config_.space, config_.density, frameSeed, resolvedScratch_);
     result.density = resolvedScratch_.stats;
 
@@ -61,7 +61,8 @@ Result<CpuTrainFrameResult> CpuNccSession::trainFrame(std::span<const NccPhotonH
     std::vector<RankedCell> ranked;
     ranked.reserve(uniquePos);
     const Vec3 extent = config_.space.aabbMax - config_.space.aabbMin;
-    const float invFine = 1.0f / std::max(config_.density.fineCellSize, 1e-5f);
+    const float fineSize = config_.density.fineCellSize;
+    const Vec3 gridOrigin = densityGridOrigin(config_.space, fineSize, frameSeed);
     for (uint32_t i = 0u; i < uniquePos; ++i) {
         const size_t inBase = static_cast<size_t>(i) * kNccInputDim;
         const size_t tgBase = static_cast<size_t>(i) * kNccOutputDim;
@@ -80,12 +81,8 @@ Result<CpuTrainFrameResult> CpuNccSession::trainFrame(std::span<const NccPhotonH
             resolvedScratch_.trainTargets[tgBase + 1u],
             resolvedScratch_.trainTargets[tgBase + 2u]
         });
-        const Vec3 rel = worldPos - config_.space.aabbMin;
-        const uint32_t tag = makeSpatialCellTag(
-            static_cast<int32_t>(std::floor(rel.x * invFine)),
-            static_cast<int32_t>(std::floor(rel.y * invFine)),
-            static_cast<int32_t>(std::floor(rel.z * invFine)),
-            encodeNormalBucket(normal));
+        const SpatialCell c = fineCellAt(worldPos, gridOrigin, fineSize);
+        const uint32_t tag = makeSpatialCellTag(c.x, c.y, c.z, encodeNormalBucket(normal));
         ranked.push_back({{worldPos, 1u, normal, 0.0f}, lum, tag});
     }
     std::sort(ranked.begin(), ranked.end(), [](const RankedCell& a, const RankedCell& b) {
@@ -97,12 +94,8 @@ Result<CpuTrainFrameResult> CpuNccSession::trainFrame(std::span<const NccPhotonH
     constexpr uint32_t kTagMask = 65535u;
     std::vector<uint32_t> curTags(kTagMask + 1u, 0u);
     for (uint32_t i = 0u; i < uniquePos; ++i) {
-        const Vec3 rel = ranked[i].sample.worldPos - config_.space.aabbMin;
-        const uint32_t h = hashSpatialCell(
-            static_cast<int32_t>(std::floor(rel.x * invFine)),
-            static_cast<int32_t>(std::floor(rel.y * invFine)),
-            static_cast<int32_t>(std::floor(rel.z * invFine)),
-            encodeNormalBucket(ranked[i].sample.surfaceNormal));
+        const SpatialCell c = fineCellAt(ranked[i].sample.worldPos, gridOrigin, fineSize);
+        const uint32_t h = hashSpatialCell(c.x, c.y, c.z, encodeNormalBucket(ranked[i].sample.surfaceNormal));
         curTags[h & kTagMask] = ranked[i].tag;
         if (i < maxTracked) {
             curCells.push_back(ranked[i].sample);
@@ -110,29 +103,26 @@ Result<CpuTrainFrameResult> CpuNccSession::trainFrame(std::span<const NccPhotonH
     }
 
     auto isOccupiedNow = [&](const NccNegativeSample& s) noexcept -> bool {
-        const Vec3 rel = s.worldPos - config_.space.aabbMin;
-        const int32_t cx = static_cast<int32_t>(std::floor(rel.x * invFine));
-        const int32_t cy = static_cast<int32_t>(std::floor(rel.y * invFine));
-        const int32_t cz = static_cast<int32_t>(std::floor(rel.z * invFine));
+        const SpatialCell c = fineCellAt(s.worldPos, gridOrigin, fineSize);
         const uint32_t nb = encodeNormalBucket(s.surfaceNormal);
-        const uint32_t h = hashSpatialCell(cx, cy, cz, nb);
-        const uint32_t tag = makeSpatialCellTag(cx, cy, cz, nb);
+        const uint32_t h = hashSpatialCell(c.x, c.y, c.z, nb);
+        const uint32_t tag = makeSpatialCellTag(c.x, c.y, c.z, nb);
         return curTags[h & kTagMask] == tag;
     };
 
-    // Update vacated probes: newly vacated hotspots first (TTL = 24), then surviving vacated probes
+    // Update vacated probes: newly vacated hotspots first, then surviving vacated probes
     std::vector<TemporalProbe> nextVacated;
-    nextVacated.reserve(2048u);
+    nextVacated.reserve(kMaxVacatedCells);
     for (const NccNegativeSample& p : prevFrameCells_) {
-        if (nextVacated.size() >= 1536u) {
+        if (nextVacated.size() >= (kMaxVacatedCells * 3u) / 4u) {
             break;
         }
         if (!isOccupiedNow(p)) {
-            nextVacated.push_back({p, 24u});
+            nextVacated.push_back({p, kVacatedCellFrames});
         }
     }
     for (const TemporalProbe& tp : vacatedProbes_) {
-        if (tp.ttl > 1u && nextVacated.size() < 2048u && !isOccupiedNow(tp.sample)) {
+        if (tp.ttl > 1u && nextVacated.size() < kMaxVacatedCells && !isOccupiedNow(tp.sample)) {
             nextVacated.push_back({tp.sample, tp.ttl - 1u});
         }
     }
@@ -282,27 +272,6 @@ Status CpuNccSession::resetCache(uint64_t newSeed) {
     vacatedProbes_.clear();
     frameIndex_ = 0ull;
     totalTrainSteps_ = 0ull;
-    return Status::success();
-}
-
-Status CpuNccSession::saveNetwork(const std::filesystem::path& path) const {
-    if (!network_) {
-        return Status::error(StatusCode::InvalidArgument, "CpuNccSession: not initialized");
-    }
-    return network_->save(path);
-}
-
-Status CpuNccSession::loadNetwork(const std::filesystem::path& path) {
-    auto res = cynnl::CpuNetwork::load(path);
-    if (!res.ok()) {
-        return res.status();
-    }
-    if (network_) {
-        if (Status st = cynnl::checkCompatible(res.value().config(), network_->config()); !st.ok()) {
-            return st;
-        }
-    }
-    network_ = std::make_unique<cynnl::CpuNetwork>(std::move(res.value()));
     return Status::success();
 }
 

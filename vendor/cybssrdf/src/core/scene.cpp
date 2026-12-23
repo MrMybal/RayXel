@@ -64,7 +64,7 @@ struct SceneHit {
     GeometryParams rwGeom{};
 };
 
-// Backlit validation scene geometry (matches shaders/kernels/bssrdf_render_scene.slang identically):
+// Backlit validation scene geometry, in metres (matches shaders/kernels/bssrdf_render_scene.slang identically):
 //   Y up, camera at (0, 0.06, 0.34) looking at (0, 0.045, 0)
 //   Object 0: SkinSphere centered at (-0.095, 0.046, 0.0), R = 0.046
 //   Object 1: SkinEarWedge centered at (0.0, 0.052, 0.0), thin fin/wedge (X in [-0.036, 0.036], Y in [0.002, 0.102])
@@ -91,7 +91,7 @@ SceneHit traceScene(const Vec3& ro, const Vec3& rd) noexcept {
                 best.p = ro + rd * t;
                 best.n = normalize(best.p - center);
                 best.obj = SceneObjectId::SkinSphere;
-                best.optical = getMaterialPreset(MaterialPreset::HumanSkin);
+                best.optical = getMaterialPreset(MaterialPreset::HumanSkin, kMeterUnits);
                 best.rwGeom = GeometryParams{};
                 best.rwGeom.shape = static_cast<uint32_t>(GeometryShape::Sphere);
                 best.rwGeom.radius = r;
@@ -156,7 +156,7 @@ SceneHit traceScene(const Vec3& ro, const Vec3& rd) noexcept {
                 best.p = hp;
                 best.n = enterN;
                 best.obj = SceneObjectId::SkinEarWedge;
-                best.optical = getMaterialPreset(MaterialPreset::HumanSkin);
+                best.optical = getMaterialPreset(MaterialPreset::HumanSkin, kMeterUnits);
                 const float localThick = std::max(0.0010f, 0.0012f + slope * (hp.x - xMin));
                 best.rwGeom = GeometryParams{};
                 best.rwGeom.shape = static_cast<uint32_t>(GeometryShape::ThinWedge);
@@ -189,7 +189,7 @@ SceneHit traceScene(const Vec3& ro, const Vec3& rd) noexcept {
                         best.p = hp;
                         best.n = normalize(Vec3{hp.x - cx, 0.0f, hp.z});
                         best.obj = SceneObjectId::WaxCylinder;
-                        best.optical = getMaterialPreset(MaterialPreset::CandleWax);
+                        best.optical = getMaterialPreset(MaterialPreset::CandleWax, kMeterUnits);
                         best.rwGeom = GeometryParams{};
                         best.rwGeom.shape = static_cast<uint32_t>(GeometryShape::Cylinder);
                         best.rwGeom.radius = r;
@@ -210,7 +210,7 @@ SceneHit traceScene(const Vec3& ro, const Vec3& rd) noexcept {
                     best.p = hp;
                     best.n = {0.0f, 1.0f, 0.0f};
                     best.obj = SceneObjectId::WaxCylinder;
-                    best.optical = getMaterialPreset(MaterialPreset::CandleWax);
+                    best.optical = getMaterialPreset(MaterialPreset::CandleWax, kMeterUnits);
                     best.rwGeom = GeometryParams{};
                     best.rwGeom.shape = static_cast<uint32_t>(GeometryShape::ThinSlab);
                     best.rwGeom.thickness = 0.025f;
@@ -231,7 +231,7 @@ SceneHit traceScene(const Vec3& ro, const Vec3& rd) noexcept {
                 best.p = hp;
                 best.n = {0.0f, 1.0f, 0.0f};
                 best.obj = SceneObjectId::MarblePedestal;
-                best.optical = getMaterialPreset(MaterialPreset::WhiteMarble);
+                best.optical = getMaterialPreset(MaterialPreset::WhiteMarble, kMeterUnits);
                 best.rwGeom = GeometryParams{};
                 best.rwGeom.shape = static_cast<uint32_t>(GeometryShape::SemiInfiniteSlab);
                 best.geom = describeGeometry(best.rwGeom);

@@ -14,6 +14,7 @@ namespace cybssrdf {
 // Weights for the combined CyBSSRDF loss (identical on CPU and GPU Slang kernel):
 //   L = wNll * L_nll + wFront * L_relL2_front + wBack * L_relL2_back
 //     + wFar * L_relL2_far + wEnergy * L_energy + wOrder * L_order
+// The L_relL2 terms are relative squared errors whose minimum is the mean of noisy targets (see loss.cpp).
 struct BssrdfLossWeights {
     float wNll = 0.25f;
     float wFront = 1.0f;
@@ -21,7 +22,7 @@ struct BssrdfLossWeights {
     float wFar = 0.5f;       // Chromatic near/far lobe separation
     float wEnergy = 4.0f;    // Energy conservation penalty max(0, albedo_eff - energyCap)^2
     float wOrder = 0.02f;    // Gentle lobe ordering: sigma0 <= sigma1
-    float relL2Eps = 0.15f;  // Denominator epsilon in RelativeL2 (balanced for 0..1 backlit targets)
+    float relL2Eps = 0.15f;  // Epsilon of the relative errors: value^2 + eps (balanced for 0..1 backlit targets)
     float uvClamp = 8.0f;    // Clamp extreme outlier walk offsets for NLL stability
 };
 

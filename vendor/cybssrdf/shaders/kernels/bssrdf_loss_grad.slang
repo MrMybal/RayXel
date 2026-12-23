@@ -31,10 +31,20 @@ struct BssrdfLossGradPC {
 [[vk::binding(2, 0)]] RWStructuredBuffer<float>               gOutGrads;    // [N * 16] for recordTrainBackward
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4>              gSampleLoss;  // [N]: (total, nll, frontRelL2, backRelL2)
 
+// (loss, gradient) of the relative squared error of `value`. Same as relativeError in loss.cpp: its gradient cancels
+// out at the mean of noisy targets.
+float2 relativeError(float value, float t, float eps) {
+    float root = sqrt(eps);
+    float diff = value - t;
+    float logTerm = log(1.0 + diff * (value + t) / (t * t + eps));
+    float atanTerm = atan(root * diff / (eps + value * t));
+    return float2(logTerm - (2.0 * t / root) * atanTerm, 2.0 * diff / (value * value + eps));
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void mainBssrdfLossGrad(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
+void mainBssrdfLossGrad(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+    uint idx = cynnlLinearThreadIndex(groupId, groupThreadId, 64u); // the dispatch may be folded into rows
     if (idx >= pc.sampleCount) {
         return;
     }
@@ -143,7 +153,7 @@ void mainBssrdfLossGrad(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 3. Chromatic RelativeL2 (front, backlit, far-lobe) + Energy Conservation Penalty
+    // 3. Chromatic relative error (front, backlit, far-lobe) + Energy Conservation Penalty
     float tFront[3] = {tgt.targetFrontR, tgt.targetFrontG, tgt.targetFrontB};
     float tBack[3]  = {tgt.targetBackR,  tgt.targetBackG,  tgt.targetBackB};
     float tFar[3]   = {tgt.targetFarR,   tgt.targetFarG,   tgt.targetFarB};
@@ -156,26 +166,19 @@ void mainBssrdfLossGrad(uint3 tid : SV_DispatchThreadID) {
         float dL_dw = 0.0;
 
         {
-            float t = tFront[c];
-            float denom = t * t + pc.relL2Eps;
-            float diff = R[c] - t;
-            lossFront += inv3 * (diff * diff) / denom;
-            dL_dR += pc.wFront * inv3 * (2.0 * diff / denom);
+            float2 e = relativeError(R[c], tFront[c], pc.relL2Eps);
+            lossFront += inv3 * e.x;
+            dL_dR += pc.wFront * inv3 * e.y;
         }
         {
-            float t = tBack[c];
-            float denom = t * t + pc.relL2Eps;
-            float diff = T[c] - t;
-            lossBack += inv3 * (diff * diff) / denom;
-            dL_dT += pc.wBack * inv3 * (2.0 * diff / denom);
+            float2 e = relativeError(T[c], tBack[c], pc.relL2Eps);
+            lossBack += inv3 * e.x;
+            dL_dT += pc.wBack * inv3 * e.y;
         }
         {
-            float t = tFar[c];
-            float denom = t * t + pc.relL2Eps;
-            float pred = R[c] * wFar[c];
-            float diff = pred - t;
-            lossFar += inv3 * (diff * diff) / denom;
-            float dL_dPred = pc.wFar * inv3 * (2.0 * diff / denom);
+            float2 e = relativeError(R[c] * wFar[c], tFar[c], pc.relL2Eps);
+            lossFar += inv3 * e.x;
+            float dL_dPred = pc.wFar * inv3 * e.y;
             dL_dR += dL_dPred * wFar[c];
             dL_dw += dL_dPred * R[c];
         }

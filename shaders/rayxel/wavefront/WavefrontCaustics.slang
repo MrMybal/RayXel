@@ -2,6 +2,7 @@ import rayxel.common.Bindless;
 import rayxel.common.Sampling;
 import rayxel.common.SurfaceFrame;
 import rayxel.common.RayXelScene;
+import rayxel.common.PrimaryRay;
 import rayxel.material.SlabInterface;
 import rayxel.material.OpenPbrBsdf;
 import rayxel.material.MaterialSampling;
@@ -19,6 +20,16 @@ float3 sampleConeUniform(float3 axis, float cosMax, float2 u, out float solidAng
     float3 t, b;
     buildOrthonormalBasis(axis, t, b);
     return normalize(t * (cos(phi) * sinTheta) + b * (sin(phi) * sinTheta) + axis * cosTheta);
+}
+
+// Cosine of the cone around a caster seen from a point, as used to aim the photons.
+float casterCone(float3 from, float4 caster, out float3 axis) {
+    float radius = max(caster.w * 1.04, 0.01);
+    float3 to = caster.xyz - from;
+    float dist = length(to);
+    axis = to / max(dist, 1e-6);
+    float sinMax = clamp(radius / max(dist, radius * 1.001), 0.0, 0.9999);
+    return sqrt(max(0.0, 1.0 - sinMax * sinMax));
 }
 
 // Emits a specular caustic photon from an analytical light targeted toward specular casters
@@ -117,10 +128,27 @@ void csWavefrontTraceCausticPhotons(uint3 tid : SV_DispatchThreadID) {
         float2 u = rng.nextFloat2();
         float r = sqrt(u.x) * casterRadius;
         float phi = kTwoPi * u.y;
-        ro = casterCenter - dir * (casterRadius + 0.5) + (lt * cos(phi) + lb * sin(phi)) * r;
+        // Start far away: what stands between the sun and the caster has to stop the photon.
+        ro = casterCenter - dir * (casterRadius + 1000.0) + (lt * cos(phi) + lb * sin(phi)) * r;
         rd = dir;
-        flux = col * (kPi * casterRadius * casterRadius * invN);
+        flux = col * (kPi * casterRadius * casterRadius * invN * cloudTransmission(*p.environment, casterCenter, -dir));
     }
+    // Each caster gets its own photons. Where the beams overlap, share the flux between them.
+    uint beams = 0u;
+    for (uint i = 0u; i < casterCount; ++i) {
+        float4 other = np.nccCasters[i];
+        if (lType == kLightDirectional) {
+            float3 offset = other.xyz - ro;
+            offset -= rd * dot(offset, rd);
+            float radius = max(other.w * 1.04, 0.01);
+            beams += dot(offset, offset) <= radius * radius ? 1u : 0u;
+        } else {
+            float3 axis;
+            float cosMax = casterCone(ro, other, axis);
+            beams += dot(rd, axis) >= cosMax ? 1u : 0u;
+        }
+    }
+    flux /= float(max(beams, 1u));
 
     if (!all(isfinite(flux)) || max(flux.x, max(flux.y, flux.z)) <= 1e-10) return;
 
@@ -138,9 +166,11 @@ void csWavefrontTraceCausticPhotons(uint3 tid : SV_DispatchThreadID) {
         ray.TMax = p.camera.forwardAndFar.w;
 
         RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, tlasRay(ray, p.camera.originAndNear.xyz));
         while (q.Proceed()) {
-            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                acceptCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
+                                q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics())) {
                 q.CommitNonOpaqueTriangleHit();
             }
         }
@@ -165,13 +195,10 @@ void csWavefrontTraceCausticPhotons(uint3 tid : SV_DispatchThreadID) {
         float3 bary = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
         float3 pLocal = v0.position * bary.x + v1.position * bary.y + v2.position * bary.z;
         float3 nLocal = v0.normal * bary.x + v1.normal * bary.y + v2.normal * bary.z;
-        float3 posCamRel = mulMat4Point(inst.modelMatrix, pLocal);
+        float3 posCamRel = cameraPoint(inst.modelMatrix, pLocal, p.camera.originAndNear.xyz);
         float3 posWorld = posCamRel + np.cameraWorld;
 
-        float3 p0w = mulMat4Point(inst.modelMatrix, v0.position);
-        float3 p1w = mulMat4Point(inst.modelMatrix, v1.position);
-        float3 p2w = mulMat4Point(inst.modelMatrix, v2.position);
-        float3 geomN = normalize(cross(p1w - p0w, p2w - p0w));
+        float3 geomN = transformNormalInvTranspose(inst.invModelMatrix, cross(v1.position - v0.position, v2.position - v0.position));
         if (dot(geomN, -rd) < 0.0) geomN = -geomN;
 
         float3 N = transformNormalInvTranspose(inst.invModelMatrix, nLocal);
@@ -182,12 +209,23 @@ void csWavefrontTraceCausticPhotons(uint3 tid : SV_DispatchThreadID) {
         ensureShadingFrameFacesView(wo, N, T, B);
 
         uint matIdx = (mesh.triMaterials != nullptr) ? mesh.triMaterials[primIdx] : inst.materialIndex;
-        GpuMaterial mat = p.materials[matIdx];
+        float2 uv = float2(v0.u, v0.v) * bary.x + float2(v1.u, v1.v) * bary.y + float2(v2.u, v2.v) * bary.z;
+        // Same textured parameters as the paths, so both sides agree on what is a caster.
+        GpuMaterial mat = resolveMaterialTextures(p.materials[matIdx], uv, N, T, B, 0.0).mat;
         float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
         float roughness = clamp(mat.baseParams.y, 0.0, 1.0);
         float transW = clamp(mat.diffuseAndSubsurface.y, 0.0, 1.0);
 
         bool isSpecularCaster = (transW > 0.3) || (metallic > 0.8 && roughness < 0.06);
+        if (!frontFace && transW > 0.0) flux *= exp(-computeBeerLambertSigmaA(mat) * q.CommittedRayT());
+
+        if ((mat.surfaceFlags & 8u) != 0u && transW > 0.0) {
+            // Light crosses this sheet without bending: neither a caster nor the receiver.
+            flux *= transW;
+            ro = offsetRayOrigin(posCamRel, geomN, -1.0);
+            continue;
+        }
+        if (!hitSpecular) flux *= lightFalloff(l, posCamRel, true);
 
         if (!isSpecularCaster) {
             // Deposit caustic photon if we passed through >= 1 specular caster (L S+ D)

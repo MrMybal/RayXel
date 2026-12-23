@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REQUIRED_CYSOKL = (0, 3, 1)
+REQUIRED_CYSOKL = (0, 4, 0)
 REQUIRED_CYSOKL_TEXT = ".".join(map(str, REQUIRED_CYSOKL))
 
 

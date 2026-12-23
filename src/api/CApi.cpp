@@ -2,6 +2,7 @@
 
 #include "rayxel/RayXel.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -46,14 +47,23 @@ RxStatus mapStatus(const rayxel::Status& st) noexcept {
     }
 }
 
+template <class T>
+bool isFinite3(const T* v) noexcept {
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
 } // namespace
+
+// No C++ exception may cross the C boundary: the caller could not catch it.
+#define RX_GUARDED catch (const std::bad_alloc&) { return RX_ERR_RUNTIME; } \
+                   catch (...) { return RX_ERR_RUNTIME; }
 
 extern "C" {
 
 uint32_t rxGetApiVersion(void) { return RX_C_API_VERSION; }
 const char* rxGetVersionString(void) { return rayxel::versionString(); }
 
-RxStatus rxCreateContext(const RxContextDesc* desc, RxContext* outCtx) {
+RxStatus rxCreateContext(const RxContextDesc* desc, RxContext* outCtx) try {
     if (!desc || !outCtx) return RX_ERR_INVALID_ARG;
     if (desc->apiVersion != 0u && desc->apiVersion != RX_C_API_VERSION) return RX_ERR_INVALID_ARG;
 
@@ -81,7 +91,7 @@ RxStatus rxCreateContext(const RxContextDesc* desc, RxContext* outCtx) {
     }
     *outCtx = c;
     return RX_OK;
-}
+} RX_GUARDED
 
 void rxDestroyContext(RxContext ctx) {
     if (!ctx) return;
@@ -102,27 +112,27 @@ uint64_t rxContextGetValidationErrorCount(RxContext ctx) {
     return ctx->device->validationErrorCount();
 }
 
-RxStatus rxCreateScene(RxContext ctx, RxScene* outScene) {
+RxStatus rxCreateScene(RxContext ctx, RxScene* outScene) try {
     if (!ctx || !ctx->device || !outScene) return RX_ERR_INVALID_ARG;
     auto* s = new RxScene_T();
     s->ctx = ctx;
     s->scene = std::make_unique<rayxel::scene::Scene>(*ctx->device);
     *outScene = s;
     return RX_OK;
-}
+} RX_GUARDED
 
 void rxDestroyScene(RxScene scene) {
     delete scene;
 }
 
-RxStatus rxScenePopulateCornellBox(RxScene scene) {
+RxStatus rxScenePopulateCornellBox(RxScene scene) try {
     if (!scene || !scene->scene) return RX_ERR_INVALID_ARG;
     return mapStatus(rayxel::scene::populateCornellBoxScene(*scene->scene));
-}
+} RX_GUARDED
 
 RxStatus rxSceneAddMesh(RxScene scene, const RxVertex* vertices, uint32_t vertexCount,
                         const uint32_t* indices, uint32_t indexCount,
-                        const char* debugName, RxHandle* outMesh) {
+                        const char* debugName, RxHandle* outMesh) try {
     if (!scene || !scene->scene || !vertices || !indices || !outMesh) return RX_ERR_INVALID_ARG;
     rayxel::scene::MeshDesc md{};
     md.debugName = debugName ? debugName : "Mesh";
@@ -137,9 +147,9 @@ RxStatus rxSceneAddMesh(RxScene scene, const RxVertex* vertices, uint32_t vertex
     scene->meshes.push_back(r.value());
     *outMesh = id;
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxSceneAddMaterial(RxScene scene, const RxMaterialDesc* desc, RxHandle* outMaterial) {
+RxStatus rxSceneAddMaterial(RxScene scene, const RxMaterialDesc* desc, RxHandle* outMaterial) try {
     if (!scene || !scene->scene || !desc || !outMaterial) return RX_ERR_INVALID_ARG;
     rayxel::scene::MaterialDesc md{};
     md.baseColor = {desc->baseColor[0], desc->baseColor[1], desc->baseColor[2]};
@@ -162,17 +172,16 @@ RxStatus rxSceneAddMaterial(RxScene scene, const RxMaterialDesc* desc, RxHandle*
     scene->materials.push_back(r.value());
     *outMaterial = id;
     return RX_OK;
-}
+} RX_GUARDED
 
 RxStatus rxSceneAddInstance(RxScene scene, RxHandle mesh, RxHandle material,
                             const float* colMajorMat4, uint32_t objectId,
-                            RxHandle* outInstance) {
-    if (!scene || !scene->scene || mesh >= scene->meshes.size()) return RX_ERR_INVALID_ARG;
+                            RxHandle* outInstance) try {
+    if (!scene || !scene->scene || mesh >= scene->meshes.size() ||
+        (material != RX_INVALID_HANDLE && material >= scene->materials.size())) return RX_ERR_INVALID_ARG;
     rayxel::scene::InstanceDesc id{};
     id.mesh = scene->meshes[mesh];
-    if (material != RX_INVALID_HANDLE && material < scene->materials.size()) {
-        id.material = scene->materials[material];
-    }
+    if (material != RX_INVALID_HANDLE) id.material = scene->materials[material];
     if (colMajorMat4) {
         std::memcpy(id.transform.m.data(), colMajorMat4, 16u * sizeof(float));
     }
@@ -184,10 +193,11 @@ RxStatus rxSceneAddInstance(RxScene scene, RxHandle mesh, RxHandle material,
     scene->instances.push_back(r.value());
     if (outInstance) *outInstance = handle;
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxSceneAddLight(RxScene scene, const RxLightDesc* desc, RxHandle* outLight) {
-    if (!scene || !scene->scene || !desc) return RX_ERR_INVALID_ARG;
+RxStatus rxSceneAddLight(RxScene scene, const RxLightDesc* desc, RxHandle* outLight) try {
+    if (!scene || !scene->scene || !desc || static_cast<unsigned>(desc->type) > RX_LIGHT_SPOT)
+        return RX_ERR_INVALID_ARG;
     rayxel::scene::LightDesc ld{};
     ld.type = static_cast<rayxel::scene::LightType>(desc->type);
     ld.position = {desc->position[0], desc->position[1], desc->position[2]};
@@ -206,9 +216,9 @@ RxStatus rxSceneAddLight(RxScene scene, const RxLightDesc* desc, RxHandle* outLi
     scene->lights.push_back(r.value());
     if (outLight) *outLight = handle;
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxSceneSetDof(RxScene scene, RxDofMode mode, float apertureRadius, float focusDistance) {
+RxStatus rxSceneSetDof(RxScene scene, RxDofMode mode, float apertureRadius, float focusDistance) try {
     if (!scene || !scene->scene || static_cast<unsigned>(mode) > RX_DOF_NEURAL_PT ||
         !std::isfinite(apertureRadius) || apertureRadius < 0 ||
         !std::isfinite(focusDistance) || focusDistance < .01f) return RX_ERR_INVALID_ARG;
@@ -218,11 +228,14 @@ RxStatus rxSceneSetDof(RxScene scene, RxDofMode mode, float apertureRadius, floa
     cam.focusDistance = focusDistance;
     scene->scene->setCamera(cam);
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxSceneSetCamera(RxScene scene, const RxCameraDesc* desc) {
-    if (!scene || !scene->scene || !desc) return RX_ERR_INVALID_ARG;
+RxStatus rxSceneSetCamera(RxScene scene, const RxCameraDesc* desc) try {
+    if (!scene || !scene->scene || !desc || !isFinite3(desc->position) || !isFinite3(desc->target) ||
+        !isFinite3(desc->up) || !(desc->verticalFovDeg > 0.0f && desc->verticalFovDeg < 180.0f))
+        return RX_ERR_INVALID_ARG;
     rayxel::scene::CameraDesc cd{};
+    cd.dofMode = scene->scene->camera().dofMode; // chosen by rxSceneSetDof
     cd.position = {desc->position[0], desc->position[1], desc->position[2]};
     cd.target = {desc->target[0], desc->target[1], desc->target[2]};
     cd.up = {desc->up[0], desc->up[1], desc->up[2]};
@@ -232,9 +245,9 @@ RxStatus rxSceneSetCamera(RxScene scene, const RxCameraDesc* desc) {
     cd.exposure = desc->exposure > 0.0f ? desc->exposure : 1.0f;
     scene->scene->setCamera(cd);
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxCreateSession(RxContext ctx, RxSession* outSession) {
+RxStatus rxCreateSession(RxContext ctx, RxSession* outSession) try {
     if (!ctx || !ctx->device || !outSession) return RX_ERR_INVALID_ARG;
     auto sess = std::make_unique<rayxel::render::RenderSession>(*ctx->device);
     if (auto st = sess->initialize(ctx->shaderDir); !st) {
@@ -248,7 +261,7 @@ RxStatus rxCreateSession(RxContext ctx, RxSession* outSession) {
     s->session = std::move(sess);
     *outSession = s;
     return RX_OK;
-}
+} RX_GUARDED
 
 void rxDestroySession(RxSession session) {
     delete session;
@@ -256,7 +269,9 @@ void rxDestroySession(RxSession session) {
 
 static RxStatus renderStep(RxSession session, RxScene scene, const RxRenderSettings* settings,
                            uint32_t ndlScale, RxRenderStats* outStats) {
-    if (!session || !session->session || !scene || !scene->scene || !settings) return RX_ERR_INVALID_ARG;
+    if (!session || !session->session || !scene || !scene->scene || !settings ||
+        static_cast<unsigned>(settings->toneMap) > RX_TONEMAP_FILMIC ||
+        static_cast<unsigned>(settings->displayAov) > RX_AOV_RAW_COMBINED) return RX_ERR_INVALID_ARG;
     rayxel::render::RenderSettings rs{};
     rs.width = settings->width;
     rs.height = settings->height;
@@ -303,27 +318,28 @@ static RxStatus renderStep(RxSession session, RxScene scene, const RxRenderSetti
 }
 
 RxStatus rxSessionRenderStep(RxSession session, RxScene scene, const RxRenderSettings* settings,
-                             RxRenderStats* outStats) {
+                             RxRenderStats* outStats) try {
     return renderStep(session, scene, settings, 0, outStats);
-}
+} RX_GUARDED
 
 RxStatus rxSessionRenderCyNdlStep(RxSession session, RxScene scene, const RxRenderSettings* settings,
-                                  uint32_t inferenceScale, RxRenderStats* outStats) {
+                                  uint32_t inferenceScale, RxRenderStats* outStats) try {
     if (inferenceScale != 1 && inferenceScale != 2 && inferenceScale != 4) return RX_ERR_INVALID_ARG;
     return renderStep(session, scene, settings, inferenceScale, outStats);
-}
+} RX_GUARDED
 
-RxStatus rxSessionReadDisplayRgba8(RxSession session, uint8_t* dstBuffer, size_t dstBytes) {
+RxStatus rxSessionReadDisplayRgba8(RxSession session, uint8_t* dstBuffer, size_t dstBytes) try {
     if (!session || !session->session || !dstBuffer) return RX_ERR_INVALID_ARG;
     std::vector<rayxel::u8> tmp;
     if (auto st = session->session->readDisplayRgba8(tmp); !st) return mapStatus(st);
     if (dstBytes < tmp.size()) return RX_ERR_INVALID_ARG;
     std::memcpy(dstBuffer, tmp.data(), tmp.size());
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxSessionReadAovRgba32f(RxSession session, RxAovType aov, float* dstBuffer, size_t dstFloats) {
-    if (!session || !session->session || !dstBuffer) return RX_ERR_INVALID_ARG;
+RxStatus rxSessionReadAovRgba32f(RxSession session, RxAovType aov, float* dstBuffer, size_t dstFloats) try {
+    if (!session || !session->session || !dstBuffer ||
+        static_cast<unsigned>(aov) > RX_AOV_RAW_COMBINED) return RX_ERR_INVALID_ARG;
     std::vector<rayxel::f32> tmp;
     if (auto st = session->session->readAovRgba32f(static_cast<rayxel::render::AovType>(aov), tmp); !st) {
         return mapStatus(st);
@@ -331,31 +347,31 @@ RxStatus rxSessionReadAovRgba32f(RxSession session, RxAovType aov, float* dstBuf
     if (dstFloats < tmp.size()) return RX_ERR_INVALID_ARG;
     std::memcpy(dstBuffer, tmp.data(), tmp.size() * sizeof(float));
     return RX_OK;
-}
+} RX_GUARDED
 
-RxStatus rxSessionDenoiseOidn(RxSession session, uint32_t forceCpu) {
+RxStatus rxSessionDenoiseOidn(RxSession session, uint32_t forceCpu) try {
     if (!session || !session->session) return RX_ERR_INVALID_ARG;
     return mapStatus(session->session->denoiseOidn(forceCpu != 0));
-}
+} RX_GUARDED
 
-RxStatus rxSessionDenoiseOidnFast(RxSession session, uint32_t forceCpu) {
+RxStatus rxSessionDenoiseOidnFast(RxSession session, uint32_t forceCpu) try {
     if (!session || !session->session) return RX_ERR_INVALID_ARG;
     return mapStatus(session->session->denoiseOidn(forceCpu != 0, true));
-}
+} RX_GUARDED
 
-RxStatus rxSessionSavePpm(RxSession session, const char* filePath) {
+RxStatus rxSessionSavePpm(RxSession session, const char* filePath) try {
     if (!session || !session->session || !filePath) return RX_ERR_INVALID_ARG;
     return mapStatus(session->session->saveDisplayPpm(filePath));
-}
+} RX_GUARDED
 
-RxStatus rxSessionSaveHdr(RxSession session, const char* filePath) {
+RxStatus rxSessionSaveHdr(RxSession session, const char* filePath) try {
     if (!session || !session->session || !filePath) return RX_ERR_INVALID_ARG;
     return mapStatus(session->session->saveCombinedHdr(filePath));
-}
+} RX_GUARDED
 
-RxStatus rxSessionSaveExr(RxSession session, const char* filePath) {
+RxStatus rxSessionSaveExr(RxSession session, const char* filePath) try {
     if (!session || !session->session || !filePath) return RX_ERR_INVALID_ARG;
     return mapStatus(session->session->saveMultiLayerExr(filePath));
-}
+} RX_GUARDED
 
 } // extern "C"

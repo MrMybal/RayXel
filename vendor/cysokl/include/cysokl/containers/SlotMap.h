@@ -52,6 +52,25 @@ public:
         reserve(reserveCount);
     }
 
+    SlotMap(const SlotMap&) = default;
+    SlotMap& operator=(const SlotMap&) = default;
+    /// Takes the values, the slots and the allocator: handles now belong to this map. `other` is
+    /// left empty, without any slot, and can be used again like a new map.
+    SlotMap(SlotMap&& other) noexcept
+        : slots_(std::move(other.slots_)), values_(std::move(other.values_)), owners_(std::move(other.owners_)),
+          freeHead_(std::exchange(other.freeHead_, kNoFree)), retired_(std::exchange(other.retired_, 0)) {}
+    SlotMap& operator=(SlotMap&& other) noexcept {
+        if (this != &other) {
+            slots_ = std::move(other.slots_);
+            values_ = std::move(other.values_);
+            owners_ = std::move(other.owners_);
+            freeHead_ = std::exchange(other.freeHead_, kNoFree);
+            retired_ = std::exchange(other.retired_, 0);
+        }
+        return *this;
+    }
+    ~SlotMap() = default;
+
     [[nodiscard]] usize size() const noexcept { return values_.size(); }
     [[nodiscard]] bool empty() const noexcept { return values_.empty(); }
     /// Slots ever created (live + free + retired).

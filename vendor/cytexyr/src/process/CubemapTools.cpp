@@ -1,5 +1,7 @@
 #include "cytexyr/process/CubemapTools.h"
+#include "detail/FiniteValues.h"
 #include "detail/Trace.h"
+#include "simd/SimdDispatch.h"
 
 #include <algorithm>
 #include <cmath>
@@ -137,6 +139,40 @@ void sampleCubeFace(const float* face, std::uint32_t n, float s, float t, float 
     }
 }
 
+/// True when the values carry the sRGB curve: averages are taken on decoded ones, as for mips.
+bool srgbEncoded(const Image& image) noexcept {
+    return image.usage() != TextureUsage::normalMap && image.colorSpace() != ColorSpace::data &&
+           transferFunctionOf(image.colorSpace()) == TransferFunction::srgb;
+}
+
+/// Mip 0 of `source` as rgba32Float values that can be interpolated: `source` itself when it
+/// already is, `storage` (converted, linear, without NaN nor infinity) otherwise.
+Status filterableSource(const Image& source, Image& storage, const Image*& out) {
+    out = &source;
+    if (source.format() != PixelFormat::rgba32Float) {
+        CYTEXYR_RETURN_IF_ERROR(toRgba32f(source, storage));
+        out = &storage;
+    }
+    const bool decode = srgbEncoded(source);
+    const simd::KernelTable& k = simd::kernels(CpuBackend::automatic);
+    for (std::uint32_t layer = 0; layer < out->layers(); ++layer) {
+        const std::size_t floats = out->data(layer, 0).size() / 4;
+        if (!decode && detail::allSummable(out->pixelsF(layer), floats)) {
+            continue;
+        }
+        if (out != &storage) {
+            storage = source;
+            out = &storage;
+        }
+        detail::makeFinite(storage.pixelsF(layer), floats);
+        if (decode) {
+            k.decodeSrgbRgba(storage.pixelsF(layer), floats / 4);
+            detail::makeFinite(storage.pixelsF(layer), floats); // the curve raises large values further
+        }
+    }
+    return Status::success();
+}
+
 bool isCube(const Image& image) noexcept {
     return image.dimension() == TextureDimension::textureCube ||
            image.dimension() == TextureDimension::textureCubeArray;
@@ -151,11 +187,8 @@ Status equirectToCubemap(const Image& equirect, std::uint32_t faceSize, Image& c
         return Status(StatusCode::invalidArgument, "invalid equirect source or face size");
     }
     Image src;
-    const Image* srcPtr = &equirect;
-    if (equirect.format() != PixelFormat::rgba32Float) {
-        CYTEXYR_RETURN_IF_ERROR(toRgba32f(equirect, src));
-        srcPtr = &src;
-    }
+    const Image* srcPtr = nullptr;
+    CYTEXYR_RETURN_IF_ERROR(filterableSource(equirect, src, srcPtr));
     ImageDesc d;
     d.dimension = TextureDimension::textureCube;
     d.format = PixelFormat::rgba32Float;
@@ -171,6 +204,8 @@ Status equirectToCubemap(const Image& equirect, std::uint32_t faceSize, Image& c
     const std::uint32_t h = srcPtr->height();
     const std::uint32_t n = std::max(1u, options.samplesPerAxis);
     const float invSamples = 1.0f / static_cast<float>(n * n);
+    const bool encode = srgbEncoded(equirect);
+    const simd::KernelTable& k = simd::kernels(CpuBackend::automatic);
     parallelForRange(options.jobs, 6 * faceSize, 1, [&](std::uint32_t begin, std::uint32_t end) {
         for (std::uint32_t row = begin; row < end; ++row) {
             const std::uint32_t f = row / faceSize;
@@ -198,6 +233,9 @@ Status equirectToCubemap(const Image& equirect, std::uint32_t faceSize, Image& c
                     dst[x * 4 + static_cast<std::uint32_t>(c)] = acc[c] * invSamples;
                 }
             }
+            if (encode) {
+                k.encodeSrgbRgba(dst, faceSize);
+            }
         }
     });
     cube = std::move(result);
@@ -211,11 +249,8 @@ Status cubemapToEquirect(const Image& cube, std::uint32_t width, std::uint32_t h
         return Status(StatusCode::invalidArgument, "cubemapToEquirect needs an uncompressed cubemap");
     }
     Image src;
-    const Image* c = &cube;
-    if (cube.format() != PixelFormat::rgba32Float) {
-        CYTEXYR_RETURN_IF_ERROR(toRgba32f(cube, src));
-        c = &src;
-    }
+    const Image* c = nullptr;
+    CYTEXYR_RETURN_IF_ERROR(filterableSource(cube, src, c));
     ImageDesc d;
     d.format = PixelFormat::rgba32Float;
     d.width = width;
@@ -227,6 +262,8 @@ Status cubemapToEquirect(const Image& cube, std::uint32_t width, std::uint32_t h
     const std::uint32_t n = c->width();
     const std::uint32_t ss = std::max(1u, options.samplesPerAxis);
     const float invSamples = 1.0f / static_cast<float>(ss * ss);
+    const bool encode = srgbEncoded(cube);
+    const simd::KernelTable& kernels = simd::kernels(CpuBackend::automatic);
     parallelForRange(options.jobs, height, 1, [&](std::uint32_t begin, std::uint32_t end) {
         for (std::uint32_t y = begin; y < end; ++y) {
             float* dst = result.pixelsF() + static_cast<std::size_t>(y) * width * 4;
@@ -252,6 +289,9 @@ Status cubemapToEquirect(const Image& cube, std::uint32_t width, std::uint32_t h
                 for (int k = 0; k < 4; ++k) {
                     dst[x * 4 + static_cast<std::uint32_t>(k)] = acc[k] * invSamples;
                 }
+            }
+            if (encode) {
+                kernels.encodeSrgbRgba(dst, width);
             }
         }
     });
@@ -287,10 +327,16 @@ Status fixCubemapEdges(Image& cube, std::uint32_t mip) {
         return Texel{static_cast<std::uint32_t>(face), clampI(s2), clampI(t2)};
     };
     const float eps = 0.25f / fn;
+    const bool srgb = srgbEncoded(cube);
+    const simd::KernelTable& k = simd::kernels(CpuBackend::automatic);
     for (std::uint32_t base = 0; base + 6 <= cube.layers(); base += 6) {
         std::vector<float> orig(6 * faceFloats);
         for (std::uint32_t f = 0; f < 6; ++f) {
             std::copy_n(cube.pixelsF(base + f, mip), faceFloats, orig.data() + f * faceFloats);
+        }
+        if (srgb) {
+            detail::makeFinite(orig.data(), orig.size());
+            k.decodeSrgbRgba(orig.data(), orig.size() / 4);
         }
         const auto at = [&](const Texel& t) {
             return orig.data() + t.face * faceFloats + (static_cast<std::size_t>(t.y) * n + t.x) * 4;
@@ -306,6 +352,9 @@ Status fixCubemapEdges(Image& cube, std::uint32_t mip) {
                 float* p = cube.pixelsF(base + f, mip);
                 for (int c = 0; c < 4; ++c) {
                     p[c] = avg[c] / 6.0f;
+                }
+                if (srgb) {
+                    k.encodeSrgbRgba(p, 1);
                 }
             }
             continue;
@@ -354,6 +403,9 @@ Status fixCubemapEdges(Image& cube, std::uint32_t mip) {
                     float* d = dstFace + (static_cast<std::size_t>(y) * n + x) * 4;
                     for (int c = 0; c < 4; ++c) {
                         d[c] = avg[c] / static_cast<float>(count);
+                    }
+                    if (srgb) {
+                        k.encodeSrgbRgba(d, 1);
                     }
                 }
             }

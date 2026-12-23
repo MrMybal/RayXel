@@ -26,8 +26,10 @@ enum class NccPreset : uint8_t {
 // Configuration of the multi-scale spatial hash-grid photon density estimator
 // and explicit negative sampler (ResolveCausticTargets).
 struct NccDensityConfig {
-    uint32_t fineTableSize = 65536u;       // Power of two (fine spatial hash table slots)
-    uint32_t coarseTableSize = 32768u;     // Power of two (coarse 2x spatial hash table slots)
+    // Slots of the fine and coarse (2x) hash tables, powers of two. makePresetConfig() sizes them for its
+    // box with recommendedTableSize(): do the same after a change of the box or of fineCellSize.
+    uint32_t fineTableSize = 65536u;
+    uint32_t coarseTableSize = 32768u;
     float fineCellSize = 0.025f;           // Fine voxel size in scene units (r_eff = s / sqrt(pi))
     uint32_t minFinePhotons = 4u;          // Below this count, blend smoothly toward 2x coarse cell
     float maxIrradianceClamp = 64.0f;      // Anti-firefly clamp on estimated E_hat (per channel)
@@ -77,6 +79,9 @@ struct NccConfig {
 };
 
 [[nodiscard]] NccConfig makePresetConfig(NccPreset preset, const NccSpaceParams& space = {}) noexcept;
+// Slots of a photon hash table with cells of `cellSize` (coarse table: twice fineCellSize) that is at most
+// 60 % full when the largest face of the box is lit everywhere. From 32768 to 262144: a power of two.
+[[nodiscard]] uint32_t recommendedTableSize(const NccSpaceParams& space, float cellSize) noexcept;
 [[nodiscard]] Status validateNccConfig(const NccConfig& cfg);
 [[nodiscard]] cynnl::NetworkConfig buildNetworkConfig(const NccConfig& cfg);
 

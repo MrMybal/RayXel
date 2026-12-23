@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include <array>
-#include <cstring>
-#include <cynnl/core/host_allocator.hpp>
 #include <cynpg/vk/shader_source.hpp>
-#include <fstream>
 #include <string>
 #include <utility>
 
@@ -30,20 +26,13 @@ constexpr size_t kProgramCount = sizeof(kPrograms) / sizeof(kPrograms[0]);
 static_assert(sizeof(detail::kEmbeddedSpirv) / sizeof(detail::kEmbeddedSpirv[0]) == kProgramCount,
               "every program of programs.inc must be embedded");
 #endif
-int64_t programIndex(std::string_view name) noexcept {
-    for (size_t i = 0; i < kProgramCount; ++i)
-        if (name == kPrograms[i].name)
-            return int64_t(i);
-    return -1;
-}
 } // namespace
 
 std::span<const SpirvProgramInfo> spirvPrograms() noexcept {
     return {kPrograms, kProgramCount};
 }
 const SpirvProgramInfo* findSpirvProgram(std::string_view name) noexcept {
-    const int64_t i = programIndex(name);
-    return i < 0 ? nullptr : &kPrograms[i];
+    return cynnl::vk::findSpirvProgram(spirvPrograms(), name);
 }
 bool hasEmbeddedSpirv() noexcept {
     return CYNPG_EMBEDDED_SPIRV != 0;
@@ -80,91 +69,30 @@ Result<std::span<const uint32_t>> programSpirv(const cynnl::vk::VkContext& ctx,
                              "VkNpgCreateInfo::shaderSource or ExternalVkContext::shaderSource");
 }
 
-struct SpirvLibrary::Impl : cynnl::HostAllocated {
-    std::array<cynnl::Vector<uint32_t>, kProgramCount> programs;
-};
 SpirvLibrary::SpirvLibrary(const IShaderBinarySource* next)
-    : impl_(std::make_unique<Impl>()), next_(next) {}
+    : programs_(spirvPrograms()), next_(next) {}
 SpirvLibrary::~SpirvLibrary() = default;
 SpirvLibrary::SpirvLibrary(SpirvLibrary&& o) noexcept
-    : impl_(std::move(o.impl_)), next_(std::exchange(o.next_, nullptr)) {}
+    : programs_(std::move(o.programs_)), next_(std::exchange(o.next_, nullptr)) {}
 SpirvLibrary& SpirvLibrary::operator=(SpirvLibrary&& o) noexcept {
-    impl_ = std::move(o.impl_);
+    programs_ = std::move(o.programs_);
     next_ = std::exchange(o.next_, nullptr);
     return *this;
 }
 Status SpirvLibrary::add(std::string_view name, std::span<const uint32_t> words) {
-    const int64_t i = programIndex(name);
-    if (i < 0)
-        return Status::error(StatusCode::InvalidArgument, "SpirvLibrary::add: '" +
-                                                              std::string(name) +
-                                                              "' is not a CyNPG program");
-    if (auto st = cynnl::vk::validateSpirv(words, name); !st)
-        return st;
-    if (!impl_)
-        impl_ = std::make_unique<Impl>();
-    impl_->programs[size_t(i)].assign(words.begin(), words.end());
-    return {};
+    return programs_.add(name, words);
 }
 Status SpirvLibrary::addBytes(std::string_view name, std::span<const std::byte> bytes) {
-    if (bytes.size() % sizeof(uint32_t))
-        return Status::error(StatusCode::InvalidFormat,
-                             std::string(name) + ": SPIR-V size is not a multiple of 4 bytes");
-    cynnl::Vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
-    if (!words.empty())
-        std::memcpy(words.data(), bytes.data(), bytes.size());
-    return add(name, words);
+    return programs_.addBytes(name, bytes);
 }
 Result<uint32_t> SpirvLibrary::loadDirectory(const std::filesystem::path& directory,
                                              bool requireAll) {
-    std::array<cynnl::Vector<uint32_t>, kProgramCount> loaded;
-    uint32_t count = 0;
-    for (size_t i = 0; i < kProgramCount; ++i) {
-        const auto file = directory / (std::string(kPrograms[i].name) + ".spv");
-        std::ifstream in(file, std::ios::binary | std::ios::ate);
-        if (!in) {
-            if (requireAll)
-                return Status::error(StatusCode::IoError,
-                                     "SpirvLibrary::loadDirectory: cannot open " + file.string());
-            continue;
-        }
-        const std::streamoff bytes = in.tellg();
-        if (bytes <= 0 || bytes % std::streamoff(sizeof(uint32_t)))
-            return Status::error(StatusCode::InvalidFormat,
-                                 file.string() +
-                                     ": SPIR-V size is not a positive multiple of 4 bytes");
-        loaded[i].resize(size_t(bytes) / sizeof(uint32_t));
-        in.seekg(0);
-        if (!in.read(reinterpret_cast<char*>(loaded[i].data()), bytes))
-            return Status::error(StatusCode::IoError,
-                                 "SpirvLibrary::loadDirectory: cannot read " + file.string());
-        if (auto st = cynnl::vk::validateSpirv(loaded[i], file.string()); !st)
-            return st;
-        ++count;
-    }
-    if (!impl_)
-        impl_ = std::make_unique<Impl>();
-    for (size_t i = 0; i < kProgramCount; ++i)
-        if (!loaded[i].empty())
-            impl_->programs[i] = std::move(loaded[i]);
-    return count;
+    return programs_.loadDirectory(directory, requireAll);
 }
 std::span<const uint32_t> SpirvLibrary::spirv(std::string_view name) const {
-    if (const int64_t i = programIndex(name); i >= 0)
-        return impl_ ? std::span<const uint32_t>(impl_->programs[size_t(i)])
-                     : std::span<const uint32_t>{};
-    return next_ ? next_->spirv(name) : std::span<const uint32_t>{};
-}
-uint32_t SpirvLibrary::size() const noexcept {
-    uint32_t n = 0;
-    if (impl_)
-        for (const auto& p : impl_->programs)
-            n += p.empty() ? 0u : 1u;
-    return n;
-}
-void SpirvLibrary::clear() noexcept {
-    if (impl_)
-        for (auto& p : impl_->programs)
-            cynnl::Vector<uint32_t>().swap(p);
+    // A CyNPG program this library lacks is not asked to `next`: the caller then looks further.
+    if (findSpirvProgram(name) || !next_)
+        return programs_.spirv(name);
+    return next_->spirv(name);
 }
 } // namespace cynpg::vk

@@ -14,7 +14,7 @@ float2 projectToPrevNdcRestir(GpuCamera cam, float3 posInPrevCamSpace) {
     float3 prevUp = cam.prevUpAndTanY.xyz;
     float3 prevRight = normalize(cross(prevFwd, prevUp));
     float z = dot(posInPrevCamSpace, prevFwd);
-    if (z <= 1e-4) return float2(0.0);
+    if (z <= 1e-4) return float2(8.0); // behind the previous camera: no history, not the screen centre
     float x = dot(posInPrevCamSpace, prevRight) / max(z * cam.prevForwardAndTanX.w, 1e-5);
     float y = dot(posInPrevCamSpace, prevUp) / max(z * cam.prevUpAndTanY.w, 1e-5);
     return float2(x, y);
@@ -25,7 +25,10 @@ public bool acceptCandidate(GpuInstance* instances, GpuMesh* meshes, GpuMaterial
     GpuInstance inst = instances[instIdx];
     GpuMesh mesh = meshes[inst.meshIndex];
     uint matIdx = (mesh.triMaterials != nullptr) ? mesh.triMaterials[primIdx] : inst.materialIndex;
-    GpuMaterial mat = materials[matIdx];
+    return alphaCandidate(mesh, materials[matIdx], primIdx, b2);
+}
+
+bool alphaCandidate(GpuMesh mesh, GpuMaterial mat, uint primIdx, float2 b2) {
     if ((mat.surfaceFlags & kMaterialFlagAlphaMasked) == 0u) {
         return true;
     }
@@ -38,6 +41,29 @@ public bool acceptCandidate(GpuInstance* instances, GpuMesh* meshes, GpuMaterial
     float2 uv2 = float2(mesh.vertices[i2].u, mesh.vertices[i2].v);
     float2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
     return materialAlphaTestPasses(mat, uv, 0.0);
+}
+
+// Return true only for fully opaque blockers. With straight transmission
+// the product of coverage along the segment is independent of traversal order.
+public bool shadowCandidate(GpuInstance* instances, GpuMesh* meshes, GpuMaterial* materials,
+                             uint id, uint tri, float2 b, bool front, inout float weight) {
+    GpuInstance inst = instances[id];
+    GpuMesh mesh = meshes[inst.meshIndex];
+    GpuMaterial mat = materials[mesh.triMaterials != nullptr ? mesh.triMaterials[tri] : inst.materialIndex];
+    if ((mat.surfaceFlags & 8u) == 0u)
+        return alphaCandidate(mesh, mat, tri, b);
+    if (!front && (mat.surfaceFlags & 16u) != 0u) return false;
+    float transmittance = mat.diffuseAndSubsurface.y;
+    if ((mat.surfaceFlags & 4u) != 0u && mat.albedoTexIndex != 0xFFFFFFFFu && mat.samplerIndex != 0xFFFFFFFFu) {
+        GpuVertex v0 = mesh.vertices[mesh.indices[tri*3u]];
+        GpuVertex v1 = mesh.vertices[mesh.indices[tri*3u+1u]];
+        GpuVertex v2 = mesh.vertices[mesh.indices[tri*3u+2u]];
+        float2 uv = float2(v0.u,v0.v)*(1.0-b.x-b.y) + float2(v1.u,v1.v)*b.x + float2(v2.u,v2.v)*b.y;
+        transmittance = 1.0 - gSampledTextures[NonUniformResourceIndex(mat.albedoTexIndex)]
+            .SampleLevel(gSamplers[NonUniformResourceIndex(mat.samplerIndex)], uv, 0.0).a;
+    }
+    weight *= saturate(transmittance);
+    return weight <= 0.0;
 }
 
 // Used both by ReSTIR and the full-resolution guides of joint reconstruction.
@@ -68,7 +94,22 @@ public void focusRay(GpuCamera cam, uint2 pixel, uint frame, inout float3 ro, in
     rd = normalize(rd * t - offset);
 }
 
-public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint2 lensPixel, uint lensFrame, uint tlasIndex,
+// Project a screen pixel onto the world triangle and compare its UV area
+// with one texel. Restrict this to the tiled maps with complete mip chains.
+public float terrainMip(GpuMaterial m, GpuCamera cam, uint height, float3 pos,
+                        float3 e1, float3 e2, GpuVertex a, GpuVertex b, GpuVertex c) {
+    if ((m.surfaceFlags & 64u) == 0u || m.albedoTexIndex == 0xFFFFFFFFu) return 0.0;
+    uint tw, th;
+    gSampledTextures[NonUniformResourceIndex(m.albedoTexIndex)].GetDimensions(tw, th);
+    float z = max(0.0, dot(pos, cam.forwardAndFar.xyz));
+    float pixel = 2.0 * z * cam.upAndTanHalfY.w / float(max(1u, height));
+    float uvArea = abs((b.u-a.u)*(c.v-a.v) - (c.u-a.u)*(b.v-a.v));
+    float projected = abs(dot(pos, cross(e1, e2)));
+    float area = pixel * pixel * z * uvArea * float(tw * th) / max(projected, 1e-12);
+    return 0.5 * log2(max(1.0, area));
+}
+
+public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, uint height, float2 uv, uint2 lensPixel, uint lensFrame, uint tlasIndex,
                                       GpuMesh* meshes, GpuInstance* instances, GpuMaterial* materials,
                                       GpuLight* lights, uint lightCount, GpuEnvironment* environment,
                                       uint hasMotion, out float4 albedo, out float4 normalDepth, out float2 motion,
@@ -78,7 +119,7 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     motion = float2(0.0);
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    float3 ro = cam.originAndNear.xyz;
+    float3 ro = float3(0.0);
     float3 rd = normalize(
         cam.forwardAndFar.xyz +
         cam.rightAndTanHalfX.xyz * (ndc.x * cam.rightAndTanHalfX.w) +
@@ -102,7 +143,7 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     ray.TMax = cam.forwardAndFar.w;
 
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, tlasRay(ray, cam.originAndNear.xyz));
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             if (acceptCandidate(instances, meshes, materials, q.CandidateInstanceID(),
@@ -112,7 +153,7 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     }
 
     float tMaxHit = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? q.CommittedRayT() : cam.forwardAndFar.w;
-    AreaLightHit alh = intersectAreaLights(lights, lightCount, ro, rd, tMaxHit);
+    AreaLightHit alh = intersectAreaLights(lights, lightCount, ro, rd, tMaxHit, true, false, true);
     if (alh.hit) {
         ps.emissionAndObjId = float4(alh.radiance, 0.0);
         albedo = float4(1.0);
@@ -121,7 +162,7 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     }
 
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
-        float3 envRad = evalEnvironment(*environment, rd);
+        float3 envRad = evalEnvironment(*environment, rd, true);
         ps.emissionAndObjId = float4(envRad, 0.0);
         albedo = float4(0.0, 0.0, 0.0, 1.0);
         normalDepth = float4(0.0, 0.0, 0.0, cam.forwardAndFar.w);
@@ -149,11 +190,9 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     float4 tLocal = v0.tangent * bary.x + v1.tangent * bary.y + v2.tangent * bary.z;
     float2 texUv = float2(v0.u, v0.v) * bary.x + float2(v1.u, v1.v) * bary.y + float2(v2.u, v2.v) * bary.z;
 
-    float3 posCamRel = mulMat4Point(inst.modelMatrix, pLocal);
-    float3 p0w = mulMat4Point(inst.modelMatrix, v0.position);
-    float3 p1w = mulMat4Point(inst.modelMatrix, v1.position);
-    float3 p2w = mulMat4Point(inst.modelMatrix, v2.position);
-    float3 geomN = normalize(cross(p1w - p0w, p2w - p0w));
+    float3 posCamRel = cameraPoint(inst.modelMatrix, pLocal, cam.originAndNear.xyz);
+    float3 e1 = v1.position - v0.position, e2 = v2.position - v0.position;
+    float3 geomN = transformNormalInvTranspose(inst.invModelMatrix, cross(e1, e2));
     if (dot(geomN, -rd) < 0.0) geomN = -geomN;
 
     float3 dpdu, dpdv;
@@ -169,7 +208,8 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     ensureShadingFrameFacesView(wo, N, T, B);
 
     uint matIdx = (mesh.triMaterials != nullptr) ? mesh.triMaterials[primIdx] : inst.materialIndex;
-    ResolvedSurfaceMaterial surf = resolveMaterialTextures(materials[matIdx], texUv, N, T, B, 0.0);
+    float mip = terrainMip(materials[matIdx], cam, height, posCamRel, mulMat4Dir(inst.modelMatrix, e1), mulMat4Dir(inst.modelMatrix, e2), v0,v1,v2);
+    ResolvedSurfaceMaterial surf = resolveMaterialTextures(materials[matIdx], texUv, N, T, B, mip);
     N = surf.normal;
     ensureShadingFrameFacesView(wo, N, T, B);
 
@@ -189,12 +229,20 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     float rc = (coatIor - 1.0) / (coatIor + 1.0);
     f0 = lerp(f0, float3(1), coatW * rc * rc);
     float3 diffAlb = baseCol * (1.0 - metallic) * (1.0 - transW);
+    // Particles have no base colour. Keep their coverage here for the passes that only read this buffer.
+    if ((surf.mat.surfaceFlags & 32u) != 0u) diffAlb = float3(1.0 - transW);
     float3 specAlb = max(lerp(float3(0.04), baseCol, metallic), float3(0.04) * coatW + transW * baseCol);
     OpenPbrSlab slab; slab.mat = surf.mat;
     float3 em = slab.emission();
 
     float2 curUv = uv;
-    float3 prevPos = mulMat4Point(inst.prevModelMatrix, pLocal);
+    if (cam.dofParams.x > 0.0) {
+        // A ray through the lens does not meet the surface on the axis of its pixel.
+        float z = max(dot(posCamRel, cam.forwardAndFar.xyz), 1e-5);
+        curUv = 0.5 + float2(dot(posCamRel, cam.rightAndTanHalfX.xyz) / cam.rightAndTanHalfX.w,
+                             -dot(posCamRel, cam.upAndTanHalfY.xyz) / cam.upAndTanHalfY.w) * (0.5 / z);
+    }
+    float3 prevPos = cameraPoint(inst.prevModelMatrix, pLocal, cam.prevOrigin.xyz);
     float2 prevNdc = projectToPrevNdcRestir(cam, prevPos);
     float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
     motion = hasMotion != 0u ? prevUv - curUv : float2(0.0);
@@ -213,11 +261,11 @@ public GpuPrimarySurface tracePrimaryWithMaterial(GpuCamera cam, float2 uv, uint
     normalDepth = float4(N, tHit);
     return ps;
 }
-public GpuPrimarySurface tracePrimary(GpuCamera cam, float2 uv, uint2 lensPixel, uint lensFrame, uint tlasIndex,
+public GpuPrimarySurface tracePrimary(GpuCamera cam, uint height, float2 uv, uint2 lensPixel, uint lensFrame, uint tlasIndex,
                                       GpuMesh* meshes, GpuInstance* instances, GpuMaterial* materials,
                                       GpuLight* lights, uint lightCount, GpuEnvironment* environment,
                                       uint hasMotion, out float4 albedo, out float4 normalDepth, out float2 motion) {
     float4 factors; float3 kt, f0;
-    return tracePrimaryWithMaterial(cam, uv, lensPixel, lensFrame, tlasIndex, meshes, instances, materials, lights, lightCount,
+    return tracePrimaryWithMaterial(cam, height, uv, lensPixel, lensFrame, tlasIndex, meshes, instances, materials, lights, lightCount,
                                     environment, hasMotion, albedo, normalDepth, motion, factors, kt, f0);
 }

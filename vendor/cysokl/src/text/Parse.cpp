@@ -153,7 +153,7 @@ Result<f64> parseNumber(std::string_view text) noexcept {
     const bool plus = text.front() == '+'; // from_chars takes '-' but not '+'
     const std::string_view digits = plus ? text.substr(1) : text;
     f64 value = 0.0;
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#if CYSOKL_HAS_FLOAT_CHARCONV // see Parse.h
     const std::from_chars_result result = std::from_chars(digits.data(), digits.data() + digits.size(), value);
     if (result.ec == std::errc::result_out_of_range) {
         return Status(ErrorCode::OutOfRange, "number out of range");

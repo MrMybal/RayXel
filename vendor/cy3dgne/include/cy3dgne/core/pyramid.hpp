@@ -14,7 +14,7 @@ namespace cy3dgne {
 // Per-texel payload for pyramid levels 1 (2x), 2 (4x), 3 (8x)
 // Exact 48-byte layout shared with Slang shaders
 struct alignas(16) PyramidTexel {
-    Float4 meanColorDepth{0.0f, 0.0f, 0.0f, 0.0f}; // .rgb = mean linear HDR, .w = mean depth
+    Float4 meanColorDepth{0.0f, 0.0f, 0.0f, 0.0f}; // .rgb = mean linear HDR * exposureScale, .w = mean depth
     Float4 sssColorWeight{0.0f, 0.0f, 0.0f, 0.0f}; // .rgb = weighted SSS sum, .w = SSS weight sum
     Float4 meanNormalGrad{0.0f, 0.0f, 0.0f, 0.0f}; // .xyz = mean normal (length <= 1 => var = 1-len), .w = depthGrad
 };

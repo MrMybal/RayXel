@@ -57,9 +57,9 @@ static_assert(sizeof(GpuMesh) == 32, "GpuMesh must be 32 bytes");
 
 // GPU instance descriptor (208 bytes, matches RayXelScene.slang GpuInstance).
 struct alignas(16) GpuInstance {
-    Mat4f modelMatrix{};      // local -> camera-relative world (metres)
-    Mat4f invModelMatrix{};   // camera-relative world -> local
-    Mat4f prevModelMatrix{};  // previous frame local -> previous camera-relative world (motion vectors)
+    Mat4f modelMatrix{};      // local -> TLAS space (metres)
+    Mat4f invModelMatrix{};   // TLAS space -> local
+    Mat4f prevModelMatrix{};  // previous frame local -> previous TLAS space (motion vectors)
     u32 meshIndex = 0u;
     u32 materialIndex = 0u;
     u32 objectId = 0u;        // Cryptomatte / picking ID
@@ -85,7 +85,16 @@ struct InstanceDesc {
     bool forceOpaque = true;
 };
 
+// A CyNM network (.cynm). MaterialDesc::neuralMaterialId binds it to a material, whose OpenPBR
+// parameters stay the fallback of the passes that do not evaluate networks.
+struct NeuralMaterialDesc {
+    std::string asset;  // path, or file name looked up in models/
+    f32 tiling = 1.0f;  // pattern repeats per unit of texture coordinate
+    [[nodiscard]] bool operator==(const NeuralMaterialDesc&) const = default;
+};
+
 struct GpuSceneBindings {
+    GpuCamera camera{}; // what cameraAddr holds
     u64 cameraAddr = 0ull;
     u64 meshesAddr = 0ull;
     u64 instancesAddr = 0ull;
@@ -96,10 +105,19 @@ struct GpuSceneBindings {
     u32 instanceCount = 0u;
     u32 materialCount = 0u;
     u32 lightCount = 0u;
+    u32 areaLightCount = 0u; // lights a ray can hit are all below this index
     u32 tlasBindlessIndex = kInvalidBindlessIndex;
     u64 sceneVersion = 0ull;
-    u64 contentVersion = 0ull;
+    u64 contentVersion = 0ull; // everything but the camera, never reused by another scene
+    u64 worldVersion = 0ull;   // changes with clear() only: another world, not an edit of this one
     bool hasMotion = false;
+    bool simpleDirectional = false;
+    bool straightSheets = false; // some material lets light through without bending it
+};
+
+struct BvhStats {
+    u64 builds = 0, refits = 0, reuses = 0, rebases = 0;
+    u64 blasBuildBytes = 0, blasResidentBytes = 0;
 };
 
 class Scene {
@@ -111,13 +129,19 @@ public:
     Scene& operator=(const Scene&) = delete;
 
     [[nodiscard]] Result<MeshHandle> addMesh(const MeshDesc& desc);
+    // Swap geometry while preserving all placements and object/material IDs.
+    [[nodiscard]] Status replaceMesh(MeshHandle handle, const MeshDesc& desc);
     [[nodiscard]] Result<MaterialHandle> addMaterial(const MaterialDesc& desc);
     [[nodiscard]] Status updateMaterial(MaterialHandle handle, const MaterialDesc& desc);
+    // Registers a CyNM network. Returns the id for MaterialDesc::neuralMaterialId (1 and up).
+    [[nodiscard]] Result<u16> addNeuralMaterial(const NeuralMaterialDesc& desc);
+    [[nodiscard]] std::span<const NeuralMaterialDesc> neuralMaterials() const noexcept { return neuralMaterials_; }
 
     [[nodiscard]] Result<InstanceHandle> addInstance(const InstanceDesc& desc);
     [[nodiscard]] Status updateInstanceTransform(InstanceHandle handle, const Mat4f& transform,
                                                  Vec3d worldOffset = {0.0, 0.0, 0.0});
 
+    [[nodiscard]] Status setInstanceVisibility(InstanceHandle handle, u8 mask);
     [[nodiscard]] Result<LightHandle> addLight(const LightDesc& desc);
     [[nodiscard]] Status updateLight(LightHandle handle, const LightDesc& desc);
     void clearLights();
@@ -129,6 +153,7 @@ public:
     [[nodiscard]] const CameraDesc& camera() const noexcept { return cameraDesc_; }
 
     void clear();
+    [[nodiscard]] const BvhStats& bvhStats() const noexcept { return bvhStats_; }
 
     // Incrementally uploads dirty meshes/materials/lights/instances and rebuilds TLAS if needed.
     // Returns true in *sceneChangedOut if anything affecting progressive accumulation changed.
@@ -139,7 +164,7 @@ public:
     [[nodiscard]] u32 materialCount() const noexcept { return static_cast<u32>(materials_.size()); }
     [[nodiscard]] u32 instanceCount() const noexcept { return static_cast<u32>(instances_.size()); }
     [[nodiscard]] u32 lightCount() const noexcept { return static_cast<u32>(lights_.size()); }
-    [[nodiscard]] u64 version() const noexcept { return sceneVersion_; }
+    [[nodiscard]] u64 version() const noexcept { return sceneVersion_ + cameraEdits_; }
 
     // Bounding spheres (camera-relative xyz, radius w) of specular caustic casters
     // (transmissive dielectrics or mirror metals) for CyNCC photon cone targeting.
@@ -151,6 +176,7 @@ private:
         rhi::BufferHandle indexBuf{};
         rhi::BufferHandle triMatBuf{};
         rhi::AccelerationStructureHandle blas{};
+        rhi::BlasBuildStats sizes{};
         u32 vertexCount = 0u;
         u32 triangleCount = 0u;
         Vec3f localCenter{0.0f, 0.0f, 0.0f};
@@ -159,15 +185,19 @@ private:
         u32 generation = 1u;
     };
 
+    [[nodiscard]] Status uploadMesh(const MeshDesc& desc, MeshEntry& entry);
+    void retireMesh(const MeshEntry& mesh);
+
     struct InstanceEntry {
         InstanceDesc desc{};
-        Mat4f prevCamRelModel{};
+        Mat4f prevModel{};
         bool hasPrevModel = false;
         u32 generation = 1u;
     };
 
     [[nodiscard]] Status ensureStorageBuffer(rhi::BufferHandle& handle, u64& capacityBytes,
-                                             u64 requiredBytes, const char* debugName);
+                                             u64 requiredBytes, const char* debugName,
+                                             rhi::MemoryUsage memory = rhi::MemoryUsage::GpuOnly);
 
     rhi::Device& device_;
 
@@ -175,10 +205,18 @@ private:
     std::vector<GpuMaterial> materials_;
     std::vector<InstanceEntry> instances_;
     std::vector<LightDesc> lights_;
+    std::vector<NeuralMaterialDesc> neuralMaterials_;
 
     EnvironmentDesc envDesc_{};
     CameraDesc cameraDesc_{};
     CameraDesc prevCameraDesc_{};
+    GpuCamera gpuCamera_{};
+    Vec3d tlasOrigin_{};
+    BvhStats bvhStats_{};
+    u32 builtInstanceCount_ = 0;
+    u32 refitsSinceBuild_ = 0;
+    bool resetCameraMotion_ = false;
+    bool resetInstanceMotion_ = false;
     bool hasPrevCamera_ = false;
     u32 lastWidth_ = 0u;
     u32 lastHeight_ = 0u;
@@ -199,10 +237,15 @@ private:
     bool materialsDirty_ = true;
     bool instancesDirty_ = true;
     bool lightsDirty_ = true;
+    bool directionalOnly_ = false;
+    bool unlayered_ = false;
+    bool straightSheets_ = false;
+    u32 areaLightCount_ = 0;
     bool envDirty_ = true;
     bool cameraDirty_ = true;
-    u64 sceneVersion_ = 1ull;
-    u64 contentVersion_ = 0ull;
+    u64 sceneVersion_ = 1ull; // without the camera
+    u64 cameraEdits_ = 0ull, cameraSyncs_ = 0ull;
+    u64 worldVersion_ = 0ull, contentVersion_ = 0ull;
 };
 
 } // namespace rayxel::scene

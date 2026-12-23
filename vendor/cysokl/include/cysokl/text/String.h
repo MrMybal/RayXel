@@ -184,6 +184,13 @@ public:
     void clear() noexcept { setSize(0); }
 
     void assign(std::string_view text) {
+        if (text.empty()) {
+            // The terminator too: appending nothing writes none, and c_str() must not show the old
+            // text. Tested first: after pointsInside() has compared a null pointer, GCC assumes
+            // data() may be null and reports the terminator written there (-Wnull-dereference).
+            clear();
+            return;
+        }
         if (pointsInside(text.data())) {
             // A part of this very string: it already fits, slide it to the front. The length is
             // bounded by what follows the offset, which also shows GCC that the copy stays inside
@@ -248,17 +255,34 @@ public:
         va_copy(again, args);
         const usize room = capacity_ - size_;
         char* base = data();
-        // vsnprintf writes at most room + 1 bytes and returns the length the whole output needs.
-        const int needed = std::vsnprintf(base + size_, room + 1, fmt, args);
+        // An argument may point into this very string ("%s" of its own c_str()), so the text and
+        // its terminator are never written over while the output is produced. The first attempt
+        // writes one byte further, into the `room` bytes that follow the terminator, and is slid
+        // into place when it fits. vsnprintf returns the length the whole output needs.
+        const int needed = std::vsnprintf(base + size_ + 1, room, fmt, args);
         if (needed < 0) {
-            base[size_] = '\0';
             va_end(again);
             return false;
         }
         const auto wanted = static_cast<usize>(needed);
-        if (wanted > room) {
-            base = grow(checkedSum(size_, wanted));
-            std::vsnprintf(base + size_, wanted + 1, fmt, again);
+        if (wanted < room) {
+            std::memmove(base + size_, base + size_ + 1, wanted);
+        } else if (wanted != 0) {
+            // It does not fit: it is formatted into the new block while the old one, which the
+            // arguments may still point into, is alive. Then they swap.
+            const usize minimum = checkedSum(size_, wanted);
+            const usize doubled = capacity_ > (static_cast<usize>(-1) - 1) / 2 ? minimum : capacity_ * 2;
+            const usize newCapacity = doubled > minimum ? doubled : minimum;
+            auto* fresh = static_cast<char*>(alloc_.allocate(newCapacity + 1, alignof(char)));
+            if (fresh == nullptr) {
+                detail::stringOutOfMemory(newCapacity + 1);
+            }
+            std::memcpy(fresh, base, size_);
+            std::vsnprintf(fresh + size_, wanted + 1, fmt, again);
+            release();
+            storage_.heap = fresh;
+            capacity_ = newCapacity;
+            base = fresh;
         }
         va_end(again);
         terminate(base, size_ + wanted);

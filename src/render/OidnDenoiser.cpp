@@ -144,9 +144,11 @@ Status RenderSession::denoiseOidn(bool forceCpu, bool fast, bool rawNative) {
         }
         return oidnState_->run(rgba, albedo, normal);
     };
+    forceCpu |= oidnGpuFailed_;
     auto st = apply(forceCpu);
     if (!st && !forceCpu && oidnState_->backend != "CPU") {
         oidnState_.reset();
+        oidnGpuFailed_ = true;
         if (auto read = readRawAov(source, rgba, true); !read) return read;
         st = apply(true);
     }

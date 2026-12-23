@@ -142,11 +142,14 @@ template <Real T> [[nodiscard]] constexpr TTransform<T> inverse(const TTransform
     const TVec3<T> inverseScale = TVec3<T>::one() / t.scale;
     return {-(rotate(inverseRotation, t.translation) * inverseScale), inverseRotation, inverseScale};
 }
-/// `world` expressed relative to `parent`: the local transform such that parent * local == world
-/// (exact for a uniform parent scale).
+/// `world` expressed relative to `parent`: the local transform such that parent * local == world, for
+/// any non-zero parent scale (operator* and its caveat on non-uniform scales). The translations are
+/// subtracted first: prefer it to inverse(parent) * world, which in f32 loses the digits of a pair
+/// far from the origin and is wrong for a non-uniform parent scale.
 template <Real T>
 [[nodiscard]] constexpr TTransform<T> relativeTo(const TTransform<T>& world, const TTransform<T>& parent) noexcept {
-    return inverse(parent) * world;
+    return {inverseTransformPoint(parent, world.translation), conjugate(parent.rotation) * world.rotation,
+            world.scale / parent.scale};
 }
 
 /// Linear interpolation of translation and scale, normalised linear interpolation of the rotation

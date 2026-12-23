@@ -1,4 +1,5 @@
 #include "cytexyr/process/ColorSpace.h"
+#include "detail/FiniteValues.h"
 #include "detail/Trace.h"
 
 #include "simd/SimdDispatch.h"
@@ -170,6 +171,7 @@ void convertColorSpacePixels(float* rgba, std::size_t pixels, ColorSpace from, C
     const ColorPrimaries pf = colorPrimariesOf(from);
     const ColorPrimaries pt = colorPrimariesOf(to);
     if (pf != pt) {
+        detail::makeFinite(rgba, pixels * 4); // the matrix has negative terms: inf would give NaN
         applyColorMatrix(rgba, pixels, colorConversionMatrix(pf, pt), backend);
     }
     encodeTransfer(rgba, pixels, transferFunctionOf(to), backend);

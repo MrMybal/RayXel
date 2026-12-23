@@ -1,10 +1,10 @@
 ---
 id: unreal
 title: Unreal Engine
-description: Compiler le plugin de l’éditeur et conserver un aperçu de niveau en EXR multicouche.
+description: Rendre directement dans la vue du niveau, régler la qualité et enregistrer un EXR multicouche.
 section: RayXel
 order: 5
-sourceRevision: 1
+sourceRevision: 7
 ---
 
 ## Préparer le plugin {#install}
@@ -13,16 +13,39 @@ Utilisez la version correspondant à votre installation d’Unreal Engine à par
 
 ```powershell
 .\scripts\build-ue.ps1 -Version 5.5 -EngineRoot $env:UE_ENGINE_ROOT -Smoke
-python scripts/package_plugins.py --unreal 5.5
 ```
 
-Fermez le projet de destination. Décompressez l’archive correspondante de `dist` dans son dossier `Plugins`. Vérifiez le chemin `Plugins/RayXel/RayXel.uplugin` et conservez `Resources/Runtime` à côté de `Binaries` et `Source`. Activez RayXel dans **Edit → Plugins** et redémarrez l’éditeur si nécessaire. Pour un BuildId différent, recompilez avec le moteur du projet.
+Fermez le projet de destination. Copiez `RayXel.uplugin`, `Binaries`, `Resources` et `Source` depuis `build/ue-5.5/Plugins/RayXel` vers `Plugins/RayXel` dans votre projet. Adaptez le numéro de version dans le chemin. Gardez le plugin et son dossier `Resources/Runtime` issus de la même compilation. La version 0.6.3 utilise Niagara et nécessite le processus Vulkan et les shaders de cette même version. Activez RayXel dans **Edit → Plugins** et redémarrez l’éditeur si nécessaire. Pour un BuildId différent, recompilez avec le moteur du projet.
 
-## Prévisualiser le niveau {#preview}
+## Rendre dans la vue du niveau {#preview}
 
-1. Ouvrez un niveau avec des maillages statiques visibles et une vue perspective. Choisissez **Window → RayXel**.
-2. Sélectionnez la résolution et le pipeline, puis **Render / Sync level**. Déplacez la caméra du viewport. Pour reprendre les paramètres optiques d’une Cine Camera, pilotez-la et activez **Use piloted Cine Camera**.
-3. Synchronisez à nouveau après une modification de la géométrie, des lumières, des matériaux ou du pipeline. **Pause** suspend les demandes. **Stop** libère la session GPU.
+1. Ouvrez un niveau contenant des maillages visibles ou un terrain. Dans une vue perspective, ouvrez le menu des modes de vue, généralement intitulé **Lit**, et activez **RayXel**. Un compteur apparaît en bas. Naviguez, sélectionnez les acteurs et utilisez les outils de transformation habituels.
+2. Ouvrez **Window → RayXel**. **Wavefront PT** démarre à la résolution de la vue (jusqu’à 8,29 millions de pixels) avec 64 échantillons par pixel et six rebonds. **Open Image Denoise** intervient à la fin de l’accumulation. Pour naviguer plus vite, choisissez **ReSTIR PT**. Dans ce mode, décochez **CyNKP native** pour diviser par deux la largeur et la hauteur calculées.
+3. Laissez **Sync actor edits automatically** coché pour suivre les déplacements, les ajouts et suppressions de maillages, les matériaux, les lumières, les poses et les particules. Décochez cette option pour figer la scène et laisser l’image converger. **Render / Sync level** force une nouvelle lecture complète. L’exposition et la mise au point réagissent en direct. Pour reprendre les paramètres optiques d’une Cine Camera, pilotez-la et activez **Use piloted Cine Camera**.
 4. **Save multilayer EXR** écrit `Saved/RayXel/RayXel_<id>/RayXel.exr` dans le projet. Copiez le fichier avant de sauvegarder à nouveau dans la même session.
+5. Fermer les réglages laisse le rendu actif. **Pause** fige l’image. Décochez **RayXel** dans le même menu ou cliquez sur **Stop** pour retrouver la vue Unreal. Pour une image 16:9 séparée, cochez **Separate preview only**, choisissez la résolution et cliquez sur **Render / Sync level**.
 
-L’aperçu fonctionne dans l’éditeur. PIE, les jeux distribués et Movie Render Queue conservent leur moteur de rendu. Nanite utilise la géométrie classique disponible. Les personnages animés, Landscape, Niagara et les graphes de matériaux complexes sortent du périmètre de cet aperçu.
+En mode viewport, RayXel désactive le rendu 3D de la vue perspective sélectionnée, y compris pendant **Pause**. Unreal gère encore les entrées, la détection des objets sous le curseur, le dessin de l’interface et la présentation des pixels. RayXel dessine des repères de transformation simplifiés. Le rendu Unreal reprend avec **Stop** ou un changement de mode. Les autres vues, PIE, les jeux distribués et Movie Render Queue restent indépendants. **Separate preview only** laisse le rendu Unreal actif.
+
+Dans le dépôt source, une fois RayXelLab préparé pour UE 5.5, ouvrez `RayXel-Studio-UE.cmd` et cliquez sur **Render / Sync level**. RayXelLab recrée le studio temporaire à chaque lancement. Pour le compiler et l’ouvrir depuis PowerShell, exécutez `.\scripts\build-ue.ps1 -Version 5.5 -EngineRoot $env:UE_ENGINE_ROOT -StudioOpen`. Remplacez `-StudioOpen` par `-Studio -Panel` sur une machine compatible DXR pour comparer les rendus au Path Tracer d’Unreal. Les captures `StudioUnreal.png`, `StudioRayXel.png`, `RayXelOutdoorPT.png` et `RayXelViewport.png` se trouvent dans `build/ue-5.5/Saved`. Dans ce même dossier, ouvrez `Comparaison-PT.html` et déplacez la séparation pour comparer les rendus de chaque scène.
+
+Ouvrez `RayXel-Cour-UE.cmd` pour visiter la cour des arcades et comparer la pierre procédurale, les reflets et la fontaine Niagara. Pour recréer les captures, remplacez `-StudioOpen` par `-Courtyard -Panel` et ouvrez `build/ue-5.5/Saved/Comparaison-Cour-PT.html`. Les deux scènes utilisent des ressources temporaires. RayXelLab active DXR pour sa référence Unreal.
+
+## Vérifier l’export du niveau {#materials}
+
+Après **Render / Sync level**, le panneau indique les matériaux calculés (*baked*), les composants de terrain exportés (*terrain*), le type de ciel et les conversions simplifiées (*fallbacks*). La première synchronisation peut prendre du temps, notamment si Unreal compile des shaders. Relancez-la après avoir peint ou sculpté le terrain, réimporté une ressource, chargé des cellules, changé de pipeline ou modifié les options d’import. Une modification sans notification de l’éditeur peut aussi nécessiter une synchronisation manuelle.
+
+Le plugin conserve le niveau dans le même processus Vulkan. Une transformation envoie une matrice par objet modifié. Une nouvelle pose remplace les positions et les normales des sections concernées. Les modifications d’éclairage renvoient les lumières et recalculent le ciel si nécessaire. Une modification visible relance l’accumulation. Les mises à jour de plus de 64 Mio passent par un fichier temporaire. Un redimensionnement de la vue, une modification du terrain ou la récupération de mémoire après de nombreux remplacements peuvent entraîner un rechargement complet.
+
+- **Bake complex materials** évalue les graphes opaques, masqués et translucides, y compris la couleur, les normales, l’occlusion, la rugosité, le métal, l’opacité et les motifs émissifs. Pour les graphes statiques reconnus qui dépendent de la position dans le monde ou des sommets, RayXel calcule chaque section sur le maillage placé et écrit le résultat dans les UV de lightmap. Utilisez des UV sans chevauchement. **Bake size (px)** varie de 64 à 2048. Les grandes surfaces procédurales peuvent utiliser le double de la résolution dans la limite de 2048 pixels. Les effets liés à la caméra, au temps, à l’espace local, aux déplacements animés ou aux nœuds non reconnus peuvent différer.
+- **Landscape** reprend la géométrie des composants chargés, leurs normales et les trous à la précision des cellules. Avec le calcul des matériaux actif, Unreal regroupe les couleurs des couches, la rugosité et le métal dans des textures par zone de terrain, jusqu’à 2048 pixels de côté. Pour les grands mondes, chargez les cellules utiles avant la synchronisation. Le quadrillage répétitif du sol par défaut utilise des niveaux de détail calculés en espace linéaire pour limiter le scintillement à distance.
+- **Éclairage** — RayXel reprend le rayon d’atténuation, l’intensité indirecte et la projection des ombres. Les sources rectangulaires produisent une pénombre et apparaissent dans les reflets. Une surface translucide sans réfraction laisse passer une partie de la lumière directe. La teinte et l’intensité de la Sky Light pilotent l’éclairage indépendamment du ciel HDR visible.
+- **Sky Atmosphere** capture six vues HDR du ciel depuis la caméra à la synchronisation et après une modification du ciel. Les maillages du niveau sont exclus. RayXel utilise cet environnement pour le fond, les reflets et l’éclairage. Il tient compte de l’absorption et de la diffusion atmosphériques sur la lumière du soleil. Un ciel analytique prend le relais si la capture échoue. La brume à distance reste approximative.
+- **Use viewport exposure at start** reprend une fois l’exposition de la vue Unreal au démarrage. Ajustez **Exposure multiplier** si la lumière change. **Ambient light** ajoute une composante uniforme, à zéro par défaut. **Filmic display** applique une courbe filmique à l’affichage. Décochez cette option pour utiliser AgX. L’EXR conserve les valeurs linéaires de la scène.
+
+- **Volumetric cloud sky** utilise un ciel HDR de 1024 × 512 pixels quand la capture des nuages Unreal réussit. Si le soleil atmosphérique projette les ombres des nuages, RayXel compare deux captures avec et sans nuages pour estimer leur épaisseur optique. Wavefront PT et ReSTIR PT évaluent l’atténuation le long des rayons du soleil. L’altitude et l’épaisseur de la couche donnent une parallaxe approximative. Relancez la synchronisation pour le vent ou les grands déplacements. La traversée d’un nuage et l’évaluation d’un graphe volumétrique arbitraire à chaque pas ne sont pas prises en charge. Un ciel analytique prend le relais si la capture échoue.
+- **Animated skinned meshes** lit les poses que l’éditeur évalue déjà, jusqu’à 30 fois par seconde. RayXel déforme les sections du LOD 0 à partir des os et des poids accessibles au processeur. Les morph targets, le tissu et les déformations GPU restent exclus.
+- **Niagara sprites and ribbons** lit la simulation jusqu’à 15 fois par seconde, avec un plafond de 16 384 sprites et segments de ruban par système. RayXel relie les points par identifiant et ordre, puis suit la largeur, la torsion et le dégradé HDR. Si le calcul des matériaux est actif, Unreal évalue l’émission ou la couleur de base et l’opacité du matériau sur un carré UV de 256 pixels de côté au maximum. RayXel applique en direct la couleur et l’alpha des particules. À défaut, il utilise un sprite à bord doux ou une bande simple. Les maillages Niagara, les paramètres dynamiques, les profils de ruban personnalisés et les effets liés à l’âge ou à la profondeur restent incomplets. La lecture des simulations GPU peut ralentir la vue ou ne fournir aucune donnée.
+- Une section sans matériau reprend la surface par défaut du moteur. RayXel lit les paramètres scalaires et vectoriels des instances. Les entrées simples de **Specular** règlent la réflectance des diélectriques. En mode **Translucent** sans réfraction, les rayons traversent la surface en ligne droite et respectent le réglage simple ou double face. Les surfaces réfractives utilisent OpenPBR. Une opacité calculée sur UV 0 utilise le canal alpha de la couleur. Les effets à l’écran et le mélange additif restent approximatifs.
+
+L’export accepte les maillages statiques, les instances ISM et HISM et la géométrie classique disponible pour Nanite.

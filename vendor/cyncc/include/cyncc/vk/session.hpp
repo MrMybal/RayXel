@@ -87,6 +87,27 @@ static_assert(sizeof(NccDeviceData) == 336, "NccDeviceData must match Slang stru
 static_assert(offsetof(NccDeviceData, network) == 192 && offsetof(NccDeviceData, photons) == 280,
               "NccDeviceData offsets must match Slang struct");
 
+// What the density estimation of one frame did: uint[8] in densityCountersBuffer(), written by
+// recordResolveTargetsOnly() and recordTrain(). Copy it to a host buffer to read it.
+struct NccDensityCounters {
+    // The first four count what was found: only what the limits of NccDensityConfig allow is kept
+    uint32_t trainSamples = 0u;
+    uint32_t positiveCells = 0u;        // Fine cells that received photons
+    uint32_t negativeSamples = 0u;
+    uint32_t ringNegatives = 0u;        // Those right outside the lit cells
+    uint32_t droppedFinePhotons = 0u;   // No free slot in a hash table: their light is lost, raise
+    uint32_t droppedCoarsePhotons = 0u; // fineTableSize / coarseTableSize (see recommendedTableSize())
+    uint32_t photonsOverCapacity = 0u;  // Deposited beyond VkNccCreateInfo::maxPhotons: not stored, but the
+                                        // flux of the others is raised to make up for them
+    uint32_t reserved = 0u;
+};
+static_assert(sizeof(NccDensityCounters) == 32);
+
+// Synchronization. Every record* call starts with a barrier from all earlier commands to its own reads and
+// writes: photons written by a ray tracing pass, or a frame still in flight, need no barrier of the host as
+// long as they were submitted before, to the same queue. Its results are visible to compute shaders only:
+// the host records the barrier before any other stage reads them. Work of another queue, and memory that is
+// written while the commands run, stay with the host.
 class VkNccSession {
 public:
     VkNccSession();
@@ -118,6 +139,7 @@ public:
     [[nodiscard]] cynnl::vk::BufferSlice resolvedTrainInputsBuffer() const noexcept;
     [[nodiscard]] cynnl::vk::BufferSlice resolvedTrainTargetsBuffer() const noexcept;
     [[nodiscard]] cynnl::vk::BufferSlice resolvedTrainCountBuffer() const noexcept;
+    [[nodiscard]] cynnl::vk::BufferSlice densityCountersBuffer() const noexcept; // One NccDensityCounters
 
     // -----------------------------------------------------------------------
     // 2. Online Density Estimation, Negative Sampling & Training
@@ -144,6 +166,8 @@ public:
     // -----------------------------------------------------------------------
     // 3. Mode 1 — Wavefront Batched Indirect (AABB-culled)
     //    PrepareQueries (AABB cull) -> CyNNL recordInferIndirect -> CompositeQueries
+    //    Adds to the RGB of each pixel. Several queries of one pixel need useAtomicAccum = true: without it
+    //    the pass reads the pixel and writes it back, and only the last of them is kept.
     //    Writes 4 timestamps at [tsBase .. tsBase+3] if profiler != nullptr.
     // -----------------------------------------------------------------------
     Status recordQueryIndirect(VkCommandBuffer cmd,
@@ -171,8 +195,10 @@ public:
                             uint32_t tsBaseIdx = 0u);
 
     [[nodiscard]] Result<NccDeviceData> deviceData(bool useEma = true) const;
-    [[nodiscard]] VkDeviceAddress deviceDataAddress() const noexcept;
-    [[nodiscard]] cynnl::vk::BufferSlice deviceDataBuffer() const noexcept;
+    // NccDeviceData on the device, updated by recordBeginFrame(): one for the averaged weights (EMA), one for
+    // the weights being trained. They are the same when NccConfig::useEma is false.
+    [[nodiscard]] VkDeviceAddress deviceDataAddress(bool useEma = true) const noexcept;
+    [[nodiscard]] cynnl::vk::BufferSlice deviceDataBuffer(bool useEma = true) const noexcept;
     [[nodiscard]] bool deviceAddressBuffersEnabled() const noexcept;
 
     // -----------------------------------------------------------------------
@@ -194,6 +220,7 @@ public:
 
     Status recordUploadFromCpu(VkCommandBuffer cmd, const CpuNccSession& cpu, const cynnl::vk::StagingRange& staging);
     Status recordDownloadToCpu(VkCommandBuffer cmd, cynnl::vk::BufferSlice staging) const;
+    // Both directions also hand over the space parameters (scene box): the weights depend on it.
     Status applyDownloadToCpu(const void* stagingData, uint64_t bytes, CpuNccSession& cpu) const;
     Status recordResetCache(VkCommandBuffer cmd, const cynnl::vk::StagingRange& staging, uint64_t newSeed = 0ull);
     Status recordTrainStateReadback(VkCommandBuffer cmd, cynnl::vk::BufferSlice dst) const;

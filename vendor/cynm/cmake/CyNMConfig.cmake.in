@@ -1,0 +1,14 @@
+# CyNM package: find_package(CyNM 0.3 CONFIG) provides cynm::core, cynm::bake and, when the
+# installed build had Vulkan, cynm::vk. CYNM_PUBLIC_SLANG_DIR holds import cynm / cynm_coopvec.
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+set(CYNM_HAS_VULKAN @CYNM_CFG_VULKAN@)
+if(CYNM_HAS_VULKAN)
+  find_dependency(CyNNL 0.4.2 CONFIG COMPONENTS core vk)
+else()
+  find_dependency(CyNNL 0.4.2 CONFIG COMPONENTS core)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/CyNMTargets.cmake")
+set_and_check(CYNM_PUBLIC_SLANG_DIR "@PACKAGE_CYNM_INSTALL_SLANGDIR@")
+set(CyNM_vk_FOUND ${CYNM_HAS_VULKAN})
+check_required_components(CyNM)

@@ -149,21 +149,22 @@ public:
 
     CY_PRINTF_FORMAT(2, 0) bool appendFormatV(const char* fmt, std::va_list args) {
         const usize room = N - size_;
-        // vsnprintf writes at most room + 1 bytes (terminator included) and returns the length the
-        // complete output needs.
-        const int needed = std::vsnprintf(data_ + size_, room + 1, fmt, args);
+        // An argument may point into this very string ("%s" of its own c_str()), whose terminator
+        // the first byte written would replace: the output is produced apart, then copied. vsnprintf
+        // writes at most room + 1 bytes (terminator included) and returns the length the complete
+        // output needs.
+        char output[N + 1];
+        const int needed = std::vsnprintf(output, room + 1, fmt, args);
         if (needed < 0) {
-            data_[size_] = '\0'; // encoding error: keep what was there
-            return false;
+            return false; // encoding error: the text is unchanged
         }
         const auto wanted = static_cast<usize>(needed);
-        if (wanted <= room) {
-            setSize(size_ + wanted);
-            return true;
-        }
+        const bool complete = wanted <= room;
         // Truncated by vsnprintf at a byte boundary: back off to a code point boundary.
-        setSize(size_ + utf8TruncatedTail(std::string_view(data_ + size_, room)));
-        return false;
+        const usize count = complete ? wanted : utf8TruncatedTail(std::string_view(output, room));
+        std::memcpy(data_ + size_, output, count);
+        setSize(size_ + count);
+        return complete;
     }
 
     FixedString& operator+=(std::string_view text) noexcept {

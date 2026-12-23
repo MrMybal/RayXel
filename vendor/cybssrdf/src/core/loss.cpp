@@ -27,6 +27,23 @@ inline float softplusf(float x) noexcept {
     return std::max(x, 0.0f) + std::log1p(std::exp(-ax));
 }
 
+// Relative squared error of `value`, close to (value - t)^2 / (t^2 + eps) near the target `t`. Dividing by a noisy
+// target favours the low ones, and the network learned values 5 to 8 % under the mean of 32-walk targets. Here the
+// gradient is 2 (value - t) / (value^2 + eps): it cancels out at the mean, whatever the noise. Both terms are the
+// integral of that gradient from t to value, so the loss is zero on the target and positive elsewhere.
+struct RelativeError {
+    float loss = 0.0f;
+    float grad = 0.0f;
+};
+
+inline RelativeError relativeError(float value, float t, float eps) noexcept {
+    const float root = std::sqrt(eps);
+    const float diff = value - t;
+    const float logTerm = std::log1p(diff * (value + t) / (t * t + eps));
+    const float atanTerm = std::atan(root * diff / (eps + value * t));
+    return {logTerm - (2.0f * t / root) * atanTerm, 2.0f * diff / (value * value + eps)};
+}
+
 } // namespace
 
 BssrdfLossBreakdown computeSampleLossAndGrad(std::span<const float, kOutputDim> raw,
@@ -118,39 +135,32 @@ BssrdfLossBreakdown computeSampleLossAndGrad(std::span<const float, kOutputDim> 
         }
     }
 
-    // 3. RelativeL2 on Front Reflectance, Backlit Transmittance, Chromatic Far-Lobe Split, and Energy Penalty
+    // 3. Relative error on Front Reflectance, Backlit Transmittance, Chromatic Far-Lobe Split, and Energy Penalty
     const float inv3 = 1.0f / 3.0f;
     for (uint32_t c = 0u; c < 3u; ++c) {
         float dL_dR = 0.0f;
         float dL_dT = 0.0f;
         float dL_dw = 0.0f;
 
-        // Front RelativeL2
+        // Front reflectance
         {
-            const float t = target.targetFrontRgb[c];
-            const float denom = t * t + weights.relL2Eps;
-            const float diff = R[c] - t;
-            b.frontRelL2 += inv3 * (diff * diff) / denom;
-            dL_dR += weights.wFront * inv3 * (2.0f * diff / denom);
+            const RelativeError e = relativeError(R[c], target.targetFrontRgb[c], weights.relL2Eps);
+            b.frontRelL2 += inv3 * e.loss;
+            dL_dR += weights.wFront * inv3 * e.grad;
         }
 
-        // Backlit RelativeL2
+        // Backlit transmittance
         {
-            const float t = target.targetBackRgb[c];
-            const float denom = t * t + weights.relL2Eps;
-            const float diff = T[c] - t;
-            b.backRelL2 += inv3 * (diff * diff) / denom;
-            dL_dT += weights.wBack * inv3 * (2.0f * diff / denom);
+            const RelativeError e = relativeError(T[c], target.targetBackRgb[c], weights.relL2Eps);
+            b.backRelL2 += inv3 * e.loss;
+            dL_dT += weights.wBack * inv3 * e.grad;
         }
 
-        // Far-lobe chromatic split RelativeL2: pred = R_c * wFar_c
+        // Far-lobe chromatic split: pred = R_c * wFar_c
         {
-            const float t = target.targetFarRgb[c];
-            const float denom = t * t + weights.relL2Eps;
-            const float pred = R[c] * wFar[c];
-            const float diff = pred - t;
-            b.farRelL2 += inv3 * (diff * diff) / denom;
-            const float dL_dPred = weights.wFar * inv3 * (2.0f * diff / denom);
+            const RelativeError e = relativeError(R[c] * wFar[c], target.targetFarRgb[c], weights.relL2Eps);
+            b.farRelL2 += inv3 * e.loss;
+            const float dL_dPred = weights.wFar * inv3 * e.grad;
             dL_dR += dL_dPred * wFar[c];
             dL_dw += dL_dPred * R[c];
         }

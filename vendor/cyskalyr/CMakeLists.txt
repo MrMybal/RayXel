@@ -85,8 +85,8 @@ endif()
 # ---------------------------------------------------------------------------
 # The only dependency: CySokl (never vendored, never downloaded)
 # ---------------------------------------------------------------------------
-if(NOT TARGET CySokl::CySokl)
-    find_package(CySokl 0.3.1 CONFIG REQUIRED)
+if(NOT TARGET CySokl::CySokl) # Provided by RayXel.
+    find_package(CySokl 0.4.0 CONFIG REQUIRED)
 endif()
 get_target_property(_cyskalyr_cysokl_type CySokl::CySokl TYPE)
 message(STATUS "CySkalyr: using CySokl (${_cyskalyr_cysokl_type})")

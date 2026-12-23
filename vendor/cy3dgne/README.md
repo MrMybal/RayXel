@@ -90,14 +90,13 @@ configuring. Ensure the CyNNL revision contains version 0.4 or newer.
 ### Train a first model
 
 ```sh
-./build/cpu-release/cy3dgne-train --backend cpu --preset tiny --look photoreal --width 48 --height 36 --spp 16 --views 3 --steps 40 --out model.cy3dgne
+./build/cpu-release/cy3dgne-train --backend cpu --preset tiny --look photoreal --width 48 --height 36 --spp 16 --views 3 --out model.cy3dgne
 ```
 
-On Windows, append `.exe` to executable names. This CLI trains the included scene;
-custom datasets use `distillModel` with precomputed `SceneFrame` data in C++.
-Quality metrics in the CLI summary evaluate the first training view. Its SSIM
-variant uses 4×4 luminance tiles and is not standard SSIM. Evaluate unseen views
-separately before drawing conclusions about generalization.
+On Windows, append `.exe` to executable names. This CLI trains the included
+scene, or frames captured by your engine with `--pairs` (`.cy3pair` files written
+by `saveTrainingPair`). Quality metrics in the summary evaluate a view that is not
+learned. Their SSIM variant uses 4×4 luminance tiles and is not standard SSIM.
 
 <details>
 <summary>Vulkan build, benchmarks and CMake integration</summary>

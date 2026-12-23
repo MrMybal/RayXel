@@ -18,6 +18,7 @@
 
 #include <array>
 #include <iterator>
+#include <utility>
 
 namespace cysokl {
 
@@ -25,7 +26,10 @@ namespace detail::bits {
 
 inline constexpr usize kWordBits = 64;
 
-[[nodiscard]] constexpr usize wordCount(usize bits) noexcept { return (bits + kWordBits - 1) / kWordBits; }
+/// Words needed for `bits` bits. Rounds up without an addition that could wrap around.
+[[nodiscard]] constexpr usize wordCount(usize bits) noexcept {
+    return bits / kWordBits + (bits % kWordBits != 0 ? 1u : 0u);
+}
 
 /// Mask of the valid bits in the last word (all ones when bits is a multiple of 64).
 [[nodiscard]] constexpr u64 tailMask(usize bits) noexcept {
@@ -286,6 +290,20 @@ public:
     explicit BasicDynamicBitset(usize bits, bool value = false, const A& allocator = A()) : words_(allocator) {
         resize(bits, value);
     }
+
+    BasicDynamicBitset(const DynamicBitset&) = default;
+    DynamicBitset& operator=(const DynamicBitset&) = default;
+    /// Takes the bits and the allocator; `other` is left empty and can be used again.
+    BasicDynamicBitset(DynamicBitset&& other) noexcept
+        : words_(std::move(other.words_)), bits_(std::exchange(other.bits_, 0)) {}
+    DynamicBitset& operator=(DynamicBitset&& other) noexcept {
+        if (this != &other) {
+            words_ = std::move(other.words_);
+            bits_ = std::exchange(other.bits_, 0);
+        }
+        return *this;
+    }
+    ~BasicDynamicBitset() = default;
 
     [[nodiscard]] usize size() const noexcept { return bits_; }
     [[nodiscard]] bool empty() const noexcept { return bits_ == 0; }

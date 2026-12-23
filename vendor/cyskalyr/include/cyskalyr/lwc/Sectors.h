@@ -12,8 +12,9 @@
 //
 // One definition for every Cyngine library: a sector is [origin, origin + size) on each axis (the
 // lower faces belong to it), sectorOf is floor(position / size), and the coordinates are i64 so
-// that no world overflows them. With a power-of-two size (the default), every conversion below is
-// exact in f64 and `local` is in [0, size).
+// that no world overflows them. In the sector that contains the point, `local` is in [0, size): an
+// index of cell taken from it never overflows. With a power-of-two size (the default), every
+// conversion below is exact in f64.
 //
 // Copyright (c) 2026 MrMybal CyberAlien - MIT License
 #pragma once
@@ -68,11 +69,34 @@ inline constexpr f64 kDefaultSectorSize = kDefaultOriginCell;
     return {static_cast<f64>(sector.x) * sectorSize, static_cast<f64>(sector.y) * sectorSize,
             static_cast<f64>(sector.z) * sectorSize};
 }
+namespace detail {
+
+/// `local` brought back into [0, size) when it is the coordinate of a point of the sector `index`
+/// that rounding put on the upper face, or under the lower one.
+[[nodiscard]] constexpr f32 keepInSector(f32 local, f64 world, i64 index, f64 sectorSize) noexcept {
+    const bool above = static_cast<f64>(local) >= sectorSize;
+    if (!(above || 0.0f > local) || floorToI64(world / sectorSize) != index) {
+        return local;
+    }
+    if (!above) {
+        return 0.0f;
+    }
+    const f32 size = narrowDown(sectorSize);
+    return static_cast<f64>(size) >= sectorSize ? nextDown(size) : size;
+}
+
+} // namespace detail
+
 /// `world` relative to the lower corner of `sector`, rounded once to f32 (toCameraRelative with the
-/// sector origin). Any sector may be given, not only the one that contains the point.
+/// sector origin). Any sector may be given, not only the one that contains the point. In the one
+/// that sectorOf gives, the result is in [0, sectorSize): a point less than an f32 rounding under
+/// the upper face gets the largest f32 below the size.
 [[nodiscard]] constexpr Vec3 localInSector(const DVec3& world, const SectorCoord& sector,
                                            f64 sectorSize = kDefaultSectorSize) noexcept {
-    return toCameraRelative(world, sectorOrigin(sector, sectorSize));
+    const Vec3 local = toCameraRelative(world, sectorOrigin(sector, sectorSize));
+    return {detail::keepInSector(local.x, world.x, sector.x, sectorSize),
+            detail::keepInSector(local.y, world.y, sector.y, sectorSize),
+            detail::keepInSector(local.z, world.z, sector.z, sectorSize)};
 }
 /// The world position of a point given relative to the lower corner of `sector`.
 [[nodiscard]] constexpr DVec3 worldFromSector(const SectorCoord& sector, const Vec3& local,

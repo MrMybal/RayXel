@@ -5,12 +5,17 @@
 #include "cynnl/core/serializer.hpp"
 
 #include <algorithm>
-#include <vector>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 namespace cynfi {
 
@@ -20,14 +25,18 @@ constexpr char kCynfiMagic[8] = {'C', 'Y', 'N', 'F', 'I', '\0', '\r', '\n'};
 
 // CONF section layout (60 bytes, little-endian, field by field so it does not depend on the
 // compiler's struct padding or bool representation):
-//   u32 preset | f32 x6 SceneCutConfig | u32 enablePhotometricRefinement | i32 searchRadiusCoarse
+//   u32 preset | f32 x6 SceneCutConfig | u32 photometric flags | i32 searchRadiusCoarse
 //   | f32 photoMargin, smoothnessWeight, maxFlowPx | f32 depthOcclusionEps, extrapMaxSafeFlowPx
 //   | u32 enableExtrapAccel
+// Photometric flags: bit 0 = enablePhotometricRefinement, bit 1 = !refineEngineMotionVectors. Bit 1 is
+// only set for a non-default value: such a file is refused by readers older than the flag, every other
+// file is unchanged.
 // Version 1 files memcpy'd an MSVC struct of the same size: the two bools are single bytes followed
 // by 3 padding bytes (offsets 28 and 56), so v1 reads only the low byte of those words.
 constexpr size_t kConfSectionBytes = 60u;
 constexpr size_t kConfBoolOffsetPhoto = 28u;
 constexpr size_t kConfBoolOffsetAccel = 56u;
+constexpr uint32_t kConfPhotoFlagKeepEngineMv = 2u;
 
 template <typename T>
 void appendBytes(std::vector<uint8_t>& dst, const T& val) {
@@ -46,7 +55,8 @@ std::vector<uint8_t> encodeConfSection(const NfiPipelineConfig& cfg) {
     appendBytes(out, cfg.sceneCut.mvDivergenceThresh);
     appendBytes(out, cfg.sceneCut.mvConsistencyEpsPx);
     appendBytes(out, cfg.sceneCut.maxSafeMvPx);
-    appendBytes(out, static_cast<uint32_t>(cfg.opticalFlow.enablePhotometricRefinement ? 1u : 0u));
+    appendBytes(out, (cfg.opticalFlow.enablePhotometricRefinement ? 1u : 0u) |
+                     (cfg.opticalFlow.refineEngineMotionVectors ? 0u : kConfPhotoFlagKeepEngineMv));
     appendBytes(out, cfg.opticalFlow.searchRadiusCoarse);
     appendBytes(out, cfg.opticalFlow.photoMargin);
     appendBytes(out, cfg.opticalFlow.smoothnessWeight);
@@ -89,10 +99,14 @@ Status decodeConfSection(std::span<const uint8_t> conf, uint32_t version, NfiPip
     cfg.sceneCut.mvDivergenceThresh  = readAt<float>(conf, 16);
     cfg.sceneCut.mvConsistencyEpsPx  = readAt<float>(conf, 20);
     cfg.sceneCut.maxSafeMvPx         = readAt<float>(conf, 24);
-    if (Status st = decodeBool(conf, kConfBoolOffsetPhoto, version, cfg.opticalFlow.enablePhotometricRefinement);
-        !st.ok()) {
-        return st;
+    // v1: one bool byte (0/1) + 3 padding bytes of unspecified content. v2: the photometric flags.
+    const uint32_t photoFlags = (version == 1u) ? static_cast<uint32_t>(conf[kConfBoolOffsetPhoto])
+                                                : readAt<uint32_t>(conf, kConfBoolOffsetPhoto);
+    if (photoFlags > (version == 1u ? 1u : (1u | kConfPhotoFlagKeepEngineMv))) {
+        return Status::error(StatusCode::InvalidFormat, "CONF section holds invalid photometric flags");
     }
+    cfg.opticalFlow.enablePhotometricRefinement = (photoFlags & 1u) != 0u;
+    cfg.opticalFlow.refineEngineMotionVectors   = (photoFlags & kConfPhotoFlagKeepEngineMv) == 0u;
     cfg.opticalFlow.searchRadiusCoarse = readAt<int32_t>(conf, 32);
     cfg.opticalFlow.photoMargin        = readAt<float>(conf, 36);
     cfg.opticalFlow.smoothnessWeight   = readAt<float>(conf, 40);
@@ -325,21 +339,65 @@ Result<NfiModelPackage> deserializeCynfiModel(std::span<const uint8_t> bytes) {
     return pkg;
 }
 
+namespace {
+
+// `path` as UTF-8, for messages: path::string() throws on names the system code page cannot represent.
+std::string pathText(const std::filesystem::path& path) {
+    try {
+        const std::u8string text = path.u8string();
+        return std::string(text.begin(), text.end());
+    } catch (...) {
+        return "<unprintable path>";
+    }
+}
+
+// Writes a temporary file of its own beside `path`, closes and checks it, then renames it over `path`.
+// On failure the previous file is untouched and the temporary one is removed.
+// Same as cynnl::writeFileAtomically, which only exists from CyNNL 0.4.2 (CyNFI accepts every 0.4.x).
+Status saveFileAtomically(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+    static std::atomic<uint32_t> counter{0u}; // separates the saves of this process, the random part the processes
+    char suffix[32];
+    std::snprintf(suffix, sizeof(suffix), ".%08x-%x.tmp", static_cast<unsigned>(std::random_device{}()),
+                  static_cast<unsigned>(counter.fetch_add(1u, std::memory_order_relaxed)));
+    std::filesystem::path tmp = path;
+    tmp += suffix;
+
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        return Status::error(StatusCode::IoError, "Unable to open file for writing: " + pathText(tmp));
+    }
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    ofs.close(); // writes the last block: check after it, not before
+    std::error_code ec;
+    if (ofs.fail()) {
+        std::filesystem::remove(tmp, ec);
+        return Status::error(StatusCode::IoError, "Failed to write file: " + pathText(path));
+    }
+    std::filesystem::rename(tmp, path, ec);
+#ifdef _WIN32
+    // Windows refuses to replace a file that an antivirus, an indexer or a reader holds: try again for
+    // about half a second.
+    for (uint32_t delayMs = 1u; ec && delayMs <= 256u; delayMs *= 2u) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+        std::filesystem::rename(tmp, path, ec);
+    }
+#endif
+    if (ec) {
+        const std::string reason = ec.message();
+        std::filesystem::remove(tmp, ec);
+        return Status::error(StatusCode::IoError, "Unable to replace file: " + pathText(path) + " (" + reason + ")");
+    }
+    return Status::success();
+}
+
+} // namespace
+
 Status saveCynfiFile(const NfiModelPackage& pkg, const std::filesystem::path& path) {
     auto res = serializeCynfiModel(pkg);
     if (!res.ok()) {
         return res.status();
     }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        return Status::error(StatusCode::IoError, "Unable to open file for writing: " + path.string());
-    }
-    ofs.write(reinterpret_cast<const char*>(res.value().data()),
-              static_cast<std::streamsize>(res.value().size()));
-    if (!ofs.good()) {
-        return Status::error(StatusCode::IoError, "Failed while writing .cynfi file: " + path.string());
-    }
-    return Status::success();
+    return saveFileAtomically(path, res.value());
 }
 
 Result<NfiModelPackage> loadCynfiFile(const std::filesystem::path& path) {
@@ -468,12 +526,10 @@ Status writePpm(const std::filesystem::path& path,
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
     }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        return Status::error(StatusCode::IoError, "Cannot open PPM file: " + path.string());
-    }
-    ofs << "P6\n" << width << " " << height << "\n255\n";
-    std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3u);
+    const std::string header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
+    std::vector<uint8_t> file(header.size() + static_cast<size_t>(width) * height * 3u);
+    std::copy(header.begin(), header.end(), file.begin());
+    uint8_t* rgb = file.data() + header.size();
     auto toSrgbByte = [](float x) -> uint8_t {
         const float c = std::clamp(x, 0.0f, 1.0f);
         const float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
@@ -484,9 +540,7 @@ Status writePpm(const std::filesystem::path& path,
         rgb[i * 3u + 1u] = toSrgbByte(rgba[i].g);
         rgb[i * 3u + 2u] = toSrgbByte(rgba[i].b);
     }
-    ofs.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
-    return ofs.good() ? Status::success()
-                      : Status::error(StatusCode::IoError, "Failed writing PPM: " + path.string());
+    return saveFileAtomically(path, file);
 }
 
 } // namespace cynfi

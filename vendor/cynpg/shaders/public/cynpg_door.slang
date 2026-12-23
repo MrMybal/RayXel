@@ -39,6 +39,8 @@ float3 cynpgDoorDirect(CynpgDoor s,CynpgHit hit,CynpgMixture m,bool guided,float
     if(cs<=0||pl<=0)return 0;CynpgHit occ=cynpgDoorIntersect(s,hit.position+hit.normal*1e-4,wi);
     if(!occ.light||occ.distance<dist-2e-4)return 0;
     if(s.analyticLight)return hit.albedo*s.emission*(cs*(-wi.x)/(CYNPG_PI*dist*dist));
+    // The alpha that cynpgSampleGuidedMis uses, or the two halves of the MIS disagree on the density.
+    alpha=cynpgDefensiveAlpha(alpha);
     float p=cs/CYNPG_PI;if(guided)p=(1-alpha)*p+alpha*cynpgEvalVmfMixturePdf(m,wi);
     return hit.albedo*s.emission*(cs/CYNPG_PI/(pl+p));
 }

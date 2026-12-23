@@ -16,6 +16,13 @@ inline bool hasNonZeroReflectance(Vec3 kd, Vec3 ks) noexcept {
     return std::max({r.x, r.y, r.z}) >= 1e-4f;
 }
 
+// shaders/kernels/blend_ema.slang
+void blendTowards(std::span<float> ema, std::span<const float> trained, float blend) noexcept {
+    for (size_t i = 0u; i < ema.size(); ++i) {
+        ema[i] += blend * (trained[i] - ema[i]);
+    }
+}
+
 } // namespace
 
 Result<CpuNrcSession> CpuNrcSession::create(const NrcConfig& cfg) {
@@ -35,8 +42,16 @@ Result<CpuNrcSession> CpuNrcSession::create(const NrcConfig& cfg) {
     return session;
 }
 
-void CpuNrcSession::setSpaceParams(const NrcSpaceParams& params) noexcept {
+Status CpuNrcSession::setSpaceParams(const NrcSpaceParams& params) {
+    if (Status st = validateSpaceParams(params); !st.ok()) {
+        return st;
+    }
     space_ = params;
+    return Status::success();
+}
+
+Status CpuNrcSession::notifySceneChange(float intensity, uint32_t frames) {
+    return addSceneChange(reaction_, intensity, frames);
 }
 
 Status CpuNrcSession::resetCache(uint64_t newSeed) {
@@ -49,6 +64,7 @@ Status CpuNrcSession::resetCache(uint64_t newSeed) {
     }
     network_ = std::move(netRes.value());
     frameIndex_ = 0ull;
+    reaction_ = NrcSceneReaction{};
     return Status::success();
 }
 
@@ -287,9 +303,16 @@ NrcTrainStats CpuNrcSession::resolveAndTrain(std::span<const NrcTrainRecord> rec
     // step trains on the whole pool when it fits the batch, otherwise every step draws trainBatchSize
     // samples with cynnl::gatherIndex(nrcTrainBatchSeed(frame, step), ...). Empty pools and steps
     // with non-finite gradients are skipped and do not advance the optimizer step count.
-    const uint32_t steps = (stepsOverride > 0u) ? stepsOverride : cfg_.trainStepsPerFrame;
+    // The reaction to a scene change runs more steps, and moves the EMA weights towards the trained ones
+    // before each of them: the step then derives the inference weights from the result.
+    const uint32_t steps = (stepsOverride > 0u) ? stepsOverride : reaction_.trainSteps(cfg_.trainStepsPerFrame);
+    const float emaBlend = cfg_.enableEma ? reaction_.emaBlend() : 0.0f;
     const bool sequentialIfFits = (steps == 1u);
     for (uint32_t s = 0u; s < steps && resolved.sampleCount > 0u; ++s) {
+        if (emaBlend > 0.0f) {
+            blendTowards(network_.mlpEmaParams(), network_.mlpMasterParams(), emaBlend);
+            blendTowards(network_.encEmaParams(), network_.encMasterParams(), emaBlend);
+        }
         auto loss = network_.trainStepGather(resolved.inputs, resolved.targets, resolved.sampleCount,
                                              cfg_.trainBatchSize, nrcTrainBatchSeed(frameIndex_, s),
                                              sequentialIfFits, 0u);
@@ -299,6 +322,7 @@ NrcTrainStats CpuNrcSession::resolveAndTrain(std::span<const NrcTrainRecord> rec
         }
     }
 
+    reaction_.advance();
     ++frameIndex_;
     stats.totalTrainSteps = totalTrainSteps();
     return stats;

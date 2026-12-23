@@ -1,7 +1,8 @@
 // RayXel's isolated GPU host. Each editor owns one mapping per active view.
-// Scene geometry crosses the process boundary once. Only the camera and
-// completed pixels travel through shared memory during interactive rendering.
+// A snapshot initializes the scene. The host can reuse the pixel buffer for
+// incremental RXD3 edits while the worker is idle.
 #include "rayxel/RayXel.hpp"
+#include "../RxsScene.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -33,150 +34,10 @@ struct Control {
     u32 dofOptions; // low 3 bits: PT spp, bit 3 disables temporal reconstruction
 };
 static_assert(sizeof(Control) == 512 && offsetof(Control, camera) == 64 && offsetof(Control, dof) == 496);
-void require(bool ok, const char* message) {
-    if (!ok) throw std::runtime_error(message);
-}
-void check(const Status& s) { if (!s) throw std::runtime_error(s.message); }
-template<class T> T take(Result<T> r) {
-    if (!r) throw std::runtime_error(r.status().message);
-    return r.takeValue();
-}
-
-struct Reader {
-    std::ifstream in;
-    explicit Reader(const fs::path& path) : in(path, std::ios::binary) {
-        require(in.good() && get<u32>() == 0x32445852u, "Invalid RayXel scene version");
-    }
-    void bytes(void* ptr, size_t count) {
-        require(bool(in.read(static_cast<char*>(ptr), static_cast<std::streamsize>(count))), "Incomplete scene");
-    }
-    template<class T> T get() { T v{}; bytes(&v,sizeof(v)); return v; }
-    float scalar() {
-        auto x = get<float>();
-        require(std::isfinite(x), "Non-finite scene value");
-        return x;
-    }
-    Vec3f vec() { return {scalar(), scalar(), scalar()}; }
-    Vec3d pos() { return {scalar(), scalar(), scalar()}; }
-};
-struct Bounds {
-    Vec3f lo{1e30f,1e30f,1e30f}, hi{-1e30f,-1e30f,-1e30f};
-    void add(Vec3f v) {
-        lo = {std::min(lo.x,v.x),std::min(lo.y,v.y),std::min(lo.z,v.z)};
-        hi = {std::max(hi.x,v.x),std::max(hi.y,v.y),std::max(hi.z,v.z)};
-    }
-    void include(const Bounds& b, const Mat4f& m) {
-        for (u32 i=0; i<8; ++i) {
-            Vec3f v{i&1 ? b.hi.x:b.lo.x,i&2 ? b.hi.y:b.lo.y,i&4 ? b.hi.z:b.lo.z};
-            const auto& a = m.m;
-            add({v.x*a[0]+v.y*a[4]+v.z*a[8]+a[12], v.x*a[1]+v.y*a[5]+v.z*a[9]+a[13],
-                 v.x*a[2]+v.y*a[6]+v.z*a[10]+a[14]});
-        }
-    }
-};
-
-struct Textures {
-    rhi::Device& device;
-    rhi::SamplerHandle sampler{};
-    std::vector<rhi::TextureHandle> maps;
-    ~Textures() {
-        for (auto handle : maps) device.destroyTexture(handle);
-        if (sampler.valid()) device.destroySampler(sampler);
-    }
-    void add(Reader& reader) {
-        const auto w=reader.get<u32>(), h=reader.get<u32>(), srgb=reader.get<u32>();
-        require(w && h && w<=8192 && h<=8192, "Invalid texture dimensions");
-        std::vector<u8> rgba(size_t(w)*h*4);
-        reader.bytes(rgba.data(),rgba.size());
-        if (!sampler.valid()) {
-            rhi::SamplerDesc desc{};
-            desc.addressU=desc.addressV=rhi::SamplerAddressMode::Repeat;
-            sampler=take(device.createSampler(desc));
-        }
-        rhi::TextureDesc texture{};
-        texture.extent={w,h,1};
-        texture.format=srgb ? rhi::Format::RGBA8_SRGB : rhi::Format::RGBA8_UNORM;
-        texture.usage=rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
-        maps.push_back(take(device.createTexture(texture)));
-        rhi::TextureMipUpload mip{};
-        mip.data=rgba;
-        check(device.uploadTextureMips(maps.back(),{&mip,1}));
-    }
-    void bind(MaterialDesc& m, u32 index) {
-        if (index==0xffffffffu) return;
-        require(index<maps.size(),"Unknown image reference");
-        m.samplerIndex=device.getSamplerBindlessIndex(sampler);
-        m.albedoTexIndex=take(device.textureInfo(maps[index])).bindlessSampledIndex;
-    }
-};
-
-Bounds load(Scene& scene, Textures& textures, const fs::path& path) {
-    Reader r(path);
-    std::vector<std::pair<MeshHandle, Bounds>> meshes;
-    Bounds world;
-    u32 instances = 0;
-    while (auto op = r.get<u32>()) {
-        if (op == 1) {
-            auto nv = r.get<u32>(), ni = r.get<u32>();
-            require(nv >= 3 && nv <= 32000000 && ni && ni <= 96000000 && ni%3 == 0, "Invalid mesh size");
-            MeshDesc mesh;
-            Bounds local;
-            mesh.vertices.resize(nv);
-            // Chunks keep peak memory bounded on scanned or subdivided assets.
-            std::array<float, 8*1024> chunk;
-            for (u32 at=0; at<nv;) {
-                u32 batch = std::min(nv-at,1024u);
-                r.bytes(chunk.data(),batch*32u);
-                for (u32 j=0; j<batch; ++j) {
-                    const float* p = &chunk[8*j];
-                    for (int k=0;k<8;++k) require(std::isfinite(p[k]),"Invalid mesh coordinates");
-                    auto& v=mesh.vertices[at++];
-                    v.px=p[0]; v.py=p[1]; v.pz=p[2]; v.nx=p[3]; v.ny=p[4]; v.nz=p[5]; v.u=p[6]; v.v=p[7];
-                    local.add({v.px,v.py,v.pz});
-                }
-            }
-            mesh.indices.resize(ni);
-            r.bytes(mesh.indices.data(),ni*sizeof(u32));
-            for (u32 i:mesh.indices) require(i<nv,"Mesh index out of bounds");
-            meshes.emplace_back(take(scene.addMesh(mesh)),local);
-        } else if (op == 2) {
-            InstanceDesc obj;
-            auto id = r.get<u32>();
-            require(id<meshes.size(),"Unknown mesh");
-            obj.mesh=meshes[id].first;
-            obj.objectId=r.get<u32>();
-            for (auto& f:obj.transform.m) f=r.scalar();
-            world.include(meshes[id].second,obj.transform);
-            MaterialDesc m;
-            m.baseColor=r.vec(); m.metallic=r.scalar(); m.roughness=r.scalar();
-            m.ior=r.scalar(); m.transmissionWeight=r.scalar(); m.coatWeight=r.scalar();
-            m.emissionColor=r.vec(); m.emissionStrength=1; m.coatRoughness=r.scalar();
-            textures.bind(m,r.get<u32>());
-            obj.material=take(scene.addMaterial(m));
-            take(scene.addInstance(obj));
-            ++instances;
-        } else if (op == 3) {
-            LightDesc l;
-            auto type=r.get<u32>();
-            require(type<=3,"Invalid light type");
-            l.type=static_cast<LightType>(type);
-            l.position=r.pos(); l.direction=r.vec(); l.tangent=r.vec(); l.color=r.vec();
-            l.intensity=r.scalar(); l.radius=r.scalar(); l.width=r.scalar(); l.height=r.scalar();
-            l.spotInnerCos=r.scalar(); l.spotOuterCos=r.scalar();
-            take(scene.addLight(l));
-        } else if (op == 4) {
-            EnvironmentDesc e;
-            e.zenithColor=e.horizonColor=e.groundColor=r.vec();
-            scene.setEnvironment(e);
-        } else if (op == 5) {
-            textures.add(r);
-        } else throw std::runtime_error("Unknown RayXel scene record");
-    }
-    require(instances>0,"No visible triangle meshes in the scene");
-    world.lo=world.lo-Vec3f{.01f,.01f,.01f};
-    world.hi=world.hi+Vec3f{.01f,.01f,.01f};
-    return world;
-}
+using rayxel::app::rxs::check;
+using rayxel::app::rxs::require;
+using rayxel::app::rxs::take;
+using rayxel::app::rxs::Textures;
 
 void runWorker(Control& c, HANDLE parent, const fs::path& job) {
     const auto w=c.width,h=c.height;
@@ -189,6 +50,8 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
     auto preset=take(RenderMode::preset(mode==0?"progressive":mode==1?"realtime":mode==2?"realtime-pt":"cyndl"));
     auto& settings=preset.settings;
     settings.width=w; settings.height=h; settings.maxBounces=c.bounces;
+    // Editor display choice is independent of the scene-linear EXR.
+    if (c.flags&128u) settings.toneMap=ToneMapOperator::Filmic;
     settings.neural.enable3dgne=(c.flags&4u)!=0;
     if (mode>=3) {
         settings.ndl.profile=mode-3;
@@ -206,12 +69,18 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
     dd.applicationName="RayXel DCC";
     dd.headless=true;
     dd.enableValidation=GetEnvironmentVariableW(L"RAYXEL_DCC_VALIDATE",nullptr,0)>0;
-    dd.pipelineCachePath.clear();
+    // Shared by the workers next to this executable. Without it, every opened view compiles all pipelines.
+    try {
+        wchar_t exe[32768]{};
+        if (GetModuleFileNameW(nullptr,exe,u32(std::size(exe)))<std::size(exe))
+            dd.pipelineCachePath=fs::path(exe).replace_filename("rayxel_worker.vkcache").string();
+    } catch (const std::exception&) {} // a path outside the ANSI code page: no cache
     dd.hostDeviceRequest=req.callback();
     auto device=take(rhi::createVulkanDevice(dd));
-    Textures textures{*device,{},{}};
+    Textures textures{*device};
     Scene scene(*device);
-    const auto bounds=load(scene,textures,job/"scene.rxs");
+    rayxel::app::rxs::LiveScene live;
+    auto bounds=rayxel::app::rxs::load(scene,textures,job/"scene.rxs",nullptr,&live);
     neural::NeuralHub hub;
     if (mode || settings.neural.enable3dgne) {
         require(req.usable(),"CyNNL unavailable on the active Vulkan GPU");
@@ -224,16 +93,51 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
     std::array<float,10> previous{};
     u32 lastMode=0, lastOptics=0;
     float lastAperture=0, lastFocus=0;
-    std::vector<u8> rgba;
-    std::vector<float> hdr;
+    // Sleep(2) lasts up to 15 ms at the default timer rate. This timer keeps its promise.
+    struct Timer { HANDLE h; ~Timer() { if (h) CloseHandle(h); } } timer{
+        CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS)};
+    auto idle=[&] {
+        LARGE_INTEGER due{}; due.QuadPart=-5000; // 0.5 ms
+        if (timer.h && SetWaitableTimer(timer.h,&due,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer.h,10);
+        else Sleep(1);
+    };
+    // Follow edits which leave the volume the networks were set up for.
+    auto grow=[&](const rayxel::app::rxs::Bounds& edit) {
+        if (!hub.isInitialized() || edit.lo.x>edit.hi.x) return;
+        const auto inside=[&](Vec3f v) { return v.x>=bounds.lo.x && v.y>=bounds.lo.y && v.z>=bounds.lo.z &&
+                                                v.x<=bounds.hi.x && v.y<=bounds.hi.y && v.z<=bounds.hi.z; };
+        if (inside(edit.lo) && inside(edit.hi)) return;
+        bounds.add(edit.lo); bounds.add(edit.hi);
+        // The networks start again: leave some room, so that dragging an object does not do it every frame.
+        const Vec3f margin=(bounds.hi-bounds.lo)*.25f;
+        bounds.lo=bounds.lo-margin; bounds.hi=bounds.hi+margin;
+        check(hub.setSceneBounds(bounds.lo,bounds.hi));
+    };
     auto* out=reinterpret_cast<unsigned char*>(&c)+sizeof(c);
     while (!InterlockedCompareExchange(&c.stop,0,0) && WaitForSingleObject(parent,0)==WAIT_TIMEOUT) {
-        if (InterlockedCompareExchange(&c.state,0,0)!=1) { Sleep(2); continue; }
+        if (InterlockedCompareExchange(&c.state,0,0)!=1) { idle(); continue; }
         if (c.save) {
-            check(session.saveMultiLayerExr((job/"RayXel.exr").string()));
+            check(session.saveMultiLayerExr(job/"RayXel.exr"));
             c.save=0;
         } else {
             auto start=steady_clock::now();
+            // The editor relinquishes the pixel buffer before it publishes state 1.
+            const bool updated=(c.flags&64u) && c.reserved;
+            if (updated) {
+                if (c.reserved==0xffffffffu) {
+                    const auto path=job/"update.rxd";
+                    rayxel::app::rxs::Reader update(path,0x33445852u);
+                    grow(rayxel::app::rxs::records(scene,textures,update,live,nullptr,true));
+                } else {
+                    MEMORY_BASIC_INFORMATION region{};
+                    require(VirtualQuery(&c,&region,sizeof(region)) && region.BaseAddress==&c &&
+                            c.reserved<=64u*1024*1024 && sizeof(c)+c.reserved<=region.RegionSize,
+                            "Invalid scene update size");
+                    rayxel::app::rxs::Reader update(std::span<const u8>(out,c.reserved));
+                    grow(rayxel::app::rxs::records(scene,textures,update,live,nullptr,true));
+                }
+                c.reserved=0;
+            }
             auto* p=c.camera;
             require(c.dof<=4 && (!c.dof || (c.aperture>0 && std::isfinite(c.aperture) &&
                     c.focus>=.01f && std::isfinite(c.focus))),"Invalid depth of field settings");
@@ -243,8 +147,8 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
                     "CyNDOF PT requires Wavefront and 1, 2 or 4 samples per frame");
             settings.dofStrict=c.dof>=3;
             settings.dofTemporal=!(c.dofOptions&8u);
-            settings.resetAccumulation=lastOptics!=c.dofOptions;
-            if (!std::equal(previous.begin(),previous.end(),p) || lastMode!=c.dof || lastOptics!=c.dofOptions ||
+            settings.resetAccumulation=updated || lastOptics!=c.dofOptions;
+            if (updated || !std::equal(previous.begin(),previous.end(),p) || lastMode!=c.dof || lastOptics!=c.dofOptions ||
                 lastAperture!=c.aperture || lastFocus!=c.focus) {
                 lastMode=c.dof; lastOptics=c.dofOptions; lastAperture=c.aperture; lastFocus=c.focus;
                 std::copy_n(p,10,previous.begin());
@@ -263,22 +167,17 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
             // PT reconstruction consumes a fresh lens batch on each frame.
             settings.samplesPerStep=ptLens ? lensSpp : count;
             check(session.renderStep(scene,settings));
-            c.frame+=ptLens ? 1u : count;
+            // An exposure-only refresh at convergence still needs the final OIDN pass.
+            c.frame=std::min(c.target,c.frame+(ptLens ? 1u : count));
             std::snprintf(c.message,sizeof(c.message),"%s%s%s",device->capabilities().deviceName.c_str(),
                           c.dof>=3?" / ":"",session.stats().dofStatus.c_str());
             if (!ptLens && mode==0 && (c.flags&1u) && c.frame==c.target) check(session.denoiseOidn(false));
             c.samples=session.stats().accumulatedSamples;
             c.ms=duration<float,std::milli>(steady_clock::now()-start).count();
             c.totalMs+=c.ms;
-            if (c.linear) {
-                check(session.readAovRgba32f(AovType::Combined,hdr));
-                require(hdr.size()==size_t(w)*h*4,"Unexpected HDR dimensions");
-                std::memcpy(out,hdr.data(),bytes);
-            } else {
-                check(session.readDisplayRgba8(rgba));
-                require(rgba.size()==bytes,"Unexpected display dimensions");
-                std::memcpy(out,rgba.data(),bytes);
-            }
+            // Straight into the memory shared with the editor.
+            if (c.linear) check(session.readAovRgba32f(AovType::Combined,std::span(reinterpret_cast<float*>(out),bytes/sizeof(float))));
+            else check(session.readDisplayRgba8(std::span(out,bytes)));
             require(device->validationErrorCount()==0,"Vulkan validation failed");
         }
         InterlockedExchange(&c.state,2);

@@ -12,6 +12,8 @@ using vk::ExternalVkContext;
 using vk::StagingRange;
 struct VkOptions {
     Config config{};
+    // At Half and Quarter, thin objects in front of the sky are evaluated per pixel,
+    // after the reduced image. Those beyond maxInferBatchSize stay black: leave room.
     uint maxInferBatchSize = 1920 * 1080, maxTrainBatchSize = 32768, frameSlots = 3;
     cynnl::ExecutionBackend inferBackend = cynnl::ExecutionBackend::Auto;
     cynnl::ExecutionBackend trainBackend = cynnl::ExecutionBackend::Auto;

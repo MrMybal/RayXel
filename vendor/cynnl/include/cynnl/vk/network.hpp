@@ -29,6 +29,13 @@
 //   (0, exp(safeExpMaxLog)]; None: unbounded). Sample counts are counts of samples, not of pixels:
 //   an image of W x H pixels is W * H samples in row-major pixel order when the host fills it that way.
 //
+//   Range. GpuCoopMat and GpuCoopVec compute the last layer in half precision too: an output beyond
+//   65 504, before or after its activation, comes out infinite there, while the other paths (CPU,
+//   GpuFp16, GpuDp4a) return it. As the path depends on the device, scale the training targets
+//   (exposure, logarithm) so that outputs stay below, or force the other paths
+//   (ExternalVkContext::disableCooperativeVector / disableCooperativeMatrix, or inferBackend).
+//   Weights are read in half precision on every GPU path but GpuDp4a: keep them below it as well.
+//
 //   Resolution. The network has no notion of image resolution: one sample per call slot. The
 //   accuracy of the GPU paths against the CPU reference is parityTolerance(backend)
 //   (cynnl/core/parity.hpp), the same for every path the device selects.
@@ -90,6 +97,10 @@ struct VkNetworkCreateInfo {
     // waiting for the command buffers recorded N frames earlier (only needed without push descriptors).
     uint32_t maxFramesInFlight = 0;
     // v0.3: pipeline cache for this network's kernels (VK_NULL_HANDLE = ExternalVkContext::pipelineCache).
+    // v0.4.1: create() builds only the pipelines of the network's own path (inference backend,
+    // fused or not, training when enabled); the others are built at their first use. Each one the
+    // driver has to compile costs seconds (docs/vk-utilities.md, "Pipelines and their cost"): a host
+    // gives a cache here or in ExternalVkContext and keeps it from one run to the next.
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
     // v0.3: sum the training loss and the MLP gradients in a fixed order (per-workgroup / per-split
     // partials + an ordered reduction pass) instead of float atomics, so identical inputs give
@@ -198,8 +209,8 @@ public:
         uint64_t mlpStep = 0;         // optimizer steps applied (MLP)
         uint64_t encodingStep = 0;    // optimizer steps applied (encoding)
         uint32_t lastSampleCount = 0; // samples of the last step (after clamping)
-        uint32_t skippedSteps = 0;    // steps skipped because of non-finite gradients
-        bool lastStepApplied = false; // false: no samples or non-finite gradients
+        uint32_t skippedSteps = 0;    // steps skipped because of non-finite or huge gradients
+        bool lastStepApplied = false; // false: no samples, non-finite or huge gradients
     };
 
     // Synchronisation contract (v0.3): every record* call starts with an execution + memory barrier
@@ -404,6 +415,9 @@ public:
     [[nodiscard]] uint32_t maxInferBatchSize() const noexcept;
     [[nodiscard]] uint32_t maxTrainBatchSize() const noexcept;
     [[nodiscard]] uint64_t allocatedDeviceMemoryBytes() const noexcept;
+    // v0.4.1: compute pipelines this network has built so far (create() builds those of its own
+    // path; another call may build one at its first use, see VkNetworkCreateInfo::pipelineCache).
+    [[nodiscard]] uint32_t builtPipelineCount() const noexcept;
     [[nodiscard]] BufferSlice lossBuffer(uint32_t networkId = 0) const noexcept;       // 4 bytes, float
     [[nodiscard]] BufferSlice trainStateBuffer(uint32_t networkId = 0) const noexcept; // 256 bytes, see TrainState
 

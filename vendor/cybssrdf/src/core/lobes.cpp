@@ -3,6 +3,8 @@
 
 #include "cybssrdf/core/lobes.hpp"
 
+#include "cybssrdf/core/optical.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -73,7 +75,7 @@ float evalMixturePdfDimless(const DecodedBssrdfParams& params, Vec2 u) noexcept 
 float evalMixturePdfWorld(const DecodedBssrdfParams& params,
                           Vec2 tangentOffsetWorld,
                           float referenceMfp) noexcept {
-    const float d = std::max(referenceMfp, 1e-5f);
+    const float d = std::max(referenceMfp, kMinLength);
     const float invD = 1.0f / d;
     return evalMixturePdfDimless(params, tangentOffsetWorld * invD) * (invD * invD);
 }
@@ -96,7 +98,7 @@ Vec3 evalChromaticTransmittance(const DecodedBssrdfParams& params,
     if (isBacklit) {
         return params.backlitTransmittance;
     }
-    const float d = std::max(referenceMfp, 1e-5f);
+    const float d = std::max(referenceMfp, kMinLength);
     const Vec2 u = tangentOffsetWorld * (1.0f / d);
     const float pdf = std::max(evalMixturePdfDimless(params, u), 1e-12f);
     const Vec3 prof = evalFrontProfileDimless(params, u);
@@ -110,7 +112,7 @@ PathTraceSample samplePathTraceSurrogate(const DecodedBssrdfParams& params,
                                          float u2,
                                          float u3) noexcept {
     PathTraceSample s{};
-    const float d = std::max(referenceMfp, 1e-5f);
+    const float d = std::max(referenceMfp, kMinLength);
 
     // Choose lobe k in {0, 1}
     const uint32_t k = (u0 < params.lobes[0].weight) ? 0u : 1u;
@@ -140,7 +142,7 @@ PathTraceSample samplePathTraceSurrogate(const DecodedBssrdfParams& params,
 
 RealTimeEvalResult evalRealTimeMode(const DecodedBssrdfParams& params,
                                     float referenceMfp) noexcept {
-    const float d = std::max(referenceMfp, 1e-5f);
+    const float d = std::max(referenceMfp, kMinLength);
     RealTimeEvalResult r{};
     r.frontReflectance = params.frontReflectance;
     r.backlitTransmittance = params.backlitTransmittance;

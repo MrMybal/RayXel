@@ -18,7 +18,8 @@
 namespace cynkp::vk {
 
 // ---------------------------------------------------------------------------
-// Per-subpass GPU timestamp breakdown (ms/frame)
+// Per-subpass GPU timestamp breakdown (ms/frame). Only the CoopMat backend has a separate reprojection
+// pass: with the others, reprojectMs is 0 and kpnPredictFilterMs includes the reprojection.
 // ---------------------------------------------------------------------------
 struct VkPassTimings {
     double dilateMvMs        = 0.0;
@@ -73,7 +74,8 @@ struct VkFrameBindings {
     cynnl::vk::BufferSlice denoisedDiffOut;   // Optional Modes 2/3 denoised diffuse       (Vec4[outW*outH])
     cynnl::vk::BufferSlice denoisedSpecOut;   // Optional Modes 2/3 denoised specular      (Vec4[outW*outH])
 
-    // Optional camera params buffer (1x GpuCameraParams = 8x Vec4) for specular virtual MV
+    // Optional camera params buffer (1x GpuCameraParams = 8x Vec4), in all modes: specular virtual MV
+    // and depth test of the history (see FrameInputs::camera)
     cynnl::vk::BufferSlice cameraParamsBuf;
 };
 
@@ -126,6 +128,8 @@ public:
     // If profiler != nullptr, writes kVkSessionTimestampCount timestamps starting at queryBase.
     // Synchronisation: the host must make its writes to the input slices visible to compute shader
     // reads before this call, and add a barrier from compute shader writes before reading outputs.
+    // Between two frames of the session, recorded back to back in one command buffer or in successive
+    // submissions to the same queue, the host needs no barrier for the session's own buffers.
     // On error nothing usable was recorded: do not submit the command buffer.
     [[nodiscard]] Status recordFrame(VkCommandBuffer cmd,
                                      const VkFrameBindings& bindings,

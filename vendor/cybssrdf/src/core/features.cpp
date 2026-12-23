@@ -8,6 +8,16 @@
 
 namespace cybssrdf {
 
+namespace {
+
+// 0 for a very thin object, 1 for one with nothing behind it. The upper bound keeps infinity / infinity out.
+float thicknessFeature(float thickness, float dRef) noexcept {
+    const float t = std::min(std::max(0.0f, thickness), kInfiniteThickness);
+    return t / (t + dRef);
+}
+
+} // namespace
+
 void packFeatures(const LocalSurfaceQuery& query, std::span<float, kFeatureDim> out) noexcept {
     const float dRef = query.optical.referenceMfp();
     const float invDRef = 1.0f / dRef;
@@ -36,10 +46,8 @@ void packFeatures(const LocalSurfaceQuery& query, std::span<float, kFeatureDim> 
     out[10] = std::tanh(0.5f * (k1d + k2d));
 
     // 11..12: dimensionless local thickness d_thick / (d_thick + d_ref) in [0, 1]
-    const float thick = std::max(0.0f, query.geom.thickness);
-    const float thickAvg = std::max(0.0f, query.geom.thicknessAvg);
-    out[11] = thick / (thick + dRef);
-    out[12] = thickAvg / (thickAvg + dRef);
+    out[11] = thicknessFeature(query.geom.thickness, dRef);
+    out[12] = thicknessFeature(query.geom.thicknessAvg, dRef);
 
     // 13..15: local view direction in tangent frame (cosThetaO, omegaOt, omegaOb)
     const Vec3 v = normalize(query.viewLocal);

@@ -9,6 +9,12 @@
 //
 // Every distance is measured along the ray from its origin, in world units, and is >= 0: a ray
 // does not see what is behind its origin. Shapes are closed sets (a ray grazing a face hits).
+//
+// Round shapes and distance: whether a ray meets a sphere or a capsule is decided on the distance
+// between the line and the centre (or the axis), never on the difference of two squared distances
+// to the origin of the ray, which f32 cannot hold beyond a few tens of metres. In f32 a target
+// 1 km away is hit or missed as in f64, to a few tenths of a millimetre on its radius.
+//
 // The boolean overlap tests between shapes live with the shapes (overlaps() in Aabb.h, Sphere.h,
 // Obb.h, Triangle.h, Frustum.h).
 //
@@ -96,16 +102,28 @@ template <Real T>
 [[nodiscard]] constexpr TRayInterval<T> intersect(const TRay<T>& ray, const TSphere<T>& sphere) noexcept {
     const TVec3<T> offset = ray.origin - sphere.center;
     const T b = dot(offset, ray.direction);
-    const T c = lengthSquared(offset) - sphere.radius * sphere.radius;
-    if (c > T(0) && b > T(0)) {
-        return {}; // the origin is outside and the ray points away
+    const T radiusSquared = sphere.radius * sphere.radius;
+    const T c = lengthSquared(offset) - radiusSquared;
+    if (c > T(0)) {
+        if (b > T(0)) {
+            return {}; // the origin is outside and the ray points away
+        }
+        // Half the chord, from the point of the line nearest to the centre. The textbook b * b - c
+        // is the same number, but the difference of two squared distances: from far away its
+        // rounding error exceeds the squared radius.
+        const T halfChordSquared = radiusSquared - lengthSquared(offset - ray.direction * b);
+        if (!(halfChordSquared >= T(0))) {
+            return {};
+        }
+        const T root = sqrt(halfChordSquared);
+        return {true, (max)(-b - root, T(0)), -b + root};
     }
+    // The origin is inside: b * b and -c are both positive and at most the squared radius.
     const T discriminant = b * b - c;
     if (!(discriminant >= T(0))) {
-        return {};
+        return {}; // NaN
     }
-    const T root = sqrt(discriminant);
-    return {true, (max)(-b - root, T(0)), -b + root};
+    return {true, T(0), -b + sqrt(discriminant)};
 }
 
 namespace detail {
@@ -118,15 +136,15 @@ template <Real T>
     T exit = Constants<T>::infinity;
     for (usize axis = 0; axis < 3; ++axis) {
         const T o = origin[axis];
-        const T d = direction[axis];
-        if (d == T(0)) {
-            // Parallel to this pair of faces: inside the slab or never.
+        const T inverse = inverseOrInfinity(direction[axis]);
+        if (isInf(inverse)) {
+            // Parallel to this pair of faces, or so nearly that the ray never crosses the slab (and
+            // 0 * infinity is NaN for an origin on a face): inside or never.
             if (!(o >= lower[axis] && upper[axis] >= o)) {
                 return {};
             }
             continue;
         }
-        const T inverse = T(1) / d;
         T nearer = (lower[axis] - o) * inverse;
         T farther = (upper[axis] - o) * inverse;
         if (nearer > farther) {
@@ -312,11 +330,25 @@ template <Real T> [[nodiscard]] constexpr T earliest(T a, T b) noexcept {
     return T(0) > a ? b : (T(0) > b ? a : (min)(a, b));
 }
 
+/// lengthSquared(cross(a, b)), the same bits either way. Clang keeps both vectors in registers;
+/// GCC and MSVC would write them to memory for the register form of cross() and wait for them.
+template <Real T> [[nodiscard]] constexpr T crossLengthSquared(const TVec3<T>& a, const TVec3<T>& b) noexcept {
+#if defined(__clang__)
+    return lengthSquared(cross(a, b));
+#else
+    const T x = a.y * b.z - a.z * b.y;
+    const T y = a.z * b.x - a.x * b.z;
+    const T z = a.x * b.y - a.y * b.x;
+    return (x * x + y * y) + z * z;
+#endif
+}
+
 /// Into the ball of radius `radius` centred on the origin, for a point starting at `offset`.
 /// Also the entry into a disc when `offset` and `motion` are the parts perpendicular to an axis.
 template <Real T>
 [[nodiscard]] constexpr T entryIntoBall(const TVec3<T>& offset, const TVec3<T>& motion, T radius) noexcept {
-    const T c = lengthSquared(offset) - radius * radius;
+    const T radiusSquared = radius * radius;
+    const T c = lengthSquared(offset) - radiusSquared;
     if (T(0) >= c) {
         return T(0);
     }
@@ -324,7 +356,10 @@ template <Real T>
     if (!(T(0) > b)) {
         return T(-1); // moving away, or not moving
     }
-    const T discriminant = b * b - lengthSquared(motion) * c;
+    // The length of the cross product is the distance between the path and the centre, times the
+    // length of the motion. The textbook b * b - a * c is the same number, but lost to rounding when
+    // the path is long (see the file header).
+    const T discriminant = lengthSquared(motion) * radiusSquared - crossLengthSquared(offset, motion);
     if (!(discriminant >= T(0))) {
         return T(-1);
     }

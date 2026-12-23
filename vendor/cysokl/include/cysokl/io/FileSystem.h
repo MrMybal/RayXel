@@ -52,6 +52,9 @@ struct FileInfo {
 [[nodiscard]] CYSOKL_API bool exists(const Path& path) noexcept;
 [[nodiscard]] CYSOKL_API bool isFile(const Path& path) noexcept;
 [[nodiscard]] CYSOKL_API bool isDirectory(const Path& path) noexcept;
+/// True when both paths lead to the same file or directory, however they are spelled: case,
+/// short names on Windows, links, "." and "..". False when either does not exist.
+[[nodiscard]] CYSOKL_API bool sameFile(const Path& a, const Path& b) noexcept;
 
 // --- directories -----------------------------------------------------------------------------
 /// Creates the directory and every missing parent. Succeeds when it already exists.
@@ -67,14 +70,15 @@ struct DirectoryEntry {
 [[nodiscard]] CYSOKL_API Status listDirectory(const Path& path, Vector<DirectoryEntry>& entries) noexcept;
 
 // --- removing, moving, copying ---------------------------------------------------------------
-/// Removes a file or an empty directory. NotFound when there is nothing.
+/// Removes a file or an empty directory, read-only or not. NotFound when there is nothing.
 [[nodiscard]] CYSOKL_API Status remove(const Path& path) noexcept;
 /// Removes a file, or a directory with everything below it. Succeeds when there is nothing.
 [[nodiscard]] CYSOKL_API Status removeAll(const Path& path) noexcept;
 /// Moves or renames. An existing file at `to` is replaced in one step when both are on the same
 /// volume: a reader sees the old file or the new one, never a mix.
 [[nodiscard]] CYSOKL_API Status rename(const Path& from, const Path& to) noexcept;
-/// Copies a file. AlreadyExists when `to` exists and `overwrite` is false.
+/// Copies a file with its permissions. AlreadyExists when `to` exists and `overwrite` is false. A
+/// copy that fails halfway leaves no file at `to`.
 [[nodiscard]] CYSOKL_API Status copyFile(const Path& from, const Path& to, bool overwrite = false) noexcept;
 
 // --- whole files -----------------------------------------------------------------------------
@@ -86,7 +90,7 @@ struct DirectoryEntry {
 /// writeFileAtomic() for anything that must survive a crash.
 [[nodiscard]] CYSOKL_API Status writeFile(const Path& path, Span<const u8> bytes) noexcept;
 /// Writes beside the destination, flushes to the disk, then renames over it: the file is either
-/// the old one or the complete new one.
+/// the old one or the complete new one. Outside Windows it keeps the permissions of the old one.
 [[nodiscard]] CYSOKL_API Status writeFileAtomic(const Path& path, Span<const u8> bytes) noexcept;
 
 // --- well-known places -----------------------------------------------------------------------

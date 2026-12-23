@@ -4,6 +4,8 @@
 #include "cynnl/core/network.hpp"
 #include "cynnl/core/serializer.hpp"
 
+#include "parallel_ranges.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -13,6 +15,20 @@
 #include <string>
 
 namespace cynnl {
+
+namespace {
+
+// Seed of the grids of network n. Rng walks through its states by a fixed step, so two seeds a few
+// steps apart give the same sequence, shifted: (seed, n) goes through its hash first. Network 0
+// keeps the seed of a network created alone.
+uint64_t gridSeed(uint64_t seed, uint32_t n) noexcept {
+    if (n == 0u) {
+        return seed + 0x9E3779B97F4A7C15ull;
+    }
+    return Rng(Rng(seed).nextU64() ^ n).nextU64();
+}
+
+} // namespace
 
 Result<CpuNetwork> CpuNetwork::create(const NetworkConfig& cfg) {
     if (auto st = validateNetworkConfig(cfg); !st.ok()) {
@@ -47,7 +63,7 @@ Result<CpuNetwork> CpuNetwork::create(const NetworkConfig& cfg) {
         for (uint32_t n = 0; n < cfg.networkCount; ++n) {
             auto slice = std::span<float>(net.encMaster_)
                              .subspan(static_cast<size_t>(n * encPerNet), static_cast<size_t>(encPerNet));
-            net.encoding_->initParams(slice, cfg.seed + 0x9E3779B97F4A7C15ull * (n + 1u));
+            net.encoding_->initParams(slice, gridSeed(cfg.seed, n));
         }
         net.encEma_ = net.encMaster_;
     }
@@ -421,16 +437,18 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
     mlp_.backwardNetwork(scratchEncoded_, mlpMaster_, scratchCache_, scratchDPred_,
                          scratchDMlp_, dEncoded, networkId, cfg_.qat);
     if (encPerNet > 0) {
-        scratchDEnc_.assign(static_cast<size_t>(encPerNet), 0.0f);
+        scratchDEnc_.resize(static_cast<size_t>(encPerNet));
+        detail::fillZero(scratchDEnc_);
         encoding_->backwardWithScratch(inputs, encSlice, scratchDEncoded_, scratchDEnc_, {}, n,
                                        scratchEncWork_);
     }
 
-    // 2. One shared loss scale: every gradient must be finite before anything is updated
+    // 2. One shared loss scale: every gradient must be usable before anything is updated
     OptimizerState& mlpState = mlpOptim_[networkId];
     OptimizerState& encState = encOptim_[networkId];
-    const bool finite = allFinite(scratchDMlp_) && (encPerNet == 0u || allFinite(scratchDEnc_));
-    if (!finite) {
+    const bool usable = gradientsUsable(scratchDMlp_, lossScale) &&
+                        (encPerNet == 0u || gradientsUsable(scratchDEnc_, lossScale));
+    if (!usable) {
         lossScaleOnOverflow(mlpState, cfg_.optimizer);
     } else {
         auto mlpParams = std::span<float>(mlpMaster_)
@@ -438,7 +456,10 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
         applyOptimizerStep(mlpParams, scratchDMlp_, mlpState, cfg_.optimizer,
                            cfg_.optimizer.learningRate, lossScale, mlp_.weightDecayMask());
         if (encPerNet > 0) {
-            applyOptimizerStep(encSlice, scratchDEnc_, encState, cfg_.optimizer,
+            // Grids never decay (as on the GPU): decay would erase the cells no sample touches.
+            OptimizerConfig encOptimizer = cfg_.optimizer;
+            encOptimizer.weightDecay = 0.0f;
+            applyOptimizerStep(encSlice, scratchDEnc_, encState, encOptimizer,
                                cfg_.optimizer.encodingLearningRate, lossScale);
         }
         lossScaleOnGoodStep(mlpState, cfg_.optimizer);
@@ -460,7 +481,7 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
     }
     encState.currentLossScale = mlpState.currentLossScale;
     encState.goodStepsSinceOverflow = mlpState.goodStepsSinceOverflow;
-    return finite;
+    return usable;
 }
 
 float CpuNetwork::trainStep(std::span<const float> inputs,
@@ -560,7 +581,7 @@ Status CpuNetwork::checkTrainArgs(std::span<const float> inputs, uint32_t n, uin
 Result<float> CpuNetwork::finishCheckedStep(std::span<const float> inputs, uint32_t n, uint32_t networkId,
                                             float lossScale, float loss) {
     if (!trainBackwardAndUpdate(inputs, n, networkId, lossScale)) {
-        std::string msg = "Non-finite gradients: update skipped";
+        std::string msg = "Non-finite or huge gradients: update skipped";
         if (cfg_.optimizer.dynamicLossScale) {
             msg += ", loss scale reduced to " + std::to_string(mlpOptim_[networkId].currentLossScale);
         }

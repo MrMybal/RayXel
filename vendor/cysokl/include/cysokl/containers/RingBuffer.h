@@ -20,7 +20,9 @@
 #include "cysokl/types/Primitives.h"
 
 #include <atomic>
+#include <bit>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -30,6 +32,17 @@ namespace cysokl {
 namespace detail {
 [[noreturn]] CY_COLD inline void ringOutOfMemory(usize bytes) noexcept {
     CY_PANIC("cysokl ring buffer: out of memory (%zu bytes requested)", bytes);
+}
+
+/// Smallest power of two >= `minimum`; fatal when that many T cannot exist (rounding up, or the
+/// byte count, would wrap around and give a tiny ring).
+template <typename T>
+[[nodiscard]] usize ringCapacity(usize minimum) noexcept {
+    constexpr usize kLargest = std::bit_floor(std::numeric_limits<usize>::max() / sizeof(T));
+    if (CY_UNLIKELY(minimum > kLargest)) {
+        CY_PANIC("cysokl ring buffer: out of memory (%zu slots of %zu bytes requested)", minimum, sizeof(T));
+    }
+    return nextPow2(minimum);
 }
 } // namespace detail
 
@@ -164,7 +177,7 @@ public:
 
     void reserve(usize minCapacity) {
         if (minCapacity > capacity_) {
-            reallocate(nextPow2(minCapacity));
+            reallocate(detail::ringCapacity<T>(minCapacity));
         }
     }
 
@@ -345,7 +358,7 @@ class SpscRingBuffer {
 public:
     /// Capacity is rounded up to a power of two (at least 2). Allocates once, here.
     explicit SpscRingBuffer(usize capacity, const A& allocator = A()) : alloc_(allocator) {
-        capacity_ = nextPow2(capacity < 2 ? usize{2} : capacity);
+        capacity_ = detail::ringCapacity<T>(capacity < 2 ? usize{2} : capacity);
         mask_ = capacity_ - 1;
         void* mem = alloc_.allocate(capacity_ * sizeof(T), kAlign);
         if (CY_UNLIKELY(mem == nullptr)) {

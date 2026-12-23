@@ -1,0 +1,9 @@
+* text=auto
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.svg text eol=lf
+*.md text eol=lf
+*.csv text eol=lf
+/.CyDocBuild/assets/licenses/*.txt text eol=lf
+/Documentation/** -text

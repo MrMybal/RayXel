@@ -37,23 +37,27 @@ struct BoundaryHit {
     Vec3 outwardNormal{0.0f, 0.0f, 1.0f};
 };
 
+// Thickness of a surface with nothing behind it, in any unit. Finite, because shaders may not handle infinities.
+inline constexpr float kInfiniteThickness = 1e30f;
+
 // Local geometric descriptor extracted analytically from a GeometryParams at x_o = (0, 0, 0).
 struct LocalGeometryDescriptor {
     float kappa1 = 0.0f;       // Principal curvature along t_o (x)
     float kappa2 = 0.0f;       // Principal curvature along b_o (y)
-    float thickness = 1e6f;    // Distance to opposite boundary along -n_o
-    float thicknessAvg = 1e6f; // Average distance over a small cone around -n_o
+    float thickness = kInfiniteThickness;    // Distance to opposite boundary along -n_o
+    float thicknessAvg = kInfiniteThickness; // Average distance over a small cone around -n_o
 };
 
 [[nodiscard]] LocalGeometryDescriptor describeGeometry(const GeometryParams& geom) noexcept;
 
 // Exact ray-boundary intersection from an interior point `origin` along unit direction `dir`.
-// Returns the nearest exit hit with t > 1e-6f and unit outward normal.
+// Returns the nearest boundary that the ray crosses outwards, with its unit outward normal. There is no
+// tolerance: when rounding left `origin` on that boundary or just beyond, the ray exits at t = 0.
 [[nodiscard]] BoundaryHit intersectInteriorBoundary(const GeometryParams& geom,
                                                     const Vec3& origin,
                                                     const Vec3& dir) noexcept;
 
-// Returns true if `p` is strictly inside or on the boundary of `geom`.
+// Returns true if `p` is inside `geom` or on its boundary, within 1e-5 of the size of the shape.
 [[nodiscard]] bool isInsideGeometry(const GeometryParams& geom, const Vec3& p) noexcept;
 
 } // namespace cybssrdf

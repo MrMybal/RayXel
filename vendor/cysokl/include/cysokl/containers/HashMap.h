@@ -23,7 +23,10 @@
 //   works without building a K (find("literal") or find(string_view) on a
 //   HashMap<std::string, V>). Arithmetic keys take a K: other number types convert at the call
 //   site, where the compiler can warn about a sign or width mismatch.
-// - Iteration order is unspecified and changes when the table grows.
+// - Iteration order is unspecified and changes when the table grows. It is the same in every run
+//   for the same operations on keys whose hash is (not Name or pointers).
+// - Call reserve() with the total before inserting the entries of one large table into another
+//   that already has some: at equal capacities both share one order, and the keys pile up.
 //
 // Copyright (c) 2026 MrMybal CyberAlien - MIT License
 #pragma once
@@ -153,7 +156,7 @@ public:
         const u64 hash = hashKey(key);
         const u8 tag = tagOf(hash);
         const usize mask = capacity_ - 1;
-        for (usize i = static_cast<usize>(hash) & mask;; i = (i + 1) & mask) {
+        for (usize i = homeSlot(hash);; i = (i + 1) & mask) {
             const u8 slotTag = tags_[i];
             if (slotTag == tag && equal_(KeyOf()(entries_[i]), key)) {
                 return i;
@@ -172,7 +175,7 @@ public:
         usize i = 0;
         if (capacity_ != 0) {
             const usize mask = capacity_ - 1;
-            for (i = static_cast<usize>(hash) & mask;; i = (i + 1) & mask) {
+            for (i = homeSlot(hash);; i = (i + 1) & mask) {
                 const u8 slotTag = tags_[i];
                 if (slotTag == tag && equal_(KeyOf()(entries_[i]), key)) {
                     return {i, false};
@@ -203,7 +206,7 @@ public:
         std::destroy_at(entries_ + index);
         usize hole = index;
         for (usize j = (hole + 1) & mask; tags_[j] != 0; j = (j + 1) & mask) {
-            const usize home = static_cast<usize>(hashKey(KeyOf()(entries_[j]))) & mask;
+            const usize home = homeSlot(hashKey(KeyOf()(entries_[j])));
             // The entry in j may fill the hole only if the hole lies on its probe path, that is if
             // j is at least as far from its home slot as it is from the hole.
             if (((j - home) & mask) >= ((j - hole) & mask)) {
@@ -263,6 +266,15 @@ private:
         return hashMix64(static_cast<u64>(hasher_(key)));
     }
 
+    /// Slot where the probe path of `hash` starts. The capacity takes part in it: iterating a table
+    /// yields its keys in slot order, and if they had the same order in a table of another size,
+    /// inserting them there one by one would pile them up on one side (quadratic). Nothing else
+    /// does (no seed, no address): the same operations give the same iteration order in every run.
+    [[nodiscard]] usize homeSlot(u64 hash) const noexcept {
+        const u64 mixed = hash * (0x9E3779B97F4A7C15ull + capacity_); // odd: keeps every bit of the hash
+        return static_cast<usize>(mixed ^ (mixed >> 32)) & (capacity_ - 1);
+    }
+
     [[nodiscard]] usize grownCapacity() const noexcept {
         if (CY_UNLIKELY(capacity_ > kMaxCapacity / 2)) {
             hashTableOutOfMemory(capacity_);
@@ -273,7 +285,7 @@ private:
     /// First empty slot on the probe path of `hash` (the table always has one).
     [[nodiscard]] usize findEmpty(u64 hash) const noexcept {
         const usize mask = capacity_ - 1;
-        usize i = static_cast<usize>(hash) & mask;
+        usize i = homeSlot(hash);
         while (tags_[i] != 0) {
             i = (i + 1) & mask;
         }

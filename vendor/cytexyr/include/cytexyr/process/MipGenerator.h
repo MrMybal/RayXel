@@ -29,6 +29,12 @@ enum class ValueClamp : std::uint8_t {
     nonNegative = 3,
 };
 
+enum class AlphaWeighting : std::uint8_t {
+    automatic = 0, ///< On for the usages albedo and ui, off for the others.
+    off = 1,       ///< Colors are averaged as they are. For premultiplied colors, or an alpha that is not an opacity.
+    on = 2,
+};
+
 struct MipSettings {
     MipFilter filter = MipFilter::kaiser;
     MipWrap wrap = MipWrap::clamp;
@@ -53,6 +59,11 @@ struct MipSettings {
     bool preserveAlphaCoverage = false;
     float alphaCutoff = 0.5f;
 
+    /// Weights colors by alpha: what a transparent texel hides does not tint the visible ones (dark
+    /// fringes of foliage at a distance). Alpha itself is filtered as usual. No effect on normal maps
+    /// nor on layers of constant alpha.
+    AlphaWeighting alphaWeighting = AlphaWeighting::automatic;
+
     /// Averages shared cube edges / corners after each level (cubemaps only).
     bool cubemapEdgeFix = true;
 
@@ -63,14 +74,21 @@ struct MipSettings {
 /// Generates the mip chain of an rgba32Float image in place (every layer / face / slice).
 /// Mip 0 is kept as is. Filtering is always performed in linear light: images whose color space
 /// uses the sRGB transfer are decoded, filtered and re-encoded. Non-color (`data`) images are
-/// filtered as stored.
+/// filtered as stored. NaN texels count as 0 and infinite ones as +-65504 (largest half float).
 [[nodiscard]] Status generateMipmaps(Image& image, const MipSettings& settings = {});
 
 /// Separable resize of mip 0 / layer 0 of an rgba32Float 2D image (same filter definitions,
-/// filtering done on the stored values).
+/// filtering done on the stored values). Every channel stays in the range of the source, as with
+/// `ValueClamp::automatic`.
 [[nodiscard]] Status resizeImage(const Image& src, std::uint32_t width, std::uint32_t height,
                                  MipFilter filter, MipWrap wrap, Image& out,
                                  CpuBackend backend = CpuBackend::automatic);
+
+/// Resizes mip 0 of every layer of an rgba32Float image (2D, array or cube) as generateMipmaps()
+/// builds a mip: linear light, `clamp`, `alphaWeighting`, unit normals, Toksvig (the map has the size
+/// of `src`), alpha coverage and cube edges. Halving the size gives mip 1. `maxLevels` is not used.
+[[nodiscard]] Status resizeImage(const Image& src, std::uint32_t width, std::uint32_t height,
+                                 const MipSettings& settings, Image& out);
 
 /// Fraction of RGBA pixels whose alpha >= cutoff.
 [[nodiscard]] float measureAlphaCoverage(const float* rgba, std::size_t pixels, float cutoff) noexcept;

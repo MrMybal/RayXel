@@ -1,6 +1,7 @@
 #include "rayxel/RayXel.hpp"
 #include "rayxel/c_api.h"
 #include "../apps/rayxel_sandbox/FrameMeter.h"
+#include "../apps/RxsScene.h"
 
 #include <tinyexr.h>
 
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <cynm/core/container.hpp>
 
 namespace {
 
@@ -103,6 +105,372 @@ bool verifyExr(const std::filesystem::path& path, int width, int height, bool ad
     if (filtered != different) return false;
     std::printf("[EXR] %zu channels, mixed coverage, signed hashes, reconstruction and sample counts OK\n", channels.size());
     return true;
+}
+
+// Same scene at a large world offset. Translate the camera and the object by
+// equal distances across an origin rebase to verify both spaces used by motion.
+bool checkBvhReuse(rayxel::rhi::Device& device, const std::string& shaderDir) {
+    using namespace rayxel;
+    using app::rxs::take;
+    scene::Scene world(device);
+    scene::MeshDesc mesh;
+    mesh.vertices = {{-6,-4,0,0,0,0,1,0}, {6,-4,0,1,0,0,1,0}, {0,8,0,.5f,0,0,1,1}};
+    mesh.indices = {0,1,2};
+    scene::InstanceDesc obj;
+    obj.mesh = take(world.addMesh(mesh));
+    obj.worldTranslationOffset.x = 1e9;
+    const auto handle = take(world.addInstance(obj));
+    auto cam = world.camera();
+    cam.position = {1e9, 0, 3};
+    cam.target = {1e9, 0, 0};
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    render::RenderSettings settings{};
+    settings.width = settings.height = 32;
+    settings.enableRestirPt = true;
+    settings.maxBounces = 2;
+    auto shift = [&](double delta) {
+        cam.position.x += delta;
+        cam.target.x += delta;
+    };
+    auto frame = [&](float expectedMotion) {
+        world.setCamera(cam);
+        if (!session.renderStep(world, settings)) return false;
+        std::vector<float> pass;
+        constexpr size_t center = 4 * (16 * 32 + 16);
+        if (!session.readAovRgba32f(render::AovType::Normal, pass) ||
+            pass.size() <= center + 2 || !(pass[center+2] > .95f)) return false;
+        if (!session.readAovRgba32f(render::AovType::Motion, pass) ||
+            pass.size() <= center || !(std::abs(pass[center] - expectedMotion) < .002f)) return false;
+        return true;
+    };
+    const float motion = .1f / (6.0f * std::tan(20.0f * 3.14159265f / 180.f));
+    if (!frame(0)) return false;
+    const auto first = take(world.syncToGpu(32,32));
+    shift(.1);
+    if (!frame(motion)) return false;
+    const auto moved = take(world.syncToGpu(64,32));
+    if (moved.tlasBindlessIndex != first.tlasBindlessIndex || moved.contentVersion != first.contentVersion ||
+        world.bvhStats().builds != 1 || world.bvhStats().refits != 0) return false;
+    obj.worldTranslationOffset.x += .1;
+    if (!world.updateInstanceTransform(handle, obj.transform, obj.worldTranslationOffset) || !frame(-motion))
+        return false;
+    shift(.1);
+    if (!frame(motion) || !frame(0)) return false;
+    shift(90);
+    obj.worldTranslationOffset.x += 90;
+    if (!world.updateInstanceTransform(handle, obj.transform, obj.worldTranslationOffset) || !frame(0) ||
+        world.bvhStats().rebases != 1 || world.bvhStats().refits != 2) return false;
+    if (!world.replaceMesh(obj.mesh, mesh) || !frame(0) || world.bvhStats().refits != 3) return false;
+    scene::LightDesc point;
+    point.type = scene::LightType::Point;
+    take(world.addLight(point));
+    take(world.addInstance(obj));
+    const auto rebuilt = take(world.syncToGpu(32,32));
+    if (rebuilt.simpleDirectional || world.bvhStats().builds != 2) return false;
+    world.clear();
+    const auto cleared = take(world.syncToGpu(32,32));
+    return cleared.instanceCount == 0 && !cleared.hasMotion && world.bvhStats().builds == 1;
+}
+
+// A white BSDF with a green texture must produce green lighting, not just a
+// green denoising guide. This reproduces the error on textured glTF / USD hits.
+bool checkTexturedRestir(rayxel::rhi::Device& device, const std::string& shaderDir) {
+    using namespace rayxel;
+    using app::rxs::take;
+    app::rxs::Textures resources(device);
+    resources.sampler = take(device.createSampler({}));
+    rhi::TextureDesc texture{};
+    texture.extent = {1,1,1};
+    texture.format = rhi::Format::RGBA8_UNORM;
+    texture.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+    resources.maps.push_back(take(device.createTexture(texture)));
+    const u8 green[] = {2, 240, 2, 255};
+    rhi::TextureMipUpload mip{};
+    mip.data = green;
+    if (!device.uploadTextureMips(resources.maps.front(), {&mip,1})) return false;
+    scene::Scene world(device);
+    scene::MaterialDesc mat{};
+    mat.baseColor = {1,1,1};
+    mat.specularWeight = 0;
+    mat.albedoTexIndex = resources.textureIndex(mat, 0);
+    scene::MeshDesc mesh;
+    mesh.vertices = {{-6,-4,0,0, 0,0,1,0}, {6,-4,0,1, 0,0,1,0}, {0,8,0,.5f, 0,0,1,1}};
+    mesh.indices = {0,1,2};
+    scene::InstanceDesc instance{};
+    instance.mesh = take(world.addMesh(mesh));
+    instance.material = take(world.addMaterial(mat));
+    take(world.addInstance(instance));
+    scene::LightDesc light{};
+    light.type = scene::LightType::Directional;
+    light.direction = {0,0,-1};
+    light.color = {1,1,1};
+    light.intensity = 2;
+    take(world.addLight(light));
+    scene::EnvironmentDesc sky{};
+    sky.intensity = 0;
+    world.setEnvironment(sky);
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    for (bool pt : {false,true}) {
+        render::RenderSettings settings{};
+        settings.width = settings.height = 32;
+        settings.samplesPerStep = 1;
+        settings.maxBounces = 2;
+        settings.enableRestir = !pt;
+        settings.enableRestirPt = pt;
+        std::vector<float> hdr;
+        if (!session.renderStep(world, settings) ||
+            !session.readAovRgba32f(render::AovType::Combined, hdr)) return false;
+        double r=0, g=0, b=0;
+        for (size_t i=0; i<hdr.size(); i+=4) {
+            r+=hdr[i]; g+=hdr[i+1]; b+=hdr[i+2];
+        }
+        std::printf("[Test] Textured ReSTIR %s RGB sum %.2f %.2f %.2f\n", pt?"PT":"DI/GI",r,g,b);
+        if (!(g>1 && g>4*r && g>4*b)) return false;
+    }
+    return true;
+}
+
+// A plane under one directional light has no noise: the pixel is f(wi, wo) cos(wi) times the light.
+// Compare the kernel's CyNM evaluation with the CPU network, then check the OpenPBR fallback.
+bool checkNeuralMaterial(rayxel::rhi::Device& device, rayxel::neural::NeuralHub& hub, const std::string& shaderDir) {
+    using namespace rayxel;
+    using app::rxs::take;
+    const auto file = std::filesystem::path(RAYXEL_MODELS_DIR) / "cynm/car-paint.cynm";
+    auto asset = cynm::load(file);
+    if (!asset.ok()) return false;
+    const cynm::CpuNeuralMaterial cpu(asset.value());
+    scene::Scene world(device);
+    scene::MeshDesc mesh;
+    mesh.vertices = {{-2,-2,0, 0, 0,0,1, 0, 1,0,0,1}, {2,-2,0, 1, 0,0,1, 0, 1,0,0,1},
+                     {2,2,0, 1, 0,0,1, 1, 1,0,0,1}, {-2,2,0, 0, 0,0,1, 1, 1,0,0,1}};
+    mesh.indices = {0,1,2, 0,2,3};
+    scene::InstanceDesc item;
+    item.mesh = take(world.addMesh(mesh));
+    constexpr float tiling = .005f; // the jitter inside a pixel stays within a cell of the pattern
+    item.material = take(neural::addNeuralMaterial(world, file.string(), tiling));
+    take(world.addInstance(item));
+    if (neural::addNeuralMaterial(world, "cynm/missing.cynm", 1.0f)) return false;
+    scene::LightDesc light;
+    light.type = scene::LightType::Directional;
+    light.direction = scene::normalize({-.5f, -.3f, -.9f});
+    light.color = {1,1,1};
+    light.intensity = 2;
+    light.radius = 0;
+    take(world.addLight(light));
+    scene::EnvironmentDesc sky;
+    sky.intensity = 0;
+    world.setEnvironment(sky);
+    auto cam = world.camera();
+    cam.position = {.4, -.3, 3};
+    cam.target = {.4, -.3, 0};
+    cam.verticalFovDeg = 40;
+    world.setCamera(cam);
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    session.setNeuralHub(&hub);
+    render::RenderSettings settings;
+    settings.width = settings.height = 32;
+    settings.maxBounces = 1;
+    settings.samplesPerStep = 16; // average the jitter, the highlight is steep
+    std::vector<float> net, fallback;
+    for (int k = 0; k < 16; ++k)
+        if (!session.renderStep(world, settings)) return false;
+    if (session.stats().neuralMaterials != 1 || session.stats().accumulatedSamples != 256 ||
+        !session.readAovRgba32f(render::AovType::Combined, net)) return false;
+    settings.neural.enableMaterials = false;
+    if (!session.renderStep(world, settings) || session.stats().neuralMaterials != 0 ||
+        session.stats().accumulatedSamples != 16 ||
+        !session.readAovRgba32f(render::AovType::Combined, fallback)) return false;
+    const auto wi = light.direction * -1.0f;
+    const float half = std::tan(20.f * 3.14159265f / 180.f);
+    double worst = 0, mean = 0, difference = 0;
+    for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+        const float px = .4f + 3 * half * ((x + .5f) / 16 - 1), py = -.3f + 3 * half * (1 - (y + .5f) / 16);
+        const auto wo = scene::normalize({.4f - px, -.3f - py, 3});
+        // neuralMaterialLod() of the shader: texels of a 512 pattern under this pixel.
+        const float distance = 3 / wo.z, pixel = 2 * half * distance / (32 * std::sqrt(wo.z));
+        const float lod = std::clamp(std::log2(std::max(pixel * tiling / 4 * 512, 1.f)), 0.f, 3.f);
+        const auto f = cpu.evalBrdf({{(px + 2) / 4 * tiling, (py + 2) / 4 * tiling}, lod,
+                                     {wi.x, wi.y, wi.z}, {wo.x, wo.y, wo.z}});
+        const float expected[] = {f.x, f.y, f.z};
+        for (int c = 0; c < 3; ++c) {
+            const float want = expected[c] * wi.z * light.intensity, got = net[(y * 32 + x) * 4 + c];
+            worst = std::max(worst, double(std::abs(got - want) / std::max(want, .02f)));
+            mean += std::abs(got - want) / std::max(want, .02f) / (32 * 32 * 3);
+            difference += std::abs(got - fallback[(y * 32 + x) * 4 + c]);
+        }
+    }
+    std::printf("[Test] CyNM kernel against the CPU network: relative error mean %.4f worst %.4f\n", mean, worst);
+    return mean < .01 && worst < .04 && difference > 1; // the pixel jitter moves the texture lookup a little
+}
+
+// Every estimator integrates the same light. Compare the mean radiance of each one with plain path
+// tracing in a scene that has all the light types, glass, an emissive object, a light without
+// shadows and a sheet that lets part of the light through without bending it.
+bool checkIntegrators(rayxel::rhi::Device& device, rayxel::neural::NeuralHub& hub, const std::string& shaderDir) {
+    using namespace rayxel;
+    using app::rxs::take;
+    using Aov = render::AovType;
+    constexpr u32 W = 160, H = 90;
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    session.setNeuralHub(&hub);
+    if (!hub.setSceneBounds({-2.2f, -.2f, -2.2f}, {2.2f, 4.2f, 2.2f})) return false;
+    auto build = [&](scene::Scene& world, float sheetTransmission) {
+        auto add = [&](const scene::MeshDesc& mesh, const scene::MaterialDesc& mat, scene::Vec3d at) {
+            scene::InstanceDesc item;
+            item.mesh = take(world.addMesh(mesh));
+            item.material = take(world.addMaterial(mat));
+            item.worldTranslationOffset = at;
+            take(world.addInstance(item));
+        };
+        scene::MaterialDesc matte;
+        matte.baseColor = {.7f, .6f, .5f};
+        matte.roughness = .8f;
+        add(scene::makeQuadMesh({0,0,0}, {4,0,0}, {0,0,-4}, {0,1,0}), matte, {});
+        matte.baseColor = {.4f, .6f, .8f};
+        add(scene::makeQuadMesh({0,2,-2}, {4,0,0}, {0,4,0}, {0,0,1}), matte, {});
+        scene::MaterialDesc glass;
+        glass.roughness = .02f;
+        glass.transmissionWeight = 1;
+        glass.transmissionColor = {.9f, .6f, .3f};
+        glass.baseColor = {1,1,1};
+        add(scene::makeUvSphereMesh(.4f), glass, {-.9, .45, -.3});
+        scene::MaterialDesc metal;
+        metal.metallic = 1;
+        metal.roughness = .25f;
+        add(scene::makeUvSphereMesh(.4f), metal, {.9, .45, -.6});
+        scene::MaterialDesc lamp;
+        lamp.baseColor = {0,0,0};
+        lamp.emissionColor = {3, 2, 1};
+        lamp.emissionStrength = 1;
+        add(scene::makeBoxMesh({.12f,.12f,.12f}), lamp, {.2, .3, .3});
+        if (sheetTransmission > 0) {
+            scene::MaterialDesc sheet;
+            sheet.straightTransmission = true;
+            sheet.specularWeight = 0;
+            sheet.baseColor = {.3f, .3f, .3f};
+            sheet.transmissionWeight = sheetTransmission;
+            sheet.transmissionColor = {1,1,1};
+            add(scene::makeQuadMesh({0,1.3f,0}, {3,0,0}, {0,0,-3}, {0,1,0}), sheet, {});
+            add(scene::makeQuadMesh({0,1,1.2f}, {4,0,0}, {0,3,0}, {0,0,1}), sheet, {});
+        }
+        scene::LightDesc light;
+        light.type = scene::LightType::AreaRect;
+        light.position = {0, 2.2, 0};
+        light.direction = {0, -1, 0};
+        light.width = light.height = .7f;
+        light.intensity = 6;
+        take(world.addLight(light));
+        light.type = scene::LightType::Point;
+        light.position = {-1.2, 1.7, .4};
+        light.radius = .15f;
+        light.intensity = 1.5f;
+        take(world.addLight(light));
+        light.type = scene::LightType::Directional;
+        light.direction = scene::normalize({.4f, -1, -.5f});
+        light.radius = 0;
+        light.intensity = .4f;
+        take(world.addLight(light));
+        light.type = scene::LightType::AreaRect;
+        light.position = {1.5, 1.8, .5};
+        light.direction = scene::normalize({-1, -.6f, -.4f});
+        light.width = light.height = .5f;
+        light.intensity = 2;
+        light.castShadows = false;
+        take(world.addLight(light));
+        scene::EnvironmentDesc sky;
+        sky.intensity = .15f;
+        world.setEnvironment(sky);
+        auto cam = world.camera();
+        cam.position = {0, 1.1, 3.4};
+        cam.target = {0, .8, 0};
+        cam.verticalFovDeg = 45;
+        world.setCamera(cam);
+    };
+    auto mean = [&](scene::Scene& world, render::RenderSettings s, u32 warmUp, u32 frames, bool progressive,
+                    std::vector<double>& image) {
+        s.width = W;
+        s.height = H;
+        image.assign(W * H * 3, 0);
+        std::vector<float> pixels;
+        for (u32 f = 0; f < warmUp + frames; ++f) {
+            s.resetAccumulation = f == 0 || f == warmUp;
+            if (progressive) s.neural.freezeWeights = f >= warmUp && warmUp;
+            if (auto st = session.renderStep(world, s); !st) {
+                std::fprintf(stderr, "%s\n", st.message.c_str());
+                return -1.;
+            }
+            if (f < warmUp || (progressive && f + 1 < warmUp + frames)) continue;
+            if (!session.readAovRgba32f(Aov::RawCombined, pixels)) return -1.;
+            for (size_t i = 0; i < image.size(); ++i) image[i] += pixels[i / 3 * 4 + i % 3] / (progressive ? 1 : frames);
+        }
+        double sum = 0;
+        for (double v : image) sum += v;
+        return sum / double(image.size());
+    };
+    bool good = true;
+    std::vector<double> reference, image;
+    auto report = [&](const char* name, double value, double want, double limit) {
+        double worst = 0; // 10 x 10 pixel blocks, against the noise and local errors that cancel out
+        int at = 0;
+        for (u32 by = 0; by < H / 10; ++by) for (u32 bx = 0; bx < W / 10; ++bx) {
+            double a = 0, b = 0;
+            for (u32 i = 0; i < 300; ++i) {
+                const size_t j = ((by * 10 + i / 30) * W + bx * 10 + i % 30 / 3) * 3 + i % 3;
+                a += image[j];
+                b += reference[j];
+            }
+            if (std::abs(a / b - 1) > std::abs(worst)) worst = a / b - 1, at = int(by * 100 + bx);
+        }
+        const double error = value / want - 1;
+        std::printf("[Test] %-28s mean %.5f, error %+.2f %% (limit %.1f), worst block %+.1f %% at %d\n", name, value,
+                    100 * error, limit, 100 * worst, at);
+        good &= value > 0 && std::abs(error) * 100 < limit;
+    };
+    for (float sheet : {0.f, 1.f, .6f}) {
+        scene::Scene world(device);
+        build(world, sheet);
+        render::RenderSettings plain;
+        plain.maxBounces = 6;
+        plain.samplesPerStep = 16;
+        if (sheet != 1) std::printf("[Test] Integrators, sheet transmission %.1f\n", sheet);
+        if (sheet == 1) { // invisible sheets change nothing
+            const double want = [&] { double v = 0; for (double p : reference) v += p; return v / double(reference.size()); }();
+            report("transparent sheets", mean(world, plain, 0, 96, true, image), want, .6);
+            continue;
+        }
+        const double want = mean(world, plain, 0, 256, true, reference);
+        auto neural = plain;
+        neural.neural.trainStride = 4;
+        neural.neural.enableNvc = true;
+        report("CyNVC light choice", mean(world, neural, 32, 96, true, image), want, .6);
+        neural.neural.enableNvc = false;
+        neural.neural.enableNpg = true;
+        report("CyNPG guiding", mean(world, neural, 32, 96, true, image), want, .6);
+        neural.neural.enableNpg = false;
+        neural.neural.enableNrc = true;
+        report("CyNRC cache", mean(world, neural, 160, 96, true, image), want, 5);
+        neural.neural.enableNrc = false;
+        neural.neural.enableNcc = true;
+        report("CyNCC caustics", mean(world, neural, 160, 96, true, image), want, 5);
+        auto replay = plain;
+        replay.samplesPerStep = 1;
+        replay.enableRestir = replay.enableRestirPt = replay.ptMis = true;
+        report("ReSTIR PT", mean(world, replay, 16, 256, false, image), want, 2);
+        plain.maxBounces = 2;
+        const double direct = mean(world, plain, 0, 256, true, reference);
+        replay.enableRestirPt = replay.ptMis = false;
+        replay.maxBounces = 2;
+        report("ReSTIR DI + GI", mean(world, replay, 16, 256, false, image), direct, 5);
+        if (sheet == 0) {
+            plain.maxBounces = 6;
+            if (mean(world, plain, 0, 256, true, reference) < 0) return false;
+        }
+    }
+    return good;
 }
 
 } // namespace
@@ -262,6 +630,18 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::string shaderDir;
+    if (argc == 3 && std::string_view(argv[2]) == "--integrators") {
+        rayxel::rhi::DeviceDesc dd{};
+        dd.headless = true;
+        rayxel::neural::NeuralDeviceRequest request{};
+        dd.hostDeviceRequest = request.callback();
+        auto device = rayxel::rhi::createVulkanDevice(dd);
+        if (!device) return 77;
+        auto gpu = device.takeValue();
+        rayxel::neural::NeuralHub hub;
+        if (auto st = hub.initialize(*gpu, request, {-2.2f, -.2f, -2.2f}, {2.2f, 4.2f, 2.2f}); !st) return checkFail(st.message.c_str());
+        return checkIntegrators(*gpu, hub, argv[1]) ? 0 : checkFail("Integrators disagree");
+    }
     if (argc > 1) {
         shaderDir = argv[1];
     } else {
@@ -293,6 +673,8 @@ int main(int argc, char** argv) {
         std::printf("[Test] GPU: %s (Validation=%s)\n",
                     device->capabilities().deviceName.c_str(),
                     device->validationEnabled() ? "ON" : "OFF");
+        if (!checkBvhReuse(*device, shaderDir)) return checkFail("TLAS reuse, refit or motion failed");
+        if (!checkTexturedRestir(*device, shaderDir)) return checkFail("ReSTIR ignored the primary albedo texture");
 
         rayxel::scene::Scene scene(*device);
         if (auto st = rayxel::scene::populateCornellBoxScene(scene); !st) {
@@ -610,6 +992,28 @@ int main(int argc, char** argv) {
             std::printf("[OIDN] %s 1 spp, PSNR %.2f -> %.2f dB (linear clipped at 2)\n",
                         session.oidnBackend().data(), before, after);
             if (!(after > before)) return checkFail("OIDN did not improve 1 spp");
+
+            // Another view of the finished image: same samples, and back to the same pixels.
+            auto shows = [&](AovType aov, float exposure) {
+                std::vector<float> hdr;
+                std::vector<rayxel::u8> shown;
+                if (!session.setDisplay(aov, rayxel::render::ToneMapOperator::Linear, exposure) ||
+                    !session.readAovRgba32f(aov, hdr) || !session.readDisplayRgba8(shown)) return false;
+                for (size_t i = 0; i < shown.size(); ++i) {
+                    if (i % 4 == 3) continue;
+                    const float x = std::clamp(hdr[i] * (aov == AovType::Combined ? exposure : 1.f), 0.f, 1.f);
+                    const float srgb = x <= .0031308f ? 12.92f * x : 1.055f * std::pow(x, 1 / 2.4f) - .055f;
+                    if (std::abs(srgb * 255.f - shown[i]) > 1.01f) return false;
+                }
+                return true;
+            };
+            const auto samples = session.stats().accumulatedSamples;
+            if (!shows(AovType::Combined, 2.f) || !shows(AovType::Albedo, 1.f) ||
+                !session.setDisplay(cfg.displayAov, cfg.toneMap, cfg.exposure) || !session.readDisplayRgba8(displayBefore) ||
+                displayBefore != displayAfter || session.stats().accumulatedSamples != samples ||
+                session.setDisplay(AovType::Combined, cfg.toneMap, -1.f))
+                return checkFail("setDisplay must only change the view");
+            std::puts("[Display] View, tone mapping and exposure change without new samples");
             if (!session.renderStep(scene, cfg) || session.stats().accumulatedSamples != 2u ||
                 !session.oidnBackend().empty() || !session.readAovRgba32f(AovType::Combined, unchanged))
                 return checkFail("Continuing after OIDN");
@@ -1165,8 +1569,60 @@ int main(int argc, char** argv) {
                     if (motion != (k == 4)) return checkFail("Stale CyNDL motion vectors");
                 }
             }
+            // Warm start, correction, and edits of the scene that keep what was learned.
+            {
+                using rayxel::neural::NdlStart;
+                auto game = RenderMode::preset("cyndl").takeValue().settings;
+                game.width = 129;
+                game.height = 97;
+                game.ndl.profile = 3;
+                game.ndl.start = NdlStart::Cold;
+                if (!session.renderStep(scene, game) || session.stats().ndlPretrained ||
+                    session.stats().ndlUpdates != 2) return checkFail("CyNDL cold start");
+                game.ndl.start = NdlStart::Decoder;
+                for (unsigned f = 1; f <= 3; ++f) {
+                    if (auto st = session.renderStep(scene, game); !st) return checkFail(st.message.c_str());
+                    if (!session.stats().ndlPretrained || session.stats().ndlFrames != f)
+                        return checkFail("CyNDL decoder start");
+                }
+                for (rayxel::u32 correction : {1u, 16u, 4u}) {
+                    game.ndl.correction = correction;
+                    const auto traced = correction == 1 ? 188u : 129u * 97u / correction;
+                    if (auto st = session.renderStep(scene, game); !st) return checkFail(st.message.c_str());
+                    if (session.stats().ndlTrainingPaths != traced || session.stats().ndlPoints != 188u)
+                        return checkFail("CyNDL correction samples");
+                }
+                game.neural.freezeWeights = true;
+                for (unsigned f = 0; f < 2; ++f)
+                    if (!session.renderStep(scene, game) || session.stats().ndlFrames != 6 ||
+                        session.stats().ndlTrainingPaths || session.stats().ndlProbePaths ||
+                        session.stats().ndlTracedPaths != 129u * 97u / 4u)
+                        return checkFail("CyNDL correction with frozen weights");
+                game.neural.freezeWeights = false;
+                rayxel::scene::LightDesc lamp;
+                lamp.type = rayxel::scene::LightType::Point;
+                lamp.position = {0, 1.5f, .3f};
+                lamp.intensity = 2;
+                const auto added = scene.addLight(lamp);
+                if (!added) return checkFail("Adding a light");
+                for (unsigned f = 7; f <= 9; ++f) {
+                    lamp.position.x += .05f;
+                    if (f > 7 && !scene.updateLight(added.value(), lamp)) return checkFail("Moving a light");
+                    if (auto st = session.renderStep(scene, game); !st) return checkFail(st.message.c_str());
+                    if (session.stats().ndlFrames != f || !session.readAovRgba32f(Aov::Combined, pass))
+                        return checkFail("Editing the scene restarted CyNDL");
+                    for (float v : pass) if (!std::isfinite(v)) return checkFail("Non-finite CyNDL image after an edit");
+                }
+                // No weights for this scene: "trained" uses the decoder.
+                game.ndl.start = NdlStart::Trained;
+                if (!session.renderStep(scene, game) || !session.stats().ndlPretrained || session.stats().ndlFrames != 1)
+                    return checkFail("CyNDL start without scene weights");
+                std::puts("[Test] CyNDL cold / decoder start, corrections and scene edits OK");
+            }
             if (!session.renderStep(scene, preview) || session.stats().ndlUpdates)
                 return checkFail("Leaving CyNDL");
+            if (!checkNeuralMaterial(*device, hub, shaderDir)) return checkFail("CyNM material parity");
+            if (!checkIntegrators(*device, hub, shaderDir)) return checkFail("Integrators disagree");
             std::puts("[Test] CyNDL Lite/Balanced/Ultra, multi-spp, batch, reset, freeze, camera, scale, AOVs and pipeline switches OK");
             if (device->validationErrorCount() > 0ull || device->validationWarningCount() > 0ull) {
                 std::fprintf(stderr, "[FAIL] Jalon 3 Vulkan validation: errors=%llu warnings=%llu\n",

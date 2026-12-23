@@ -70,10 +70,14 @@ struct EncodingConfig {
 
     // MultiResGrid2D / MultiResHashGrid3D
     uint32_t numLevels = 16;
-    uint32_t featuresPerLevel = 2; // 2, 4, or 8
+    uint32_t featuresPerLevel = 2; // 1, 2, 4 or 8
     uint32_t baseResolution = 16;
     float perLevelScale = 1.5f;
     uint32_t log2HashmapSize = 19; // HashGrid3D only: T = 2^log2HashmapSize
+    // Grid2D only (v0.4.2): the grid repeats, without a seam. The inputs are taken modulo 1 instead of
+    // being clamped to [0, 1], and the last row and column of each level are its first ones (they keep
+    // their place among the parameters, unused). For tiling textures.
+    bool periodic = false;
 
     // CompositeEncoding
     std::vector<EncodingSlice> slices;
@@ -93,7 +97,7 @@ struct EncodingConfig {
     static EncodingConfig makeOneBlob(uint32_t dim, uint32_t numBins = 16);
     static EncodingConfig makeSphericalHarmonics(uint32_t degree = 3, bool normalize = true);
     static EncodingConfig makeGrid2D(uint32_t levels, uint32_t featuresPerLevel,
-                                     uint32_t baseRes, float perLevelScale);
+                                     uint32_t baseRes, float perLevelScale, bool periodic = false);
     static EncodingConfig makeHashGrid3D(uint32_t levels, uint32_t featuresPerLevel,
                                          uint32_t baseRes, float perLevelScale,
                                          uint32_t log2HashmapSize);
@@ -130,7 +134,7 @@ struct OptimizerConfig {
     float beta2 = 0.99f;
     float epsilon = 1e-15f;
     float momentum = 0.9f;
-    float weightDecay = 1e-6f;
+    float weightDecay = 1e-6f; // MLP weights only: never the biases nor the encoding parameters (grids)
     float lossScale = 128.0f;
     bool dynamicLossScale = false;
 };
@@ -158,6 +162,8 @@ struct NetworkConfig {
     EmaConfig ema;
     QatConfig qat;
     uint32_t networkCount = 1; // Multi-network support (network_id / mlp_id)
+    // Initial weights and grids, independent from one network to the next; network 0 is the one a
+    // configuration with networkCount = 1 gives.
     uint64_t seed = 42;
 };
 

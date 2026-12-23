@@ -30,7 +30,13 @@ struct WarpResult {
 
     std::vector<Float4>       warp0; // I0 warped to target time
     std::vector<Float4>       warp1; // I1 warped to target time
+    // Where neither frame lands (valid0 = valid1 = 0) both hold the same last-resort colour: the
+    // source frames read along the pixel's own motion, clamped to the frame.
     std::vector<WarpAuxPixel> aux;   // Per-pixel depth, validity, FB error, motion magnitude
+
+    // Exposure scale of the frame pair (HybridFlowResult::exposureScale): applied to the colours the
+    // network sees, never to warp0 / warp1 or to the output.
+    float exposureScale = 1.0f;
 
     // Reusable working buffers of the CPU warp (kept here so a session reuses them every frame
     // instead of reallocating ~15 W*H arrays). Contents are unspecified between calls.

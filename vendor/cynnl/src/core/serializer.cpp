@@ -3,14 +3,14 @@
 
 #include "cynnl/core/serializer.hpp"
 
+#include "cynnl/core/file_io.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <new>
 #include <string>
-#include <system_error>
 
 namespace cynnl {
 
@@ -94,7 +94,9 @@ private:
 
 void writeEncodingConfig(ByteWriter& w, const EncodingConfig& cfg) {
     w.writePod(static_cast<uint8_t>(cfg.type));
-    w.writePod(static_cast<uint8_t>(cfg.includeIdentity ? 1 : 0));
+    // Bit 0: includeIdentity. Bit 1: periodic (v0.4.2); older versions refuse the file rather than
+    // read a periodic grid as a plain one.
+    w.writePod(static_cast<uint8_t>((cfg.includeIdentity ? 1u : 0u) | (cfg.periodic ? 2u : 0u)));
     w.writePod(static_cast<uint8_t>(cfg.normalizeInput ? 1 : 0));
     w.writePod(static_cast<uint8_t>(cfg.alignOutputTo16 ? 1 : 0));
     w.writePod(cfg.inputDim);
@@ -123,11 +125,12 @@ bool readEncodingConfig(ByteReader& r, EncodingConfig& cfg, uint32_t depth = 0) 
     if (!r.readPod(typeU8) || !r.readPod(incId) || !r.readPod(normIn) || !r.readPod(align16)) {
         return false;
     }
-    if (typeU8 > static_cast<uint8_t>(EncodingType::Composite) || incId > 1u || normIn > 1u || align16 > 1u) {
+    if (typeU8 > static_cast<uint8_t>(EncodingType::Composite) || incId > 3u || normIn > 1u || align16 > 1u) {
         return false;
     }
     cfg.type = static_cast<EncodingType>(typeU8);
-    cfg.includeIdentity = (incId != 0u);
+    cfg.includeIdentity = (incId & 1u) != 0u;
+    cfg.periodic = (incId & 2u) != 0u;
     cfg.normalizeInput = (normIn != 0u);
     cfg.alignOutputTo16 = (align16 != 0u);
 
@@ -189,14 +192,6 @@ int knownTagIndex(const char tag[4]) noexcept {
     return -1;
 }
 
-std::string pathText(const std::filesystem::path& p) {
-    try {
-        return p.string();
-    } catch (...) {
-        return "<unprintable path>";
-    }
-}
-
 Status checkSaveFlags(const CpuNetwork& network, SaveFlags flags) {
     const uint32_t bits = static_cast<uint32_t>(flags);
     if ((bits & ~kKnownSaveFlags) != 0u) {
@@ -213,8 +208,51 @@ Status checkSaveFlags(const CpuNetwork& network, SaveFlags flags) {
     return Status::success();
 }
 
+// A half whose exponent bits are all set is an infinity or a NaN.
+bool allFiniteHalves(std::span<const uint16_t> halves) noexcept {
+    return std::none_of(halves.begin(), halves.end(), [](uint16_t h) { return (h & 0x7C00u) == 0x7C00u; });
+}
+
+std::string nonFiniteMessage(const char* tag) {
+    return "Non-finite value (NaN or infinity) in section " + std::string(tag, 4);
+}
+
+bool allFinite(const Vector<OptimizerState>& states) noexcept {
+    return std::all_of(states.begin(), states.end(), [](const OptimizerState& st) {
+        return cynnl::allFinite(st.m) && cynnl::allFinite(st.v);
+    });
+}
+
+// What deserializeNetwork() would refuse must not be saved: it could replace the last good file.
+// Same rule on both sides: the FP16 weights only count when there are no FP32 ones.
+Status checkFiniteWeights(const CpuNetwork& network, SaveFlags flags) {
+    const bool ema = hasFlag(flags, SaveFlags::EmaWeights) && network.config().ema.enabled;
+    const bool encoding = hasFlag(flags, SaveFlags::EncodingParams);
+    const bool fp32 = hasFlag(flags, SaveFlags::Fp32Weights);
+    const char* tag = nullptr;
+    if (fp32 && !cynnl::allFinite(network.mlpMasterParams())) {
+        tag = "W32M";
+    } else if (!fp32 && !allFiniteHalves(network.mlpFp16Params())) {
+        tag = "W16I";
+    } else if (ema && !cynnl::allFinite(network.mlpEmaParams())) {
+        tag = "WEMA";
+    } else if (encoding && !cynnl::allFinite(network.encMasterParams())) {
+        tag = "EPRM";
+    } else if (encoding && ema && !cynnl::allFinite(network.encEmaParams())) {
+        tag = "EEMA";
+    } else if (hasFlag(flags, SaveFlags::OptimizerState) &&
+               !(allFinite(network.mlpOptimStates()) && allFinite(network.encOptimStates()))) {
+        tag = "OPTM";
+    }
+    return tag == nullptr ? Status::success()
+                          : Status::error(StatusCode::InvalidArgument, nonFiniteMessage(tag) + ": not saved");
+}
+
 Result<std::vector<uint8_t>> serializeNetworkImpl(const CpuNetwork& network, SaveFlags flags) {
     if (auto st = checkSaveFlags(network, flags); !st.ok()) {
+        return st;
+    }
+    if (auto st = checkFiniteWeights(network, flags); !st.ok()) {
         return st;
     }
     const auto& cfg = network.config();
@@ -470,7 +508,6 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
                     static_cast<size_t>(hdr.sectionCount) * sizeof(CynnlSectionEntry));
     }
 
-    const uint64_t fileSize = bytes.size();
     std::span<const uint8_t> sectionData[kKnownTagCount]{};
     bool present[kKnownTagCount]{};
     for (uint32_t i = 0; i < hdr.sectionCount; ++i) {
@@ -486,21 +523,18 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
         if (e.flags != 0u || e.reserved != 0u) {
             return formatError("Non-zero reserved fields in section entry: " + tagName);
         }
-        if (e.offset > fileSize || e.byteSize > fileSize - e.offset) {
-            return formatError("Section out of bounds: " + tagName);
-        }
-        if (e.offset < tableEnd) {
-            return formatError("Section overlaps the header or section table: " + tagName);
+        const auto section = fileSection(bytes, e.offset, e.byteSize, tagName, tableEnd);
+        if (!section.ok()) {
+            return section.status();
         }
         if ((e.offset % kCynnlSectionAlignment) != 0u) {
             return formatError("Misaligned section offset: " + tagName);
         }
-        auto slice = bytes.subspan(static_cast<size_t>(e.offset), static_cast<size_t>(e.byteSize));
-        if (crc32(slice) != e.crc32) {
+        if (crc32(section.value()) != e.crc32) {
             return Status::error(StatusCode::ChecksumMismatch, "Section CRC32 mismatch: " + tagName);
         }
         present[idx] = true;
-        sectionData[idx] = slice;
+        sectionData[idx] = section.value();
     }
 
     // Sections must not overlap each other (sort by offset, compare neighbours).
@@ -514,7 +548,7 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
         for (uint32_t k = 1; k < hdr.sectionCount; ++k) {
             const auto& prev = entries[order[k - 1u]];
             const auto& cur = entries[order[k]];
-            if (prev.offset + prev.byteSize > cur.offset) { // both terms <= fileSize: no overflow
+            if (prev.offset + prev.byteSize > cur.offset) { // both terms <= the size of the file: no overflow
                 return formatError("Overlapping sections in .cynnl file");
             }
         }
@@ -707,6 +741,9 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
             !readOptimVec(encOptim, {encPerNet, (adam && hasEnc) ? encPerNet : 0u}) || !r.atEnd()) {
             return formatError("Malformed OPTM section");
         }
+        if (!allFinite(mlpOptim) || !allFinite(encOptim)) {
+            return formatError(nonFiniteMessage("OPTM"));
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -724,6 +761,9 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
     } else {
         std::vector<uint16_t> tmp(static_cast<size_t>(mlpCount));
         std::memcpy(tmp.data(), sectionData[W16I].data(), sectionData[W16I].size());
+        if (!allFiniteHalves(tmp)) {
+            return formatError(nonFiniteMessage("W16I"));
+        }
         halfToFloatBuffer(tmp, master);
     }
     net.mlpEmaParams() = master;
@@ -736,6 +776,17 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
         net.encEmaParams() = net.encMasterParams();
         if (present[EEMA]) {
             std::memcpy(net.encEmaParams().data(), sectionData[EEMA].data(), sectionData[EEMA].size());
+        }
+    }
+
+    // A NaN would load and run without an error: ReLU even hides it behind a zero.
+    const struct { size_t tag; const Vector<float>& values; } restored[] = {
+        {W32M, net.mlpMasterParams()}, {WEMA, net.mlpEmaParams()},
+        {EPRM, net.encMasterParams()}, {EEMA, net.encEmaParams()},
+    };
+    for (const auto& r : restored) {
+        if (present[r.tag] && !cynnl::allFinite(r.values)) {
+            return formatError(nonFiniteMessage(kKnownTags[r.tag]));
         }
     }
 
@@ -771,83 +822,19 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
 Status saveNetworkToFile(const CpuNetwork& network,
                          const std::filesystem::path& path,
                          SaveFlags flags) {
-    auto bytesRes = serializeNetwork(network, flags);
-    if (!bytesRes.ok()) {
-        return bytesRes.status();
-    }
-    const auto& buf = bytesRes.value();
-
-    try {
-        // Atomic replace: write "<path>.tmp", close and verify, then rename over the target.
-        std::filesystem::path tmpPath = path;
-        tmpPath += ".tmp";
-        std::error_code ec;
-        {
-            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                return Status::error(StatusCode::IoError, "Failed to open file for writing: " + pathText(tmpPath));
-            }
-            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-            ofs.flush();
-            ofs.close();
-            if (ofs.fail()) {
-                std::filesystem::remove(tmpPath, ec);
-                return Status::error(StatusCode::IoError, "Failed to write .cynnl payload: " + pathText(tmpPath));
-            }
-        }
-
-        std::filesystem::rename(tmpPath, path, ec);
-        if (ec) {
-            // Some platforms/filesystems refuse to rename over an existing file: remove it and retry.
-            std::error_code removeEc;
-            std::filesystem::remove(path, removeEc);
-            ec.clear();
-            std::filesystem::rename(tmpPath, path, ec);
-        }
-        if (ec) {
-            std::error_code removeEc;
-            std::filesystem::remove(tmpPath, removeEc);
-            return Status::error(StatusCode::IoError,
-                                 "Failed to move .cynnl file into place: " + pathText(path) + " (" + ec.message() + ")");
-        }
-    } catch (const std::bad_alloc&) {
-        return Status::error(StatusCode::OutOfRange, "Out of memory while saving .cynnl file");
-    } catch (const std::exception& e) {
-        return Status::error(StatusCode::IoError, std::string("Failed to save .cynnl file: ") + e.what());
-    }
-    return Status::success();
+    const auto bytes = serializeNetwork(network, flags);
+    return bytes.ok() ? writeFileAtomically(path, bytes.value()) : bytes.status();
 }
 
 Result<CpuNetwork> loadNetworkFromFile(const std::filesystem::path& path) {
-    std::vector<uint8_t> bytes;
-    try {
-        std::error_code ec;
-        const uintmax_t size = std::filesystem::file_size(path, ec);
-        if (ec) {
-            return Status::error(StatusCode::IoError, "Failed to open .cynnl file: " + pathText(path));
-        }
-        if (size > kCynnlMaxFileSize) {
-            return Status::error(StatusCode::OutOfRange, ".cynnl file exceeds the 4 GiB size limit: " + pathText(path));
-        }
-        if (size < sizeof(CynnlFileHeader)) {
-            return Status::error(StatusCode::InvalidFormat, "File smaller than .cynnl header: " + pathText(path));
-        }
-
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) {
-            return Status::error(StatusCode::IoError, "Failed to open .cynnl file: " + pathText(path));
-        }
-        bytes.resize(static_cast<size_t>(size));
-        if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) ||
-            ifs.gcount() != static_cast<std::streamsize>(size)) {
-            return Status::error(StatusCode::IoError, "Failed to read .cynnl file: " + pathText(path));
-        }
-    } catch (const std::bad_alloc&) {
-        return Status::error(StatusCode::OutOfRange, "Out of memory while reading .cynnl file");
-    } catch (const std::exception& e) {
-        return Status::error(StatusCode::IoError, std::string("Failed to read .cynnl file: ") + e.what());
+    const auto bytes = readWholeFile(path, kCynnlMaxFileSize);
+    if (!bytes.ok()) {
+        return bytes.status();
     }
-    return deserializeNetwork(std::span<const uint8_t>(bytes));
+    if (bytes.value().size() < sizeof(CynnlFileHeader)) {
+        return Status::error(StatusCode::InvalidFormat, "File smaller than .cynnl header: " + pathToUtf8(path));
+    }
+    return deserializeNetwork(bytes.value());
 }
 
 } // namespace cynnl

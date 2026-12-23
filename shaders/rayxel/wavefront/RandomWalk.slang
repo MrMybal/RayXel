@@ -10,7 +10,7 @@ import rayxel.wavefront.WavefrontCommon;
 // Homogeneous, isotropic random walk inside one watertight mesh. Sample a
 // mixture of the three free-flight distributions and apply its RGB likelihood
 // ratio at both volume collisions and boundary exits. Distances are in metres.
-public bool walkSubsurface(uint tlasIndex, GpuInstance* instances, GpuMesh* meshes,
+public bool walkSubsurface(uint tlasIndex, float3 cameraInTlas, GpuInstance* instances, GpuMesh* meshes,
                            uint instanceID, float3 albedo, float3 radius,
                            inout RngState rng, inout float3 pos, inout float3 geomN,
                            inout float3 N, inout float3 weight) {
@@ -40,7 +40,7 @@ public bool walkSubsurface(uint tlasIndex, GpuInstance* instances, GpuMesh* mesh
         ray.TMin = 0.0;
         ray.TMax = max(dist, 1e-8);
         RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, tlasRay(ray, cameraInTlas));
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 q.CandidateInstanceID() == instanceID) q.CommitNonOpaqueTriangleHit();
@@ -89,7 +89,7 @@ public bool permitsWalk(GpuMaterial mat, bool frontFace) {
            mat.thinFilmParams.z <= 0.0 && mat.fuzzColorWeight.w == 0.0;
 }
 
-public bool scatterSubsurface(uint tlasIndex, GpuInstance* instances, GpuMesh* meshes, uint instanceID,
+public bool scatterSubsurface(uint tlasIndex, float3 cameraInTlas, GpuInstance* instances, GpuMesh* meshes, uint instanceID,
                                inout OpenPbrSlab slab, inout RngState rng, inout float3 throughput,
                                inout float3 pos, inout float3 geomN, inout float3 n,
                                inout float3 wo, inout float3 t, inout float3 b) {
@@ -101,7 +101,7 @@ public bool scatterSubsurface(uint tlasIndex, GpuInstance* instances, GpuMesh* m
         float3 weight = float3(1.0);
         float3 radius = slab.mat.diffuseAndSubsurface.w * max(slab.mat.absorptionAndThinFilm.rgb, 0.01);
         float3 base = saturate(slab.mat.baseColorWeight.rgb * slab.mat.baseColorWeight.w);
-        if (!walkSubsurface(tlasIndex, instances, meshes, instanceID, base, radius, rng, pos, geomN, n, weight))
+        if (!walkSubsurface(tlasIndex, cameraInTlas, instances, meshes, instanceID, base, radius, rng, pos, geomN, n, weight))
             return false;
         throughput *= weight * (entry * sss / prob);
         buildOrthonormalBasis(n, t, b);

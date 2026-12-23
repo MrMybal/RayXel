@@ -28,7 +28,7 @@ struct PhotonTracePC {
 void atomicAddGridFloat(uint idx, float delta) {
     uint expected = gFloorGridBits[idx];
     [allow_uav_condition]
-    for (uint iter = 0u; iter < 64u; ++iter) {
+    for (;;) { // one of the competing photons succeeds each time: none is ever dropped
         uint desired = asuint(asfloat(expected) + delta);
         uint prev = 0u;
         InterlockedCompareExchange(gFloorGridBits[idx], expected, desired, prev);
@@ -135,8 +135,8 @@ bool traceOnePhoton(CausticSceneParams p, uint globalIdx, uint totalBudget, uint
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
-void mainTracePhotons(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+void mainTracePhotons(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint i = cynnlLinearThreadIndex(gid, gtid, 128u);
     if (i >= gPC.photonBudget) return;
     NccPhotonHit hit;
     if (traceOnePhoton(gScene[0], i, gPC.photonBudget, gPC.frameSeed, hit)) {
@@ -146,8 +146,8 @@ void mainTracePhotons(uint3 tid : SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
-void mainSplatPhotonsGrid(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+void mainSplatPhotonsGrid(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint i = cynnlLinearThreadIndex(gid, gtid, 128u);
     if (i >= gPC.photonBudget) return;
     CausticSceneParams p = gScene[0];
     NccPhotonHit hit;

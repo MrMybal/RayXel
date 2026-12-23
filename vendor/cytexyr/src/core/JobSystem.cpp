@@ -31,7 +31,9 @@ struct ThreadPoolJobSystem::Impl {
     std::condition_variable done;
     std::mutex submitMutex; // serializes concurrent parallelFor callers
 
-    // Current batch (guarded by `mutex` for publication; counters are atomic).
+    // Current batch, guarded by `mutex` (counters are atomic). `task` is null between two batches:
+    // a worker only joins a batch that is still running, and parallelFor() does not end the batch
+    // before every worker that joined it has left. No worker can then carry an index over.
     const std::function<void(std::uint32_t)>* task = nullptr;
     std::uint32_t taskCount = 0;
     std::atomic<std::uint32_t> next{0};
@@ -42,17 +44,17 @@ struct ThreadPoolJobSystem::Impl {
     std::exception_ptr firstError;
     std::mutex errorMutex;
 
-    void runTasks() {
+    void runTasks(const std::function<void(std::uint32_t)>& batchTask, std::uint32_t batchCount) {
         CYTEXYR_TRACE_SCOPE("CyTexyr.Worker.Batch");
         const void* previous = tlsActivePool;
         tlsActivePool = this;
         for (;;) {
             const std::uint32_t i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= taskCount) {
+            if (i >= batchCount) {
                 break;
             }
             try {
-                (*task)(i);
+                batchTask(i);
             } catch (...) {
                 std::lock_guard<std::mutex> lock(errorMutex);
                 if (!firstError) {
@@ -68,6 +70,8 @@ struct ThreadPoolJobSystem::Impl {
         CYTEXYR_TRACE_THREAD("CyTexyr worker");
         std::uint64_t seen = 0;
         for (;;) {
+            const std::function<void(std::uint32_t)>* batchTask = nullptr;
+            std::uint32_t batchCount = 0;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 wake.wait(lock, [&] { return stop || generation != seen; });
@@ -75,9 +79,14 @@ struct ThreadPoolJobSystem::Impl {
                     return;
                 }
                 seen = generation;
+                if (task == nullptr) {
+                    continue; // woken up late: this batch is already over
+                }
+                batchTask = task;
+                batchCount = taskCount;
                 ++activeWorkers;
             }
-            runTasks();
+            runTasks(*batchTask, batchCount);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 --activeWorkers;
@@ -137,7 +146,7 @@ void ThreadPoolJobSystem::parallelFor(std::uint32_t taskCount,
         ++m_impl->generation;
     }
     m_impl->wake.notify_all();
-    m_impl->runTasks();
+    m_impl->runTasks(task, taskCount);
     {
         std::unique_lock<std::mutex> lock(m_impl->mutex);
         m_impl->done.wait(lock, [&] {

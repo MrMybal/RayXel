@@ -217,7 +217,9 @@ endif()
 # ---------------------------------------------------------------------------
 if(CY3DGNE_BUILD_TRAIN)
     set(_train_sources
+        src/train/distiller_common.cpp
         src/train/distiller_cpu.cpp
+        src/train/training_pair.cpp
     )
     if(CY3DGNE_ENABLE_VULKAN AND TARGET cy3dgne::vk AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/train/distiller_gpu.cpp")
         list(APPEND _train_sources src/train/distiller_gpu.cpp)
@@ -257,6 +259,10 @@ if(CY3DGNE_BUILD_TESTS)
         tests/cpu/test_residual_and_grad.cpp
         tests/cpu/test_temporal_and_multimodel.cpp
         tests/cpu/test_cpu_distillation.cpp
+        tests/cpu/test_training_data.cpp
+        tests/cpu/test_camera_motion.cpp
+        tests/cpu/test_exposure.cpp
+        tests/cpu/test_invalid_inputs.cpp
     )
     target_link_libraries(cy3dgne-tests-cpu PRIVATE cy3dgne::core cy3dgne::train doctest::doctest)
     cy3dgne_configure_target(cy3dgne-tests-cpu)

@@ -24,10 +24,11 @@ static_assert(sizeof(FControl)==512 && offsetof(FControl,Camera)==64 && offsetof
 
 struct FOptions
 {
-    uint32 Width=960, Height=540, Mode=2, Target=64, Bounces=6;
+    uint32 Width=1920, Height=1080, Mode=0, Target=64, Bounces=6;
     uint32 Points=4096, Scale=2, Spp=1;
-    bool TestScene=false, Temporal=true, Details=false, Denoise=true, Native=false;
-    float Exposure=1, Sky=.08f;
+    FExportSettings Export;
+    bool MatchExposure=true,Filmic=true,TestScene=false, Temporal=true, Details=false, Denoise=true, Native=true;
+    float Exposure=1, Sky=0.f;
     uint32 Dof=0, LensSpp=1;
     bool LensTemporal=true;
     float FocusCm=300, FStop=1.4f, SensorWidth=36;
@@ -36,6 +37,9 @@ struct FOptions
 
 class FView
 {
+    FBakeCache Bakes;
+    TUniquePtr<FSceneWriter> Scene;
+    static constexpr uint32 Capacity=64u*1024*1024;
     HANDLE Mapping = nullptr;
     FProcHandle Process;
 public:
@@ -48,6 +52,7 @@ public:
     ~FView() { Close(); }
     void Close()
     {
+        Scene.Reset();
         if (Control)
         {
             FPlatformAtomics::InterlockedExchange(&Control->Stop,1);
@@ -59,11 +64,13 @@ public:
         if (!Job.IsEmpty())
         {
             IFileManager::Get().Delete(*(Job/TEXT("scene.rxs")),false,true,true);
+            IFileManager::Get().Delete(*(Job/TEXT("update.rxd")),false,true,true);
             IFileManager::Get().DeleteDirectory(*Job,false,false);
             Job.Reset();
         }
     }
-    bool Start(UWorld* World, const FOptions& Options)
+    void ResetCache() { Bakes.Reset(); }
+    bool Start(UWorld* World, const FOptions& Options, FVector Eye=FVector::ZeroVector)
     {
         Close();
         Error.Reset();
@@ -76,12 +83,21 @@ public:
         IFileManager::Get().MakeDirectory(*Job,true);
         TUniquePtr<FArchive> Stream(IFileManager::Get().CreateFileWriter(*(Job/TEXT("scene.rxs"))));
         if (!Stream || !World) { Error=TEXT("Scene export unavailable"); return false; }
-        FSceneWriter Writer(*Stream);
-        Writer.Write(World,Options.Sky,Options.TestScene);
+        Scene=MakeUnique<FSceneWriter>(Bakes,Options.Export);
+        auto& Writer=*Scene;
+        Writer.Write(*Stream,World,Options.Sky,Options.TestScene,Eye);
         if (!Stream->Close()) { Error=TEXT("Scene write failed"); return false; }
-        if (!Writer.Triangles) { Error=TEXT("No visible static mesh triangles. Wait for mesh compilation."); return false; }
-        Summary=FString::Printf(TEXT("%u instances   /   %llu triangles   /   %u lights"),Writer.Instances,Writer.Triangles,Writer.Lights);
-        const uint32 Bytes = uint32(sizeof(FControl)) + Options.Width*Options.Height*4;
+        if (!Writer.Triangles) { Error=TEXT("No visible triangles. Wait for mesh compilation."); return false; }
+        Summary=FString::Printf(TEXT("%u instances   /   %llu triangles   /   %u lights   /   %u textures"),
+            Writer.Instances,Writer.Triangles,Writer.Lights,Writer.TextureCount);
+        Summary+=FString::Printf(TEXT("   /   %u baked   /   %u terrain (%u textured)   /   %s sky   /   %u fallbacks"),
+            Writer.BakedCount,Writer.Terrains,Writer.TerrainColors,Writer.HasAtmosphere ? TEXT("HDR"):TEXT("flat"),Writer.Fallbacks);
+        Summary+=FString::Printf(TEXT("   /   %u translucent   /   %u skinned   /   %u particles   /   %u cloud layers"),
+            Writer.Translucent,Writer.Skins,Writer.Particles,uint32(Writer.HasClouds));
+        Summary+=FString::Printf(TEXT("   /   %u ribbon segments   /   %u FX materials   /   %u procedural sections"),
+            Writer.RibbonSegments,Writer.FXBaked,Writer.ContextBakes);
+        UE_LOG(LogTemp,Display,TEXT("RayXel sync %s"),*Summary);
+        const uint32 Bytes = uint32(sizeof(FControl)) + FMath::Max(Capacity,Options.Width*Options.Height*4);
         Mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,Bytes,*Key);
         if (Mapping) Control=static_cast<FControl*>(MapViewOfFile(Mapping,FILE_MAP_ALL_ACCESS,0,0,Bytes));
         if (!Control) { Error=TEXT("RayXel shared memory allocation failed"); return false; }
@@ -89,7 +105,7 @@ public:
         C.Width=Options.Width; C.Height=Options.Height; C.Mode=Options.Mode;
         C.Target=Options.Target; C.Bounces=Options.Bounces;
         C.Flags=(Options.Mode==0 && Options.Denoise ? 1u:0u) | (Options.Temporal?2u:0u) |
-                (Options.Details && Options.Mode!=0 ? 4u:0u) | 8u | (Options.Native?16u:0u);
+                (Options.Details && Options.Mode!=0 ? 4u:0u) | 8u | 64u | (Options.Filmic?128u:0u) | (Options.Native?16u:0u);
         C.Points=Options.Points; C.Scale=Options.Scale; C.Spp=Options.Spp;
         C.Model=1; C.Steps=2;
         C.Parent=FPlatformProcess::GetCurrentProcessId();
@@ -100,6 +116,34 @@ public:
         return true;
     }
 
+    bool HasAnimation() const { return Scene && Scene->HasAnimation(); }
+    bool Patch(UWorld* World,const FSceneEdits& Edits,bool Animate,bool ReadFX,FVector Eye)
+    {
+        FBufferArchive Delta;
+        if (!Scene->Changes(Delta,World,Edits,Animate,ReadFX,Eye))
+            return false;
+        if (Delta.Num()>8)
+        {
+            // Previous image has been copied to Slate. Request publishes this
+            // payload atomically and the worker returns the next image here.
+            if (uint32(Delta.Num())<=Capacity)
+            {
+                FMemory::Memcpy(Control+1,Delta.GetData(),Delta.Num());
+                Control->Reserved=Delta.Num();
+            }
+            else
+            {
+                // Very large crowds still update without rewriting scene.rxs.
+                if (!FFileHelper::SaveArrayToFile(Delta,*(Job/TEXT("update.rxd")))) return false;
+                Control->Reserved=MAX_uint32;
+            }
+            UE_LOG(LogTemp,Verbose,TEXT("RayXel delta %d bytes"),Delta.Num());
+            if (Edits.Any() || FParse::Param(FCommandLine::Get(),TEXT("RayXelPanelTest")))
+                UE_LOG(LogTemp,Display,TEXT("RayXel live update %d bytes in %s"),Delta.Num(),*Job);
+        }
+        return true;
+    }
+
     bool Request(const FVector& Location,const FRotator& Rotation,float Fov,float Exposure,uint32 Dof=0,float Radius=0,float Focus=0,uint32 DofOptions=0)
     {
         auto& C=*Control;
@@ -107,7 +151,7 @@ public:
         FVector D=Basis(Rotation.Vector()), U=Basis(Rotation.RotateVector(FVector::UpVector));
         double VFov=FMath::RadiansToDegrees(2.*FMath::Atan(FMath::Tan(FMath::DegreesToRadians(double(Fov)*.5))*C.Height/C.Width));
         float Cam[]={float(P.X),float(P.Y),float(P.Z),float(D.X),float(D.Y),float(D.Z),float(U.X),float(U.Y),float(U.Z),float(VFov),Exposure};
-        if (C.Frame>=C.Target && !FMemory::Memcmp(C.Camera,Cam,sizeof(Cam)) &&
+        if (!C.Reserved && C.Frame>=C.Target && !FMemory::Memcmp(C.Camera,Cam,sizeof(Cam)) &&
             C.Dof==Dof && C.DofOptions==DofOptions && C.Aperture==Radius && C.Focus==Focus) return false;
         C.Dof=Dof;
         C.DofOptions=DofOptions;

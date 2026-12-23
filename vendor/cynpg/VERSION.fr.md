@@ -25,6 +25,40 @@ Distribution des sources. Aucun statut stable, alpha ou bêta n’a été établ
   publics, SPIR-V compilé (`CYNPG_SPIRV_DIR`).
 - Manuel hors ligne anglais/français généré avec CyDoc 0.2.0.
 
+## Changements depuis 0.2.0
+
+- **O1.** Un appel indirect (`recordQueryGuideIndirect`, `recordTrainStep` avec un compteur GPU)
+  lance ses propres passes par `vkCmdDispatchIndirect`, à la taille du compteur et non de la
+  capacité : 194 invocations de shader au lieu de 131 137 pour 17 requêtes dans une capacité de
+  65 536. Mêmes résultats. Un programme requis de plus, `cynpg_indirect_dispatch` : un hôte qui livre
+  lui-même le SPIR-V doit l’ajouter.
+- **O2.** Nouveau `VkNpgCreateInfo::batchedQueries` (`true` par défaut, sans changement). `false`,
+  pour un hôte qui n’évalue le guide que dans ses propres shaders, n’alloue aucun tampon de requêtes
+  par lots : 35 Mo de mémoire du périphérique au lieu de 194 Mo pour la configuration par défaut.
+  `recordQueryGuide*` est alors refusé ; l’entraînement et les requêtes inline ne changent pas.
+- **A1. Les résultats de l’entraînement changent.** Les poids d’entraînement (luminance / pdf) sont
+  divisés par leur moyenne glissante avant la borne `maxTrainingWeight`. En 0.2, une scène en unités
+  physiques amenait presque tous les poids sur la borne et le guide n’apprenait rien ; les mêmes
+  échantillons donnent maintenant le même guide quelle que soit l’exposition. `maxTrainingWeight`
+  devient un contraste : 100 vaut cent fois l’observation moyenne. Nouveaux
+  `NpgConfig::normalizeTrainingWeight` (`true` par défaut ; `false` redonne les poids de 0.2) et
+  `trainingWeightDecay` (0.9 par pas), `TrainStats::weightScale`, `VkNpgSession::weightMeanBuffer()`,
+  `importanceWeight()`, un paramètre `mean` (1 par défaut) à `trainingWeight()` /
+  `cynpgTrainingWeight()`, et `cynpgImportanceWeight()` / `cynpgNormalizedWeight()` en Slang.
+  `TrainStats::meanKl` et `meanWeight` utilisent les nouveaux poids. Deux programmes requis de plus,
+  `cynpg_weight_sums` et `cynpg_weight_mean`.
+- **A5. Demande CyNNL 0.4.2.** CyNPG importe CyNNL par le module que CyNNL partage
+  (`cynnl_import()`) : plusieurs librairies de la famille tiennent dans un même build. Un CyNNL déjà
+  présent est vérifié puis réutilisé, et les options `CYNNL_*` du cache de l’application ne sont plus
+  écrasées. Les sources de CyNNL se construisent maintenant dans `_cynnl/` au lieu de `cynnl/`.
+  `cynpg::vk::SpirvLibrary` garde son interface au-dessus de la classe de CyNNL : `loadDirectory`
+  échoue maintenant sur un fichier `.spv` présent mais illisible (0.2 le comptait comme absent), et
+  ses copies n’utilisent plus l’allocateur hôte.
+- **B1.** La scène de la porte (tests et benchmark) pondère la lumière avec le même alpha borné que
+  l’échantillonnage. Seul son rendu GPU guidé à chaque rebond, avec un alpha hors de [0.25, 0.75],
+  était biaisé ; le benchmark refusait déjà une telle valeur et le dit maintenant avant de créer le
+  périphérique.
+
 ## Changements depuis 0.1.0
 
 - Demande CyNNL 0.4 (`find_package(CyNNL 0.4)`, vérification de `CYNNL_VERSION` à la compilation).
@@ -38,7 +72,7 @@ Distribution des sources. Aucun statut stable, alpha ou bêta n’a été établ
 
 ## Dépendances et limites
 
-La dépendance neuronale est CyNNL 0.4 ; sa version est indépendante de CyNPG 0.2.0.
+La dépendance neuronale est CyNNL 0.4 (0.4.2 ou plus) ; sa version est indépendante de CyNPG 0.2.0.
 L’inférence CoopVec accepte jusqu’à 64 sorties : les 32/48 sorties de CyNPG peuvent utiliser
 CoopVec. Inspectez le backend actif.
 

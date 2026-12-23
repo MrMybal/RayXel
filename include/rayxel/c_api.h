@@ -35,6 +35,7 @@ typedef enum RxToneMapOp {
     RX_TONEMAP_AGX = 0,
     RX_TONEMAP_ACES = 1,
     RX_TONEMAP_LINEAR = 2,
+    RX_TONEMAP_FILMIC = 3,
 } RxToneMapOp;
 
 typedef enum RxAovType {

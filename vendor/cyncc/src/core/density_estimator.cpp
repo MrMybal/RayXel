@@ -10,10 +10,12 @@ namespace cyncc {
 
 namespace {
 
-inline constexpr uint32_t kMaxProbeSteps = 16u;
+inline constexpr uint32_t kMaxProbeSteps = 32u; // CYNCC_MAX_PROBES in density_cells.slang
 
-inline int32_t floorToCell(float x) noexcept {
-    return static_cast<int32_t>(std::floor(x));
+// Steps of 1, 2, 3 ... slots: a run of taken slots does not grow with each cell that meets it, as it does
+// with steps of 1. Mirrored by cynccProbeSlot() in shaders/kernels/density_cells.slang.
+inline uint32_t probeSlot(uint32_t base, uint32_t step, uint32_t mask) noexcept {
+    return (base + (step * (step + 1u)) / 2u) & mask;
 }
 
 inline void appendSample(std::vector<float>& inputs,
@@ -71,39 +73,56 @@ uint32_t makeSpatialCellTag(int32_t cx, int32_t cy, int32_t cz, uint32_t normalB
     return (t == 0u) ? 1u : t;
 }
 
-void CpuDensityEstimator::insertPhoton(std::vector<HashCell>& table,
+Vec3 densityGridOrigin(const NccSpaceParams& space, float fineCellSize, uint64_t frameSeed) noexcept {
+    const float coarseSize = std::max(fineCellSize, 1e-5f) * 2.0f;
+    uint32_t rng = wangHash(static_cast<uint32_t>(frameSeed ^ (frameSeed >> 32u)) ^ 0x5D1E9A37u);
+    const float x = rand01(rng);
+    const float y = rand01(rng);
+    const float z = rand01(rng);
+    return space.aabbMin - Vec3{x, y, z} * coarseSize;
+}
+
+SpatialCell fineCellAt(const Vec3& worldPos, const Vec3& gridOrigin, float fineCellSize) noexcept {
+    const float invSize = 1.0f / std::max(fineCellSize, 1e-5f);
+    const Vec3 rel = (worldPos - gridOrigin) * invSize;
+    return {static_cast<int32_t>(std::floor(rel.x)),
+            static_cast<int32_t>(std::floor(rel.y)),
+            static_cast<int32_t>(std::floor(rel.z))};
+}
+
+bool CpuDensityEstimator::insertPhoton(std::vector<HashCell>& table,
                                        uint32_t tableMask,
                                        int32_t cx,
                                        int32_t cy,
                                        int32_t cz,
                                        uint32_t nb,
-                                       const Vec3& pos,
+                                       const Vec3& offset,
                                        const Vec3& normal,
                                        const Vec3& flux) noexcept {
     const uint32_t base = hashSpatialCell(cx, cy, cz, nb) & tableMask;
     const uint32_t tag = makeSpatialCellTag(cx, cy, cz, nb);
     for (uint32_t p = 0u; p < kMaxProbeSteps; ++p) {
-        HashCell& cell = table[(base + p) & tableMask];
+        HashCell& cell = table[probeSlot(base, p, tableMask)];
         if (cell.tag == 0u) {
             cell.tag = tag;
             cell.cx = cx;
             cell.cy = cy;
             cell.cz = cz;
             cell.normalBucket = nb;
-            cell.count = 1u;
-            cell.fluxSum = flux;
-            cell.posSum = pos;
-            cell.normalSum = normal;
-            return;
         }
         if (cell.tag == tag && cell.cx == cx && cell.cy == cy && cell.cz == cz && cell.normalBucket == nb) {
             cell.count += 1u;
-            cell.fluxSum += flux;
-            cell.posSum += pos;
+            cell.fluxSum[0] += flux.x;
+            cell.fluxSum[1] += flux.y;
+            cell.fluxSum[2] += flux.z;
+            cell.offsetSum[0] += offset.x;
+            cell.offsetSum[1] += offset.y;
+            cell.offsetSum[2] += offset.z;
             cell.normalSum += normal;
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 const CpuDensityEstimator::HashCell* CpuDensityEstimator::lookupCell(const std::vector<HashCell>& table,
@@ -111,11 +130,13 @@ const CpuDensityEstimator::HashCell* CpuDensityEstimator::lookupCell(const std::
                                                                      int32_t cx,
                                                                      int32_t cy,
                                                                      int32_t cz,
-                                                                     uint32_t nb) noexcept {
+                                                                     uint32_t nb,
+                                                                     bool& outTableFull) noexcept {
+    outTableFull = false;
     const uint32_t base = hashSpatialCell(cx, cy, cz, nb) & tableMask;
     const uint32_t tag = makeSpatialCellTag(cx, cy, cz, nb);
     for (uint32_t p = 0u; p < kMaxProbeSteps; ++p) {
-        const HashCell& cell = table[(base + p) & tableMask];
+        const HashCell& cell = table[probeSlot(base, p, tableMask)];
         if (cell.tag == 0u) {
             return nullptr;
         }
@@ -123,6 +144,7 @@ const CpuDensityEstimator::HashCell* CpuDensityEstimator::lookupCell(const std::
             return &cell;
         }
     }
+    outTableFull = true;
     return nullptr;
 }
 
@@ -140,8 +162,7 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
     const uint32_t coarseMask = cfg.coarseTableSize - 1u;
     const float fineSize = std::max(cfg.fineCellSize, 1e-5f);
     const float coarseSize = fineSize * 2.0f;
-    const float invFine = 1.0f / fineSize;
-    const float invCoarse = 1.0f / coarseSize;
+    const Vec3 gridOrigin = densityGridOrigin(space, fineSize, frameSeed);
     const float clampMax = std::min(cfg.maxIrradianceClamp, space.maxCausticIrradiance);
 
     std::vector<HashCell> fineTable(cfg.fineTableSize);
@@ -164,17 +185,17 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
         }
         const Vec3 n = safeNormalize(hit.surfaceNormal);
         const uint32_t nb = encodeNormalBucket(n);
-        const Vec3 rel = hit.worldPos - space.aabbMin;
 
-        const int32_t fx = floorToCell(rel.x * invFine);
-        const int32_t fy = floorToCell(rel.y * invFine);
-        const int32_t fz = floorToCell(rel.z * invFine);
-        insertPhoton(fineTable, fineMask, fx, fy, fz, nb, hit.worldPos, n, flux);
-
-        const int32_t cx = floorToCell(rel.x * invCoarse);
-        const int32_t cy = floorToCell(rel.y * invCoarse);
-        const int32_t cz = floorToCell(rel.z * invCoarse);
-        insertPhoton(coarseTable, coarseMask, cx, cy, cz, nb, hit.worldPos, n, flux);
+        const SpatialCell f = fineCellAt(hit.worldPos, gridOrigin, fineSize);
+        // World positions are never added up: far from the origin, their sum has steps larger than a cell
+        const Vec3 cellPos{static_cast<float>(f.x) + 0.5f, static_cast<float>(f.y) + 0.5f, static_cast<float>(f.z) + 0.5f};
+        const Vec3 offset = (hit.worldPos - gridOrigin) * (1.0f / fineSize) - cellPos;
+        if (!insertPhoton(fineTable, fineMask, f.x, f.y, f.z, nb, offset, n, flux)) {
+            out.stats.droppedFinePhotons += 1u;
+        }
+        if (!insertPhoton(coarseTable, coarseMask, f.x >> 1, f.y >> 1, f.z >> 1, nb, offset, n, flux)) {
+            out.stats.droppedCoarsePhotons += 1u;
+        }
 
         out.stats.validPhotons += 1u;
     }
@@ -184,6 +205,17 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
             out.stats.occupiedCoarseCells += 1u;
         }
     }
+
+    const auto irradianceOf = [](const HashCell& c, float area) noexcept -> Vec3 {
+        return {static_cast<float>(c.fluxSum[0] / area), static_cast<float>(c.fluxSum[1] / area),
+                static_cast<float>(c.fluxSum[2] / area)};
+    };
+    const auto centerOf = [&](const HashCell& c) noexcept -> Vec3 {
+        const Vec3 cellPos{static_cast<float>(c.cx + 0.5 + c.offsetSum[0] / c.count),
+                           static_cast<float>(c.cy + 0.5 + c.offsetSum[1] / c.count),
+                           static_cast<float>(c.cz + 0.5 + c.offsetSum[2] / c.count)};
+        return minVec3(maxVec3(gridOrigin + cellPos * fineSize, space.aabbMin), space.aabbMax);
+    };
 
     const uint32_t maxTotal = cfg.maxTrainSamples;
     const uint32_t maxPositives = (maxTotal * 3u) / 4u; // Reserve at least 25% for explicit negatives
@@ -208,21 +240,18 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
             continue;
         }
 
-        const float invCount = 1.0f / static_cast<float>(fc.count);
-        const Vec3 centroid = fc.posSum * invCount;
+        const Vec3 centroid = centerOf(fc);
         const Vec3 meanNormal = safeNormalize(fc.normalSum);
         const float fineArea = std::max(voxelSurfaceArea(fineSize, meanNormal), 1e-8f);
-        const Vec3 eFine = fc.fluxSum / fineArea;
+        const Vec3 eFine = irradianceOf(fc, fineArea);
 
         Vec3 eEst = eFine;
         if (fc.count < cfg.minFinePhotons && cfg.minFinePhotons > 1u) {
-            const Vec3 rel = centroid - space.aabbMin;
-            const int32_t cx = floorToCell(rel.x * invCoarse);
-            const int32_t cy = floorToCell(rel.y * invCoarse);
-            const int32_t cz = floorToCell(rel.z * invCoarse);
-            if (const HashCell* cc = lookupCell(coarseTable, coarseMask, cx, cy, cz, fc.normalBucket)) {
+            bool tableFull = false; // the fine cell is used alone then
+            if (const HashCell* cc = lookupCell(
+                    coarseTable, coarseMask, fc.cx >> 1, fc.cy >> 1, fc.cz >> 1, fc.normalBucket, tableFull)) {
                 const float coarseArea = std::max(voxelSurfaceArea(coarseSize, meanNormal), 1e-8f);
-                const Vec3 eCoarse = cc->fluxSum / coarseArea;
+                const Vec3 eCoarse = irradianceOf(*cc, coarseArea);
                 const float alpha = static_cast<float>(fc.count) / static_cast<float>(cfg.minFinePhotons);
                 eEst = eFine * alpha + eCoarse * (1.0f - alpha);
             }
@@ -236,14 +265,13 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
         out.stats.positiveSamples += 1u;
     }
 
-    // Helper: tests whether a world point + normal has ZERO photons in its fine cell,
-    // ensuring an exact partition of space (every fine cell is either positive or eligible negative).
+    // Helper: tests whether a world point + normal has ZERO photons in its fine cell. A search that ends
+    // on a free slot proves it; one that meets only the slots of other cells does not (the photons of this
+    // cell may have been dropped), and the point is then neither lit nor black.
     auto isStrictlyEmpty = [&](const Vec3& pos, uint32_t nb) noexcept -> bool {
-        const Vec3 rel = pos - space.aabbMin;
-        const int32_t fx = floorToCell(rel.x * invFine);
-        const int32_t fy = floorToCell(rel.y * invFine);
-        const int32_t fz = floorToCell(rel.z * invFine);
-        return lookupCell(fineTable, fineMask, fx, fy, fz, nb) == nullptr;
+        const SpatialCell f = fineCellAt(pos, gridOrigin, fineSize);
+        bool tableFull = false;
+        return lookupCell(fineTable, fineMask, f.x, f.y, f.z, nb, tableFull) == nullptr && !tableFull;
     };
 
     const uint32_t maxNegatives = std::min(cfg.targetNegativeSamples, maxTotal - out.stats.positiveSamples);
@@ -306,8 +334,7 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
                 break;
             }
             const HashCell& fc = fineTable[idx];
-            const float invCount = 1.0f / static_cast<float>(fc.count);
-            const Vec3 centroid = fc.posSum * invCount;
+            const Vec3 centroid = centerOf(fc);
             const Vec3 n = safeNormalize(fc.normalSum);
             Vec3 t{}, b{};
             buildOrthonormalBasis(n, t, b);
@@ -342,7 +369,7 @@ void CpuDensityEstimator::resolve(std::span<const NccPhotonHit> photons,
         // If we have occupied cells, project half of fallback negatives onto the dominant receiver plane
         if (!occupiedFineIndices.empty() && (attempts & 1u) == 0u) {
             const HashCell& ref = fineTable[occupiedFineIndices[wangHash(rng) % occupiedFineIndices.size()]];
-            const Vec3 refCentroid = ref.posSum * (1.0f / static_cast<float>(ref.count));
+            const Vec3 refCentroid = centerOf(ref);
             n = safeNormalize(ref.normalSum);
             pos = pos - n * dot(pos - refCentroid, n);
             if (!isInsideCausticAabb(pos, space)) {

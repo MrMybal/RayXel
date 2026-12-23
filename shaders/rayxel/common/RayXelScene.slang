@@ -5,7 +5,7 @@ import rayxel.common.Sampling;
 import rayxel.common.SurfaceFrame;
 import rayxel.material.OpenPbrBsdf;
 
-// Matches rayxel::scene::GpuCamera (128 bytes)
+// Matches rayxel::scene::GpuCamera (144 bytes)
 public struct GpuCamera {
     public float4 originAndNear;
     public float4 forwardAndFar;
@@ -15,7 +15,20 @@ public struct GpuCamera {
     public float4 prevCameraDelta;    // prevCameraWorld - curCameraWorld
     public float4 prevForwardAndTanX;
     public float4 prevUpAndTanY;
+    public float4 prevOrigin;
 };
+
+// Only the hardware query uses TLAS coordinates. Keep the path, reservoirs,
+// lights, lens and neural inputs camera-relative even when the BVH is reused.
+public RayDesc tlasRay(RayDesc ray, float3 cameraInTlas) {
+    ray.Origin += cameraInTlas;
+    return ray;
+}
+
+public float3 cameraPoint(Mat4Col model, float3 localPos, float3 cameraInTlas) {
+    model.c3.xyz -= cameraInTlas;
+    return mulMat4Point(model, localPos);
+}
 
 // Matches rayxel::scene::GpuVertex (48 bytes)
 public struct GpuVertex {
@@ -46,7 +59,7 @@ public struct GpuInstance {
     public uint flags;
 };
 
-// Matches rayxel::scene::GpuLight (96 bytes)
+// Matches rayxel::scene::GpuLight (112 bytes)
 public struct GpuLight {
     public float4 posAndType;         // xyz = cam-rel pos, w = asfloat(type)
     public float4 dirAndRadius;       // xyz = unit dir, w = radius / angularRadius
@@ -54,6 +67,7 @@ public struct GpuLight {
     public float4 tangentAndWidth;    // xyz = U axis, w = width
     public float4 bitangentAndHeight; // xyz = V axis, w = height
     public float4 extra;              // x = spotInnerCos, y = spotOuterCos, z = twoSided, w = lightGroup
+    public float4 transport;          // indirect scale, inverse range squared, shadows, camera visibility
 };
 
 public static const uint kLightDirectional = 0u;
@@ -72,14 +86,41 @@ public struct GpuEnvironment {
     public uint pad0;
 };
 
-public float3 evalEnvironment(GpuEnvironment env, float3 dir) {
+float2 skyUV(float3 d, float rot) {
+    return float2(frac((atan2(d.z,d.x)+rot)*(0.5*kInvPi)+0.5),acos(clamp(d.y,-1.0,1.0))*kInvPi);
+}
+
+// The sky alpha encodes estimated vertical optical depth at each location.
+// Project four samples of a finite layer along the light ray and integrate
+// extinction in metres. Only sunlight passing through that layer is attenuated.
+public float cloudTransmission(GpuEnvironment env,float3 pos,float3 wi) {
+    if ((env.flags&1u)==0u || wi.y<=0.01 || env.zenithAndIntensity.z<=0.0) return 1.0;
+    float3 p=pos-env.horizonAndRot.xyz;
+    float low=env.zenithAndIntensity.x;
+    float height=env.zenithAndIntensity.y;
+    float start=max(low,p.y);
+    float span=low+height-start;
+    if (span<=0.0 || low<=0.0) return 1.0;
+    float tau=0.0;
+    [unroll] for (int i=0;i<4;i++) {
+        float h=start+span*((float(i)+0.5)*0.25);
+        float3 lookup=p+wi*((h-p.y)/wi.y);
+        float2 uv=skyUV(normalize(lookup),env.horizonAndRot.w);
+        tau+=sampleBindless2D(env.hdriTexIndex,env.hdriSamplerIndex,uv).a;
+    }
+    return lerp(1.0,exp(-tau*0.25*span/(height*wi.y)),env.zenithAndIntensity.z);
+}
+
+public float3 evalEnvironment(GpuEnvironment env, float3 dir, bool cameraRay = false, float3 pos=float3(0.0)) {
     float3 d = normalize(dir);
     if (env.hdriTexIndex != 0xFFFFFFFFu && env.hdriSamplerIndex != 0xFFFFFFFFu) {
-        float phi = atan2(d.z, d.x) + env.horizonAndRot.w;
-        float u = frac(phi * (0.5 * kInvPi) + 0.5);
-        float v = acos(clamp(d.y, -1.0, 1.0)) * kInvPi;
-        return sampleBindless2D(env.hdriTexIndex, env.hdriSamplerIndex, float2(u, v)).rgb *
-               env.zenithAndIntensity.w;
+        if ((env.flags&1u)!=0u && d.y>0.01) {
+            float3 p=pos-env.horizonAndRot.xyz;
+            float mid=env.zenithAndIntensity.x+0.5*env.zenithAndIntensity.y;
+            if (mid>max(p.y,0.0)) d=normalize(p+d*((mid-p.y)/d.y));
+        }
+        return sampleBindless2D(env.hdriTexIndex,env.hdriSamplerIndex,skyUV(d,env.horizonAndRot.w)).rgb *
+               env.zenithAndIntensity.w * (cameraRay ? float3(1.0) : env.groundAndPad.rgb);
     }
     float t = clamp(d.y, -1.0, 1.0);
     float3 col = (t >= 0.0)
@@ -99,6 +140,17 @@ public struct LightSample {
 // The wavefront integrator samples finite point lights as luminous spheres.
 // A sphere at distance d covers a cone with sin(thetaMax) = r/d. Use the
 // rationalized solid angle to avoid cancellation for small apparent radii.
+public bool castsShadow(GpuLight l) { return l.transport.z > 0.5; }
+
+// UE's smooth finite influence radius is in addition to the inverse-square
+// geometry term. Apply it to both the light and BSDF sampling techniques.
+public float lightFalloff(GpuLight l, float3 pos, bool indirect = false) {
+    float3 delta = pos - l.posAndType.xyz;
+    float q = dot(delta, delta) * l.transport.y;
+    float weight = saturate(1.0 - q*q);
+    return weight * weight * (indirect ? l.transport.x : 1.0);
+}
+
 public bool isSphereLight(GpuLight l) {
     return asuint(l.posAndType.w) == kLightPoint && l.dirAndRadius.w > 1e-4;
 }
@@ -108,7 +160,7 @@ float sphereConeExtent(float radius, float dist2) {
     return sin2 / (1.0 + sqrt(1.0 - sin2));
 }
 
-public LightSample sampleLight(GpuLight l, float3 p, float2 u, uint lightCount, bool sphereLights = false) {
+public LightSample sampleLight(GpuLight l, float3 p, float2 u, uint lightCount, bool sphereLights = false, bool indirect = false) {
     LightSample s;
     s.wi = float3(0.0, 1.0, 0.0);
     s.dist = 0.0;
@@ -117,7 +169,7 @@ public LightSample sampleLight(GpuLight l, float3 p, float2 u, uint lightCount, 
     s.valid = false;
 
     uint type = asuint(l.posAndType.w);
-    float3 col = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
+    float3 col = l.colorAndIntensity.rgb * l.colorAndIntensity.w * lightFalloff(l, p, indirect);
     float invPickPdf = float(max(lightCount, 1u));
 
     if (type == kLightDirectional) {
@@ -233,18 +285,23 @@ public struct AreaLightHit {
     public float t;
     public float pdfSolidAngle;
     public float3 radiance;
+    public bool shadows; // light sampling sees its occluders
+    public uint index;
 };
 
 // Analytical ray intersection against rectangle and optional sphere lights for exact two-way MIS and direct visibility.
-public AreaLightHit intersectAreaLights(GpuLight* lights, uint lightCount, float3 ro, float3 rd, float tMax, bool sphereLights = false) {
+public AreaLightHit intersectAreaLights(GpuLight* lights, uint lightCount, float3 ro, float3 rd, float tMax, bool sphereLights = false, bool indirect = false, bool cameraRay = false) {
     AreaLightHit best;
     best.hit = false;
     best.t = tMax;
     best.pdfSolidAngle = 0.0;
     best.radiance = float3(0.0);
+    best.shadows = true;
+    best.index = 0u;
 
     for (uint i = 0u; i < lightCount; ++i) {
         GpuLight l = lights[i];
+        if (cameraRay && l.transport.w < 0.5) continue;
         if (sphereLights && isSphereLight(l)) {
             float radius = l.dirAndRadius.w;
             float3 delta = l.posAndType.xyz - ro;
@@ -255,9 +312,11 @@ public AreaLightHit intersectAreaLights(GpuLight* lights, uint lightCount, float
             float t = proj - sqrt(disc);
             if (t <= 1e-4 || t >= best.t) continue;
             best.hit = true;
+            best.shadows = castsShadow(l);
+            best.index = i;
             best.t = t;
             best.pdfSolidAngle = 1.0 / (kTwoPi * sphereConeExtent(radius, dot(delta, delta)));
-            best.radiance = l.colorAndIntensity.rgb * (l.colorAndIntensity.w / (kPi * radius * radius));
+            best.radiance = l.colorAndIntensity.rgb * (l.colorAndIntensity.w / (kPi * radius * radius)) * lightFalloff(l, ro, indirect);
             continue;
         }
         if (asuint(l.posAndType.w) != kLightAreaRect) continue;
@@ -282,9 +341,11 @@ public AreaLightHit intersectAreaLights(GpuLight* lights, uint lightCount, float
 
         float cosL = abs(denom);
         best.hit = true;
+        best.shadows = castsShadow(l);
+        best.index = i;
         best.t = t;
         best.pdfSolidAngle = (t * t) / max(w * h * cosL, 1e-8);
-        best.radiance = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
+        best.radiance = l.colorAndIntensity.rgb * l.colorAndIntensity.w * lightFalloff(l, ro, indirect);
     }
     return best;
 }

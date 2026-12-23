@@ -2,6 +2,7 @@
 #include "../DisplayPng.h"
 #include "FrameMeter.h"
 #include "StudioScenes.h"
+#include "../RxsScene.h"
 #include <memory>
 
 #include <algorithm>
@@ -32,8 +33,47 @@ using rayxel::render::RenderSettings;
 
 constexpr float focusMeters[] = {0, 1, 1.5f, 2.25f, 2.5f, 2.75f, 3, 3.25f, 3.5f, 3.75f, 4, 4.25f, 5, 10, 100};
 constexpr float fStops[] = {.35f, .7f, 1, 1.4f, 2, 2.8f, 4, 5.6f, 8, 11, 16, 22};
-using rayxel::app::shots;
-constexpr rayxel::u32 shotCount=static_cast<rayxel::u32>(std::size(shots));
+namespace rxs = rayxel::app::rxs;
+std::vector<rayxel::app::Shot> shots(std::begin(rayxel::app::shots), std::end(rayxel::app::shots));
+rayxel::u32 shotCount = 0;
+
+std::filesystem::path intelFile(const rayxel::app::Shot& shot) {
+    auto relative = std::filesystem::path("scenes") / "intel" / (std::string(shot.key) + ".rxs");
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(relative, ec)) return relative;
+    return std::filesystem::path(RAYXEL_MODS_DIR).parent_path() / relative;
+}
+
+// CyNDL weights baked for a scene, used by the "trained" start mode.
+std::string trainedWeights(const rayxel::app::Shot& shot) {
+    using rayxel::app::Set;
+    return shot.id == Set::Sponza || shot.id == Set::Jungle ? "cyndl/scene-" + std::string(shot.key) + ".cyndl" : std::string{};
+}
+
+rayxel::Status loadShot(rayxel::scene::Scene& scene, const rayxel::app::Shot& shot,
+                        rxs::Textures& textures, rxs::Bounds& bounds, bool useLod,
+                        std::unique_ptr<rxs::GeometryStream>& stream) {
+    if (!shot.imported()) {
+        bounds = {{-1.2f,-.2f,-1.2f}, {1.2f,2.2f,1.2f}};
+        return rayxel::app::loadSet(scene, shot.id);
+    }
+    try {
+        auto file = intelFile(shot);
+        if (useLod) stream = std::make_unique<rxs::GeometryStream>(file);
+        bounds = rxs::load(scene, textures, file, stream.get());
+        if (stream) {
+            auto cam = scene.camera();
+            const auto eye = shot.eye * shot.unit();
+            cam.position = {eye.x, eye.y, eye.z};
+            scene.setCamera(cam);
+            rxs::check(stream->update(scene, true));
+        }
+        return rayxel::Status::ok();
+    } catch (const std::exception& e) {
+        return rayxel::Status::error(rayxel::StatusCode::IoError, e.what());
+    }
+}
+
 constexpr rayxel::u32 frontMark=std::size(focusMeters), backMark=frontMark+1;
 
 struct OrbitController {
@@ -137,6 +177,7 @@ struct SandboxState {
     OrbitController orbit{};
     rayxel::render::AovType aov = rayxel::render::AovType::Combined;
     rayxel::render::ToneMapOperator toneMap = rayxel::render::ToneMapOperator::AgX;
+    int stops = 0; // exposure
     RenderMode mode{};
     std::optional<RenderMode> previous;
     // Keep the last working selection until the new pipeline produces its first frame.
@@ -152,14 +193,11 @@ struct SandboxState {
     bool modified = false;
     std::filesystem::path modDir;
     std::vector<std::filesystem::path> mods;
-    HMENU sceneMenu{};
+    HMENU bar{}, presets{};
     UINT selected=0;
     bool focusChosen=false, apertureChosen=false;
-    HMENU resolutionMenu{}, dofMenu{}, focusMenu{}, apertureMenu{}, opticsMenu{}, diagnostics{};
     UINT dof = 0, focus = 3, aperture = 1;
     UINT resolution = 0;
-    HMENU pipelines{}, presets{}, modules{}, denoise{}, image{}, modList{}, ptOptions{}, nrcOptions{}, ndlOptions{};
-    HMENU ndlMenu{}, ndlProfile{}, ndlModel{}, ndlSpp{}, ndlPoints{}, ndlSteps{}, ndlBounce{}, ndlScale{}, ndlRun{};
     UINT ndlRemaining = 0;
     bool requestResetNdl = false, captureNdl = false;
     RenderSettings lastNdlSettings{};
@@ -192,6 +230,18 @@ struct SandboxState {
         return bytes<=limit/4 ? 4u : bytes<=limit/2 ? 2u : 1u;
     }
 
+    // What the window shows of the rendered frame. A change needs no new sample.
+    struct Display {
+        rayxel::render::AovType aov;
+        rayxel::render::ToneMapOperator toneMap;
+        int stops;
+        bool compare;
+        float split;
+        bool operator==(const Display&) const = default;
+        float exposure() const { return std::exp2(static_cast<float>(stops)); }
+    };
+    Display display() const { return {aov, toneMap, stops, compare, split}; }
+
     void moveSplit(int x) {
         const rayxel::Extent2D window{width, height};
         const auto view = rayxel::render::fittedRenderArea(outputSize(window), window);
@@ -201,199 +251,273 @@ struct SandboxState {
 };
 
 enum : UINT { SceneBase=22100, SceneNext=22120, ScenePrev, SceneHome, DofBase=22000, FocusBase=22010, ApertureBase=22040 };
+// Below PipelineBase a command is the key that does the same thing. Every identifier appears once in the
+// whole menu bar, so that items are found from the bar without knowing their submenu.
 enum : UINT { PipelineBase = 1000, PresetBase = 1100, ResolutionBase = 1150, SaveMod = 1200, ReloadMods, ModBase = 1300,
               PtMis = 2400, PtCandidatesBase = 2410, NrcBounceBase = 2420, NdlScaleBase = 2500,
               NdlDefault = 2510, NdlStats, NdlFreeze, NdlReset, NdlAdvance, NdlCapture, NdlGrid,
-              NdlGtao, NdlSsgi,
-              NdlModelBase = 2520, NdlStepsBase = 2530, NdlProfileBase = 2540, NdlSppBase = 2600,
-              NdlBounceBase = 2700, NdlRunBase = 3000, NdlPointsBase = 5000 };
+              NdlGtao, NdlSsgi, NdlTemporal,
+              NdlModelBase = 2520, NdlStepsBase = 2530, NdlProfileBase = 2540, NdlStartBase = 2550,
+              NdlCorrectionBase = 2560, NdlSppBase = 2600,
+              BounceBase = 2700, ToneBase = 2800, ExposureBase = 2810, ModulesHint = 2900, SplitHint, Shortcuts, GpuName,
+              NdlRunBase = 3000, NdlPointsBase = 5000 };
+constexpr int kMaxStops = 3; // exposure offset, in stops
+
+std::wstring widen(std::string_view utf8) {
+    std::wstring text(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), text.data(), static_cast<int>(text.size()));
+    return text;
+}
+
+void warn(HWND hwnd, std::string_view text, const wchar_t* title = L"RayXel") {
+    MessageBoxW(hwnd, widen(text).c_str(), title, MB_OK | MB_ICONWARNING);
+}
+
+void addItem(HMENU menu, UINT id, const std::wstring& text) { AppendMenuW(menu, MF_STRING, id, text.c_str()); }
+void addNote(HMENU menu, UINT id, const std::wstring& text) { AppendMenuW(menu, MF_STRING | MF_GRAYED, id, text.c_str()); }
+void addSeparator(HMENU menu) { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); }
+HMENU addPopup(HMENU menu, const wchar_t* text) {
+    auto popup = CreatePopupMenu();
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(popup), text);
+    return popup;
+}
 
 void refreshMods(SandboxState& s) {
-    auto menu = s.modList;
-    while (GetMenuItemCount(menu) > 0) DeleteMenu(menu, 0, MF_BYPOSITION);
-    AppendMenuA(menu, MF_STRING, SaveMod, "Enregistrer la configuration");
-    AppendMenuA(menu, MF_STRING, ReloadMods, "Actualiser la liste");
+    auto menu = s.presets;
+    while (GetMenuItemCount(menu) > static_cast<int>(RenderMode::presets.size())) DeleteMenu(menu, RenderMode::presets.size(), MF_BYPOSITION);
     s.mods.clear();
     std::error_code ec;
     for (std::filesystem::directory_iterator it(s.modDir, ec), end; !ec && it != end; it.increment(ec)) {
         if (it->is_regular_file(ec) && it->path().extension() == ".rxmod" && s.mods.size() < 1024)
             s.mods.push_back(it->path());
     }
-    std::sort(s.mods.begin(), s.mods.end());
-    if (!s.mods.empty()) AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
-    for (size_t i = 0; i < s.mods.size(); ++i)
-        AppendMenuW(menu, MF_STRING, ModBase + i, s.mods[i].stem().c_str());
+    std::sort(s.mods.begin(), s.mods.end(), [](const auto& a, const auto& b) { return a.stem() < b.stem(); });
+    addSeparator(menu);
+    addNote(menu, 0, L"Configurations du dossier mods");
+    for (size_t i = 0; i < s.mods.size(); ++i) addItem(menu, static_cast<UINT>(ModBase + i), s.mods[i].stem().wstring());
+    addSeparator(menu);
+    addItem(menu, SaveMod, L"Enregistrer les r\u00e9glages actuels");
+    addItem(menu, ReloadMods, L"Actualiser la liste");
 }
 
 HMENU makeMenu(SandboxState& s) {
-    auto bar = CreateMenu();
-    auto popup = [&](const char* title) {
-        auto m = CreatePopupMenu();
-        AppendMenuA(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(m), title);
-        return m;
+    auto bar = s.bar = CreateMenu();
+    auto decimal = [](const wchar_t* format, float value) {
+        wchar_t text[32];
+        std::swprintf(text, std::size(text), format, value);
+        std::replace(text, text + std::wcslen(text), L'.', L',');
+        return std::wstring(text);
     };
-    s.sceneMenu=CreatePopupMenu();
-    AppendMenuW(bar,MF_POPUP,reinterpret_cast<UINT_PTR>(s.sceneMenu),L"Sc\u00e8nes");
-    for (UINT i=0;i<shotCount;++i) {
-        if (i==2) AppendMenuW(s.sceneMenu,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(s.sceneMenu,MF_STRING,SceneBase+i,shots[i].label);
+
+    auto scenes = addPopup(bar, L"Sc\u00e8ne");
+    auto family = [](const rayxel::app::Shot& shot) {
+        return shot.imported() ? 3 : shot.id == rayxel::app::Set::Materials ? 2 : shot.lensMm > 0 ? 1 : 0;
+    };
+    for (UINT i = 0; i < shotCount; ++i) {
+        if (i && family(shots[i]) != family(shots[i-1])) addSeparator(scenes);
+        addItem(scenes, SceneBase+i, shots[i].label);
     }
-    AppendMenuW(s.sceneMenu,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(s.sceneMenu,MF_STRING,ScenePrev,L"Sc\u00e8ne pr\u00e9c\u00e9dente\tPage haut");
-    AppendMenuW(s.sceneMenu,MF_STRING,SceneNext,L"Sc\u00e8ne suivante\tPage bas");
-    AppendMenuW(s.sceneMenu,MF_STRING,SceneHome,L"Revenir au cadrage initial\tD\u00e9but");
-    s.pipelines = popup("Pipeline");
-    AppendMenuA(s.pipelines, MF_STRING, PipelineBase, "Wavefront PT");
-    AppendMenuA(s.pipelines, MF_STRING, PipelineBase+1, "ReSTIR DI / GI\tP");
-    AppendMenuA(s.pipelines, MF_STRING, PipelineBase+2, "ReSTIR PT\tO");
-    AppendMenuA(s.pipelines, MF_STRING, PipelineBase+3, "CyNDL Live");
-    s.presets = popup("Presets");
-    const wchar_t* names[] = {L"Temps r\u00e9el  /  DI + GI", L"Temps r\u00e9el  /  PT", L"Progressif",
-                           L"Neural  /  CyNKP natif", L"\u00c9quilibr\u00e9  /  128 spp", L"Qualit\u00e9  /  512 spp\tH",
-                           L"CyNDL Live  /  \u00c9clairage neuronal"};
+    addSeparator(scenes);
+    addItem(scenes, ScenePrev, L"Sc\u00e8ne pr\u00e9c\u00e9dente\tPage haut");
+    addItem(scenes, SceneNext, L"Sc\u00e8ne suivante\tPage bas");
+    addItem(scenes, SceneHome, L"Revenir au cadrage initial\tD\u00e9but");
+
+    s.presets = addPopup(bar, L"Pr\u00e9r\u00e9glages");
+    const wchar_t* names[] = {L"Temps r\u00e9el  /  ReSTIR DI + GI", L"Temps r\u00e9el  /  ReSTIR PT", L"Progressif  /  r\u00e9f\u00e9rence sans filtre",
+                              L"Neuronal  /  CyNKP natif", L"\u00c9quilibr\u00e9  /  image finale \u00e0 128 spp",
+                              L"Qualit\u00e9  /  image finale \u00e0 512 spp\tH", L"CyNDL Live  /  \u00e9clairage neuronal"};
     static_assert(std::size(names) == RenderMode::presets.size());
-    for (size_t i = 0; i < RenderMode::presets.size(); ++i)
-        AppendMenuW(s.presets, MF_STRING, PresetBase+i, names[i]);
-    s.modules = popup("Modules");
-    auto item = [&](UINT key, const char* label) { AppendMenuA(s.modules, MF_STRING, key, label); };
-    item('N', "CyNRC  /  Radiance\tN"); item('G', "CyNPG  /  Guidage\tG");
-    item('V', "CyNVC  /  Visibilite\tV"); item('C', "CyNCC  /  Caustiques\tC");
-    item('B', "CyBSSRDF  /  Diffusion\tB"); item('J', "Diffusion par marche aleatoire\tJ");
-    AppendMenuA(s.modules, MF_SEPARATOR, 0, nullptr);
-    item('E', "Cy3DGNE  /  Details\tE"); item('L', "Cy3DGNE  /  Modele neuronal\tL");
-    item('Z', "Stabiliser la vue fixe\tZ");
-    item('I', "CyNFI  /  Interpolation\tI");
-    AppendMenuA(s.modules, MF_SEPARATOR, 0, nullptr);
-    item('F', "Figer les poids\tF"); item('X', "Reinitialiser les poids\tX");
-    AppendMenuA(s.modules, MF_SEPARATOR, 0, nullptr);
-    s.ndlOptions = CreatePopupMenu();
-    AppendMenuW(s.modules, MF_POPUP, reinterpret_cast<UINT_PTR>(s.ndlOptions), L"CyNDL  /  R\u00e9solution");
-    AppendMenuA(s.ndlOptions, MF_STRING, NdlScaleBase+1, "Native");
-    AppendMenuA(s.ndlOptions, MF_STRING, NdlScaleBase+2, "1/2");
-    AppendMenuA(s.ndlOptions, MF_STRING, NdlScaleBase+4, "1/4");
-    s.ptOptions = CreatePopupMenu();
-    AppendMenuW(s.modules, MF_POPUP, reinterpret_cast<UINT_PTR>(s.ptOptions), L"R\u00e9glages ReSTIR PT");
-    AppendMenuW(s.ptOptions, MF_STRING, PtMis, L"\u00c9chantillonnage multiple (MIS)");
-    AppendMenuA(s.ptOptions, MF_SEPARATOR, 0, nullptr);
-    for (UINT i = 1; i <= 4; ++i) {
-        const auto text = std::to_wstring(i) + (i == 1 ? L" chemin candidat" : L" chemins candidats");
-        AppendMenuW(s.ptOptions, MF_STRING, PtCandidatesBase + i, text.c_str());
-    }
-    s.nrcOptions = CreatePopupMenu();
-    AppendMenuW(s.modules, MF_POPUP, reinterpret_cast<UINT_PTR>(s.nrcOptions), L"CyNRC  /  Premier rebond du cache");
-    s.ndlMenu = popup("CyNDL");
-    auto ndlSubmenu = [&](const wchar_t* name) {
-        auto m = CreatePopupMenu();
-        AppendMenuW(s.ndlMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(m), name);
-        return m;
-    };
-    auto numericMenu = [&](const wchar_t* name, UINT base, std::initializer_list<UINT> values, const wchar_t* unit) {
-        auto m = ndlSubmenu(name);
-        for (auto v : values)
-            AppendMenuW(m, MF_STRING, base+v, (std::to_wstring(v) + unit).c_str());
-        return m;
-    };
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlDefault, L"Charger les r\u00e9glages par d\u00e9faut");
-    AppendMenuW(s.ndlMenu, MF_STRING | MF_GRAYED, NdlStats, L"CyNDL Live");
-    AppendMenuW(s.ndlMenu, MF_SEPARATOR, 0, nullptr);
-    s.ndlSpp = numericMenu(L"Samples par point", NdlSppBase, {1, 2, 4, 8, 16, 32}, L" spp");
-    s.ndlPoints = ndlSubmenu(L"Points d'apprentissage par image");
-    AppendMenuW(s.ndlPoints, MF_STRING, NdlPointsBase, L"Auto  /  1,5 % des pixels");
-    for (UINT v = 256; v <= rayxel::neural::NdlSettings::maxPoints; v *= 2)
-        AppendMenuW(s.ndlPoints, MF_STRING, NdlPointsBase+v, (std::to_wstring(v) + L" points").c_str());
-    s.ndlBounce = numericMenu(L"Rebonds maximum", NdlBounceBase, {1, 2, 4, 6, 8, 12, 16, 24, 32}, L"");
-    s.ndlSteps = numericMenu(L"Mises \u00e0 jour par image", NdlStepsBase, {1, 2}, L"");
-    s.ndlModel = ndlSubmenu(L"R\u00e9seau  /  red\u00e9marre l'apprentissage");
-    AppendMenuA(s.ndlModel, MF_STRING, NdlModelBase, "Lite");
-    AppendMenuA(s.ndlModel, MF_STRING, NdlModelBase+1, "Balanced");
-    AppendMenuA(s.ndlModel, MF_STRING, NdlModelBase+2, "Ultra");
-    s.ndlProfile = ndlSubmenu(L"Profil  /  red\u00e9marre l'apprentissage");
-    AppendMenuW(s.ndlProfile, MF_STRING, NdlProfileBase, L"Classique (6)");
-    AppendMenuW(s.ndlProfile, MF_STRING, NdlProfileBase+1, L"Qualit\u00e9 (9)");
-    AppendMenuW(s.ndlProfile, MF_STRING, NdlProfileBase+2, L"Deux r\u00e9seaux (3 + 6)");
-    AppendMenuW(s.ndlProfile, MF_STRING, NdlProfileBase+3, L"Jeu : GI par sondes (6 + 6)");
-    s.ndlScale = ndlSubmenu(L"R\u00e9solution d'inf\u00e9rence");
-    AppendMenuA(s.ndlScale, MF_STRING, NdlScaleBase+1, "Native");
-    AppendMenuA(s.ndlScale, MF_STRING, NdlScaleBase+2, "1/2");
-    AppendMenuA(s.ndlScale, MF_STRING, NdlScaleBase+4, "1/4");
-    AppendMenuW(s.ndlMenu, MF_SEPARATOR, 0, nullptr);
-    s.ndlRun = numericMenu(L"Repartir de z\u00e9ro puis figer", NdlRunBase, {8, 32, 64, 128, 256, 512, 1024}, L" images");
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlAdvance, L"Apprendre une image de plus puis figer");
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlFreeze, L"Figer les poids\tF");
-    AppendMenuW(s.ndlMenu, MF_STRING, 'Z', L"Stabilit\u00e9 temporelle\tZ");
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlGrid, L"Jeu : appliquer la grille GI");
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlGtao, L"GTAO  /  Ombres de contact\tF1");
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlSsgi, L"SSGI  /  Rebonds diffus\tF2");
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlReset, L"R\u00e9initialiser et apprendre en continu\tX");
-    AppendMenuW(s.ndlMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(s.ndlMenu, MF_STRING, NdlCapture, L"Enregistrer cet essai en PNG");
-    s.denoise = CreatePopupMenu();
-    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(s.denoise), L"D\u00e9bruitage");
-    AppendMenuW(s.denoise, MF_STRING, VK_TAB, L"Brut \u00e0 gauche, trait\u00e9 \u00e0 droite\tTab");
-    AppendMenuW(s.denoise, MF_STRING | MF_GRAYED, 0, L"D\u00e9placer la s\u00e9paration avec le bouton droit");
-    AppendMenuW(s.denoise, MF_STRING, VK_F7, L"Image brute\tF7");
-    AppendMenuW(s.denoise, MF_STRING, '1', L"Image trait\u00e9e\t1");
-    AppendMenuW(s.denoise, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(s.denoise, MF_STRING, 'Z', L"CyNDL  /  Stabilit\u00e9 temporelle\tZ");
-    AppendMenuW(s.denoise, MF_STRING, 'K', L"CyNKP  /  D\u00e9bruitage temporel\tK");
-    AppendMenuW(s.denoise, MF_STRING, 'M', L"CyNKP  /  Mode rapide\tM");
-    AppendMenuW(s.denoise, MF_STRING, 'U', L"CyNKP  /  Super-r\u00e9solution 2\u00d7\tU");
-    AppendMenuW(s.denoise, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(s.denoise, MF_STRING, 'Y', L"OIDN  /  Fin ou vue fixe native\tY");
-    AppendMenuW(s.denoise, MF_STRING, VK_F8, L"OIDN  /  Mode rapide\tF8");
-    s.modList = popup("Mods");
+    for (UINT i = 0; i < std::size(names); ++i) addItem(s.presets, PresetBase+i, names[i]);
     refreshMods(s);
-    auto image = s.image = popup("Image");
-    s.dofMenu = CreatePopupMenu();
-    s.focusMenu = CreatePopupMenu();
-    s.apertureMenu = CreatePopupMenu();
-    AppendMenuW(image, MF_POPUP, reinterpret_cast<UINT_PTR>(s.dofMenu), L"Profondeur de champ");
-    AppendMenuW(s.dofMenu, MF_STRING, DofBase, L"D\u00e9sactiv\u00e9e");
-    AppendMenuW(s.dofMenu, MF_STRING, DofBase+1, L"Physical DOF");
-    AppendMenuW(s.dofMenu, MF_STRING, DofBase+2, L"Realtime DOF");
-    AppendMenuW(s.dofMenu, MF_STRING, DofBase+3, L"CyNDOF RT / Neural Realtime");
-    AppendMenuW(s.dofMenu, MF_STRING, DofBase+4, L"CyNDOF PT / Wavefront natif");
-    AppendMenuW(s.dofMenu, MF_STRING, 22060, L"Temporel CyNDOF");
-    auto opticsMenu=s.opticsMenu=CreatePopupMenu();
-    AppendMenuW(s.dofMenu,MF_POPUP,reinterpret_cast<UINT_PTR>(opticsMenu),L"Optique CyNDOF");
-    constexpr const wchar_t* controls[]={L"Rayon 4 px",L"Rayon 7 px",L"Rayon 12 px",L"Cercle",L"Hexagone",L"Rotation 0",L"Rotation 30 deg",L"1 spp",L"2 spp",L"4 spp"};
-    for(UINT i=0;i<10;i++)AppendMenuW(opticsMenu,MF_STRING,22070+i,controls[i]);
-    auto diagnostics=s.diagnostics=CreatePopupMenu();
-    AppendMenuW(s.dofMenu, MF_POPUP,reinterpret_cast<UINT_PTR>(diagnostics),L"Diagnostic CyNDOF");
-    constexpr const wchar_t* labels[]={L"Image",L"A/B",L"CoC",L"Couverture",L"Historique",L"Confiance",L"Diff x8",L"Samples"};
-    for(UINT i=0;i<8;i++)AppendMenuW(diagnostics,MF_STRING,22061+i,labels[i]);
-    AppendMenuW(s.dofMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(s.dofMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(s.focusMenu), L"Mise au point");
-    AppendMenuW(s.dofMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(s.apertureMenu), L"Ouverture");
-    AppendMenuW(s.focusMenu, MF_STRING, FocusBase, L"Cible de la cam\u00e9ra");
-    char label[32];
-    AppendMenuW(s.focusMenu, MF_STRING, FocusBase+frontMark, L"Premier plan");
-    AppendMenuW(s.focusMenu, MF_STRING, FocusBase+backMark, L"Arri\u00e8re-plan");
-    AppendMenuW(s.focusMenu, MF_SEPARATOR, 0, nullptr);
-    for (UINT i=1; i<std::size(focusMeters); ++i) {
-        std::snprintf(label,sizeof(label),"%.3g m",focusMeters[i]);
-        AppendMenuA(s.focusMenu, MF_STRING, FocusBase+i, label);
-    }
-    for (UINT i=0; i<std::size(fStops); ++i) {
-        std::snprintf(label,sizeof(label),"f/%.3g",fStops[i]);
-        AppendMenuA(s.apertureMenu, MF_STRING, ApertureBase+i, label);
-    }
-    s.resolutionMenu = CreatePopupMenu();
+
+    auto render = addPopup(bar, L"Rendu");
+    addItem(render, PipelineBase, L"Path tracing progressif (Wavefront)");
+    addItem(render, PipelineBase+1, L"ReSTIR DI / GI  /  temps r\u00e9el, 1 rebond indirect\tP");
+    addItem(render, PipelineBase+2, L"ReSTIR PT  /  temps r\u00e9el, chemins complets\tO");
+    addItem(render, PipelineBase+3, L"CyNDL  /  \u00e9clairage neuronal");
+    addSeparator(render);
+    auto bounces = addPopup(render, L"Rebonds maximum");
+    for (UINT v : {1, 2, 4, 6, 8, 12, 16, 24, 32}) addItem(bounces, BounceBase+v, std::to_wstring(v));
+    auto candidates = addPopup(render, L"R\u00e9glages ReSTIR PT");
+    addItem(candidates, PtMis, L"\u00c9chantillonnage multiple (MIS)");
+    addSeparator(candidates);
+    for (UINT i = 1; i <= 4; ++i)
+        addItem(candidates, PtCandidatesBase + i, std::to_wstring(i) + (i == 1 ? L" chemin candidat" : L" chemins candidats"));
+    auto sizes = addPopup(render, L"R\u00e9solution de rendu");
     for (UINT i = 0; i < std::size(resolutions); ++i) {
-        if (i == 1 || i == 5) AppendMenuW(s.resolutionMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(s.resolutionMenu, MF_STRING, ResolutionBase+i, resolutions[i].label);
+        if (i == 1 || i == 5) addSeparator(sizes);
+        addItem(sizes, ResolutionBase+i, resolutions[i].label);
     }
-    AppendMenuW(image, MF_POPUP, reinterpret_cast<UINT_PTR>(s.resolutionMenu), L"R\u00e9solution de rendu");
-    AppendMenuW(image, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(image, MF_STRING, VK_SPACE, L"Pause\tEspace");
-    AppendMenuW(image, MF_STRING, VK_F9, L"Limiter \u00e0 30 images/s\tF9");
-    AppendMenuW(image, MF_STRING, VK_F11, L"Afficher le temps de rendu (ms) et les FPS\tF11");
-    AppendMenuW(image, MF_SEPARATOR, 0, nullptr);
-    AppendMenuA(image, MF_STRING, 'R', "Recommencer\tR");
-    AppendMenuA(image, MF_STRING, 'T', "Changer de tone mapping\tT");
-    AppendMenuA(image, MF_STRING, 'S', "Enregistrer PPM, HDR et EXR\tS");
-    AppendMenuW(bar, MF_STRING, VK_F12, L"Aide (F12)");
+    addSeparator(render);
+    addItem(render, 'R', L"Recommencer l'image\tR");
+    addItem(render, VK_SPACE, L"Pause\tEspace");
+    addItem(render, VK_F9, L"Limiter \u00e0 30 images/s\tF9");
+
+    auto modules = addPopup(bar, L"Modules neuronaux");
+    addNote(modules, ModulesHint, L"");
+    addSeparator(modules);
+    addItem(modules, 'N', L"CyNRC  /  cache de radiance\tN");
+    auto cache = addPopup(modules, L"CyNRC  /  premier rebond lu dans le cache");
+    for (UINT i = 1; i <= 6; ++i) addItem(cache, NrcBounceBase+i, L"Rebond " + std::to_wstring(i));
+    addItem(modules, 'G', L"CyNPG  /  guidage des chemins\tG");
+    addItem(modules, 'V', L"CyNVC  /  choix des lumi\u00e8res par visibilit\u00e9\tV");
+    addItem(modules, 'C', L"CyNCC  /  caustiques\tC");
+    addSeparator(modules);
+    addItem(modules, 'B', L"CyBSSRDF  /  diffusion sous la surface\tB");
+    addItem(modules, 'J', L"Diffusion par marche al\u00e9atoire (r\u00e9f\u00e9rence)\tJ");
+    addSeparator(modules);
+    addItem(modules, 'E', L"Cy3DGNE  /  rehaut des d\u00e9tails\tE");
+    addItem(modules, 'L', L"Cy3DGNE  /  utiliser le r\u00e9seau (exp\u00e9rimental)\tL");
+    addItem(modules, 'I', L"CyNFI  /  images interm\u00e9diaires\tI");
+    addSeparator(modules);
+    addItem(modules, 'F', L"Figer l'apprentissage\tF");
+    addItem(modules, 'X', L"R\u00e9initialiser les r\u00e9seaux\tX");
+
+    auto ndl = addPopup(bar, L"CyNDL");
+    auto numbers = [&](const wchar_t* name, UINT base, std::initializer_list<UINT> values, const wchar_t* unit) {
+        auto m = addPopup(ndl, name);
+        for (auto v : values) addItem(m, base+v, std::to_wstring(v) + unit);
+    };
+    auto choices = [&](const wchar_t* name, UINT base, std::initializer_list<std::pair<UINT, const wchar_t*>> values) {
+        auto m = addPopup(ndl, name);
+        for (auto [v, text] : values) addItem(m, base+v, text);
+    };
+    addItem(ndl, NdlDefault, L"Passer \u00e0 CyNDL avec les r\u00e9glages par d\u00e9faut");
+    addNote(ndl, NdlStats, L"CyNDL Live");
+    addSeparator(ndl);
+    choices(L"Profil  /  red\u00e9marre l'apprentissage", NdlProfileBase,
+        {{0, L"Classique (6 couches)"}, {1, L"Qualit\u00e9 (9 couches)"}, {2, L"Deux r\u00e9seaux (3 + 6 couches)"},
+         {3, L"Jeu : GI par sondes (6 + 6 couches)"}});
+    choices(L"R\u00e9seau  /  red\u00e9marre l'apprentissage", NdlModelBase, {{0, L"L\u00e9ger"}, {1, L"\u00c9quilibr\u00e9"}, {2, L"Ultra"}});
+    choices(L"D\u00e9part du profil Jeu", NdlStartBase,
+        {{0, L"\u00c0 froid : rien d'appris"}, {1, L"D\u00e9codeur appris sur d'autres sc\u00e8nes"},
+         {2, L"Poids de la sc\u00e8ne s'ils existent (Sponza, Jungle), sinon d\u00e9codeur"}});
+    addSeparator(ndl);
+    choices(L"R\u00e9solution d'inf\u00e9rence", NdlScaleBase, {{1, L"Native"}, {2, L"1/2"}, {4, L"1/4"}});
+    choices(L"Correction du profil Jeu par des chemins trac\u00e9s", NdlCorrectionBase,
+        {{0, L"Aucune"}, {1, L"Aux points d'apprentissage"}, {16, L"1 pixel sur 16"}, {4, L"1 pixel sur 4"}});
+    auto points = addPopup(ndl, L"Points d'apprentissage par image");
+    addItem(points, NdlPointsBase, L"Auto  /  1,5 % des pixels");
+    for (UINT v = 256; v <= rayxel::neural::NdlSettings::maxPoints; v *= 2)
+        addItem(points, NdlPointsBase+v, std::to_wstring(v) + L" points");
+    numbers(L"\u00c9chantillons par point", NdlSppBase, {1, 2, 4, 8, 16, 32}, L" spp");
+    numbers(L"Mises \u00e0 jour par image", NdlStepsBase, {1, 2}, L"");
+    addSeparator(ndl);
+    addItem(ndl, NdlTemporal, L"Stabilit\u00e9 temporelle\tZ");
+    addItem(ndl, NdlGrid, L"Profil Jeu : grille de sondes GI");
+    addItem(ndl, NdlGtao, L"Profil Jeu : ombres de contact GTAO\tF1");
+    addItem(ndl, NdlSsgi, L"Profil Jeu : rebonds diffus SSGI\tF2");
+    addSeparator(ndl);
+    addItem(ndl, NdlFreeze, L"Figer les poids\tF");
+    addItem(ndl, NdlAdvance, L"Apprendre une image de plus puis figer");
+    numbers(L"Repartir de z\u00e9ro puis figer apr\u00e8s", NdlRunBase, {8, 32, 64, 128, 256, 512, 1024}, L" images");
+    addItem(ndl, NdlReset, L"Repartir de z\u00e9ro et apprendre en continu\tX");
+    addSeparator(ndl);
+    addItem(ndl, NdlCapture, L"Enregistrer cet essai en PNG");
+
+    auto denoise = addPopup(bar, L"D\u00e9bruitage");
+    addItem(denoise, 'K', L"CyNKP  /  d\u00e9bruitage temporel\tK");
+    addItem(denoise, 'M', L"CyNKP  /  mode rapide\tM");
+    addItem(denoise, 'U', L"CyNKP  /  super-r\u00e9solution 2\u00d7\tU");
+    addItem(denoise, 'Z', L"Stabiliser la vue fixe\tZ");
+    addSeparator(denoise);
+    addItem(denoise, 'Y', L"OIDN  /  image finale ou vue fixe\tY");
+    addItem(denoise, VK_F8, L"OIDN  /  mode rapide\tF8");
+
+    auto image = addPopup(bar, L"Image");
+    auto dof = addPopup(image, L"Profondeur de champ");
+    const wchar_t* lenses[] = {L"D\u00e9sactiv\u00e9e", L"Physique  /  trac\u00e9e, r\u00e9f\u00e9rence", L"Temps r\u00e9el  /  post-traitement",
+                               L"CyNDOF temps r\u00e9el  /  neuronal", L"CyNDOF path tracing  /  neuronal, Wavefront natif"};
+    for (UINT i = 0; i < std::size(lenses); ++i) addItem(dof, DofBase+i, lenses[i]);
+    addSeparator(dof);
+    auto focus = addPopup(dof, L"Mise au point");
+    addItem(focus, FocusBase, L"Cible de la cam\u00e9ra");
+    addItem(focus, FocusBase+frontMark, L"Premier plan");
+    addItem(focus, FocusBase+backMark, L"Arri\u00e8re-plan");
+    addSeparator(focus);
+    for (UINT i = 1; i < std::size(focusMeters); ++i) addItem(focus, FocusBase+i, decimal(L"%.3g m", focusMeters[i]));
+    auto aperture = addPopup(dof, L"Ouverture");
+    for (UINT i = 0; i < std::size(fStops); ++i) addItem(aperture, ApertureBase+i, decimal(L"f/%.3g", fStops[i]));
+    addSeparator(dof);
+    addItem(dof, 22060, L"CyNDOF  /  stabilit\u00e9 temporelle");
+    auto optics = addPopup(dof, L"CyNDOF  /  optique");
+    constexpr const wchar_t* controls[] = {L"Flou limit\u00e9 \u00e0 4 px", L"Flou limit\u00e9 \u00e0 7 px", L"Flou limit\u00e9 \u00e0 12 px",
+        L"Diaphragme rond", L"Diaphragme hexagonal", L"Diaphragme droit", L"Diaphragme tourn\u00e9 de 30\u00b0", L"1 spp", L"2 spp", L"4 spp"};
+    for (UINT i = 0; i < std::size(controls); ++i) {
+        if (i == 3 || i == 5 || i == 7) addSeparator(optics);
+        addItem(optics, 22070+i, controls[i]);
+    }
+    auto diagnostics = addPopup(dof, L"CyNDOF  /  diagnostic");
+    constexpr const wchar_t* labels[] = {L"Image", L"Avant / apr\u00e8s", L"Cercle de confusion", L"Couverture", L"Historique",
+                                         L"Confiance", L"Diff\u00e9rence \u00d78", L"\u00c9chantillons"};
+    for (UINT i = 0; i < std::size(labels); ++i) addItem(diagnostics, 22061+i, labels[i]);
+    auto tone = addPopup(image, L"Rendu des tons\tT");
+    for (UINT i = 0; const wchar_t* name : {L"AgX", L"ACES", L"Lin\u00e9aire", L"Filmique"}) addItem(tone, ToneBase + i++, name);
+    auto exposure = addPopup(image, L"Exposition");
+    for (int i = kMaxStops; i >= -kMaxStops; --i)
+        addItem(exposure, static_cast<UINT>(ExposureBase + kMaxStops + i), (i > 0 ? L"+" : L"") + std::to_wstring(i) + L" IL");
+    addSeparator(image);
+    addItem(image, 'S', L"Enregistrer en PPM, HDR et EXR\tS");
+
+    auto view = addPopup(bar, L"Affichage");
+    addItem(view, '1', L"Image trait\u00e9e\t1");
+    addItem(view, VK_F7, L"Image brute\tF7");
+    addItem(view, VK_TAB, L"Brut \u00e0 gauche, trait\u00e9 \u00e0 droite\tTab");
+    addNote(view, SplitHint, L"D\u00e9placer la s\u00e9paration avec le bouton droit");
+    addSeparator(view);
+    auto light = addPopup(view, L"Passes de lumi\u00e8re");
+    addItem(light, '8', L"Diffus\t8");
+    addItem(light, VK_F1, L"Diffus direct\tF1");
+    addItem(light, VK_F2, L"Diffus indirect\tF2");
+    addSeparator(light);
+    addItem(light, '9', L"Sp\u00e9culaire\t9");
+    addItem(light, VK_F3, L"Sp\u00e9culaire direct\tF3");
+    addItem(light, VK_F4, L"Sp\u00e9culaire indirect\tF4");
+    addSeparator(light);
+    addItem(light, '5', L"\u00c9mission\t5");
+    addItem(light, '7', L"Variance\t7");
+    auto surface = addPopup(view, L"Passes de surface");
+    addItem(surface, '2', L"Couleur de base\t2");
+    addItem(surface, VK_F5, L"Alb\u00e9do diffus\tF5");
+    addItem(surface, VK_F6, L"Alb\u00e9do sp\u00e9culaire\tF6");
+    addSeparator(surface);
+    addItem(surface, '3', L"Normales\t3");
+    addItem(surface, '4', L"Profondeur\t4");
+    addItem(surface, '6', L"Mouvement\t6");
+    addItem(surface, '0', L"Objets (Cryptomatte)\t0");
+    addSeparator(view);
+    addItem(view, VK_F11, L"Temps de rendu et images/s dans le titre\tF11");
+
+    auto help = addPopup(bar, L"Aide");
+    addItem(help, VK_F12, L"Ouvrir le manuel\tF12");
+    addItem(help, Shortcuts, L"Raccourcis clavier et souris");
+    addSeparator(help);
+    addNote(help, GpuName, L"");
     return bar;
+}
+
+void showShortcuts(HWND hwnd) {
+    MessageBoxW(hwnd,
+        L"Cam\u00e9ra\n"
+        L"  Bouton gauche : tourner    Molette, W, Q : distance\n"
+        L"  A, D : tourner    Fl\u00e8ches : d\u00e9placer (Maj : plus vite)\n"
+        L"  D\u00e9but : cadrage initial    Page haut, Page bas : changer de sc\u00e8ne\n\n"
+        L"Rendu\n"
+        L"  P : ReSTIR DI/GI    O : ReSTIR PT    H : image finale \u00e0 512 spp\n"
+        L"  R : recommencer    Espace : pause    F9 : limiter \u00e0 30 images/s\n\n"
+        L"Modules\n"
+        L"  N : CyNRC    G : CyNPG    V : CyNVC    C : CyNCC\n"
+        L"  B : CyBSSRDF    J : marche al\u00e9atoire    E, L : Cy3DGNE    I : CyNFI\n"
+        L"  F : figer    X : r\u00e9initialiser les r\u00e9seaux\n\n"
+        L"D\u00e9bruitage\n"
+        L"  K : CyNKP    M : rapide    U : super-r\u00e9solution 2\u00d7    Z : stabilit\u00e9\n"
+        L"  Y : OIDN    F8 : OIDN rapide\n\n"
+        L"Affichage\n"
+        L"  1 : image trait\u00e9e    F7 : image brute    Tab ou bouton droit : comparer\n"
+        L"  0, 2 \u00e0 9, F1 \u00e0 F6 : passes    F11 : temps de rendu\n"
+        L"  Avec CyNDL Jeu, F1 et F2 commandent GTAO et SSGI\n"
+        L"  T : rendu des tons    S : enregistrer    F12 : manuel    \u00c9chap : quitter",
+        L"Raccourcis de RayXel", MB_OK);
 }
 
 void openManual(HWND hwnd) {
@@ -433,135 +557,182 @@ bool allowed(const SandboxState& s, UINT key) {
     return wf || s.mode.pipeline() == Pipeline::RestirPt || key == 'K' || key == 'U' || key == 'E' || key == 'I';
 }
 
-void checkMenu(const SandboxState& s) {
-    CheckMenuRadioItem(s.sceneMenu, SceneBase, SceneBase+shotCount-1, SceneBase+s.selected, MF_BYCOMMAND);
-    CheckMenuItem(s.dofMenu,22060,s.mode.settings.dofTemporal?MF_CHECKED:MF_UNCHECKED);
-    CheckMenuRadioItem(s.diagnostics,22061,22068,22061+s.mode.settings.dofDebug,MF_BYCOMMAND);
-    const auto& lens=s.mode.settings;
-    const auto maxSpp=SandboxState::maxLensSpp(s.outputSize({s.width,s.height}));
-    const UINT cap=lens.dofCap==4 ? 22070 : lens.dofCap==7 ? 22071 : lens.dofCap==12 ? 22072 : 0;
-    for (UINT id=22070; id<=22079; ++id) {
-        const bool active=id<=22072 ? id==cap :
-            id<=22074 ? lens.dofBlades==(id==22073 ? 0u : 6u) :
-            id<=22076 ? lens.dofRotation==(id==22075 ? 0.f : .52359878f) :
-                        std::min(s.mode.dofSpp,maxSpp)==(1u<<(id-22077));
-        const bool enabled=id>=22077 ? s.dof==4 && (1u<<(id-22077))<=maxSpp : id>=22073 ? s.dof==3 : s.dof>=3;
-        CheckMenuItem(s.opticsMenu,id,MF_BYCOMMAND|(active?MF_CHECKED:MF_UNCHECKED));
-        EnableMenuItem(s.opticsMenu,id,MF_BYCOMMAND|(enabled?MF_ENABLED:MF_GRAYED));
-    }
-    CheckMenuRadioItem(s.dofMenu, DofBase, DofBase+4, DofBase+s.dof, MF_BYCOMMAND);
-    CheckMenuRadioItem(s.focusMenu, FocusBase, FocusBase+backMark, FocusBase+s.focus, MF_BYCOMMAND);
-    CheckMenuRadioItem(s.apertureMenu, ApertureBase, ApertureBase+std::size(fStops)-1, ApertureBase+s.aperture, MF_BYCOMMAND);
-    CheckMenuRadioItem(s.resolutionMenu, ResolutionBase, ResolutionBase + std::size(resolutions) - 1,
-                       ResolutionBase + s.resolution, MF_BYCOMMAND);
-    CheckMenuRadioItem(s.pipelines, PipelineBase, PipelineBase+3,
-                       PipelineBase + static_cast<UINT>(s.mode.pipeline()), MF_BYCOMMAND);
-    for (UINT i = 0; i < RenderMode::presets.size(); ++i)
-        CheckMenuItem(s.presets, PresetBase+i, !s.modified && s.mode.name == RenderMode::presets[i] ? MF_CHECKED : MF_UNCHECKED);
-    auto mark = [&](UINT key, bool active) {
-        const auto menu = key == 'K' || key == 'M' || key == 'U' || key == 'Y' || key == VK_F8 ? s.denoise : s.modules;
-        CheckMenuItem(menu, key, active ? MF_CHECKED : MF_UNCHECKED);
-        EnableMenuItem(menu, key, allowed(s, key) ? MF_ENABLED : MF_GRAYED);
-    };
-    const auto& n = s.mode.settings.neural;
-    mark('N', n.enableNrc); mark('G', n.enableNpg); mark('V', n.enableNvc); mark('C', n.enableNcc);
-    mark('B', n.enableBssrdf); mark('K', n.enableNkp); mark('U', n.nkpUpscale);
-    mark('E', n.enable3dgne); mark('L', n.g3dUseNeuralModel); mark('I', n.enableNfi);
-    mark('J', s.mode.settings.randomWalkSss); mark('Y', s.mode.oidn || s.mode.oidnIdle);
-    mark('M', n.nkpFast); mark(VK_F8, s.mode.oidnFast);
-    CheckMenuItem(s.denoise, VK_TAB, s.compare ? MF_CHECKED : MF_UNCHECKED);
-    CheckMenuItem(s.denoise, VK_F7, s.aov == rayxel::render::AovType::RawCombined ? MF_CHECKED : MF_UNCHECKED);
-    CheckMenuItem(s.denoise, '1', !s.compare && s.aov == rayxel::render::AovType::Combined ? MF_CHECKED : MF_UNCHECKED);
-    CheckMenuItem(s.image, VK_SPACE, s.paused ? MF_CHECKED : MF_UNCHECKED);
-    CheckMenuItem(s.image, VK_F9, s.limitFps ? MF_CHECKED : MF_UNCHECKED);
-    CheckMenuItem(s.image, VK_F11, s.showTime ? MF_CHECKED : MF_UNCHECKED);
-    mark('F', n.freezeWeights); mark('X', false);
+struct ItemState { bool on = false, enabled = true, radio = false; };
+
+// Check mark and availability of one menu command.
+ItemState itemState(const SandboxState& s, UINT id) {
     const auto& cfg = s.mode.settings;
-    const bool ndl = s.mode.pipeline() == Pipeline::CyNdl;
-    for (int i = 3; i < GetMenuItemCount(s.ndlMenu); ++i)
-        EnableMenuItem(s.ndlMenu, i, MF_BYPOSITION | (ndl ? MF_ENABLED : MF_GRAYED));
-    ModifyMenuW(s.modules, 'Z', MF_BYCOMMAND | MF_STRING, 'Z',
-                ndl ? L"CyNDL  /  Stabilit\u00e9 temporelle\tZ" : L"Stabiliser la vue fixe\tZ");
-    mark('Z', ndl ? cfg.ndl.temporal : cfg.stabilize);
-    for (auto menu : {s.denoise, s.ndlMenu}) {
-        EnableMenuItem(menu, 'Z', (ndl && s.hasHub) ? MF_ENABLED : MF_GRAYED);
-        CheckMenuItem(menu, 'Z', ndl && cfg.ndl.temporal ? MF_CHECKED : MF_UNCHECKED);
+    const auto& n = cfg.neural;
+    const bool ndl = s.mode.pipeline() == Pipeline::CyNdl, game = ndl && cfg.ndl.profile == 3;
+    auto choice = [](bool on, bool enabled = true) { return ItemState{on, enabled, true}; };
+    auto in = [id](UINT base, UINT count) { return id >= base && id < base+count; };
+    auto view = [&](rayxel::render::AovType aov, bool available = true) { return choice(!s.compare && s.aov == aov, available); };
+    using Aov = rayxel::render::AovType;
+    switch (id) {
+        case 0: case ModulesHint: case SplitHint: case GpuName: case NdlStats: return {false, false};
+        case 'N': return {n.enableNrc, allowed(s, id)};
+        case 'G': return {n.enableNpg, allowed(s, id)};
+        case 'V': return {n.enableNvc, allowed(s, id)};
+        case 'C': return {n.enableNcc, allowed(s, id)};
+        case 'B': return {n.enableBssrdf, allowed(s, id)};
+        case 'J': return {cfg.randomWalkSss, allowed(s, id)};
+        case 'E': return {n.enable3dgne, allowed(s, id)};
+        case 'L': return {n.g3dUseNeuralModel, allowed(s, id)};
+        case 'I': return {n.enableNfi, allowed(s, id)};
+        case 'F': return {n.freezeWeights, allowed(s, id)};
+        case 'X': return {false, allowed(s, id)};
+        case 'K': return {n.enableNkp, allowed(s, id)};
+        case 'M': return {n.nkpFast, allowed(s, id)};
+        case 'U': return {n.nkpUpscale, allowed(s, id)};
+        case 'Z': return {!ndl && cfg.stabilize, !ndl && allowed(s, id)}; // CyNDL has its own entry
+        case 'Y': return {s.mode.oidn || s.mode.oidnIdle, allowed(s, id)};
+        case VK_F8: return {s.mode.oidnFast, allowed(s, id)};
+        case VK_SPACE: return {s.paused};
+        case VK_F9: return {s.limitFps};
+        case VK_F11: return {s.showTime};
+        case VK_TAB: return choice(s.compare);
+        case '1': return view(Aov::Combined);
+        case '2': return view(Aov::Albedo);
+        case '3': return view(Aov::Normal);
+        case '4': return view(Aov::Depth);
+        case '5': return view(Aov::Emission);
+        case '6': return view(Aov::Motion);
+        case '7': return view(Aov::Variance, !ndl);
+        case '8': return view(Aov::Diffuse);
+        case '9': return view(Aov::Specular);
+        case '0': return view(Aov::Cryptomatte);
+        case VK_F1: return view(Aov::DiffuseDirect, !ndl);
+        case VK_F2: return view(Aov::DiffuseIndirect, !ndl);
+        case VK_F3: return view(Aov::SpecularDirect, !ndl);
+        case VK_F4: return view(Aov::SpecularIndirect, !ndl);
+        case VK_F5: return view(Aov::DiffuseAlbedo);
+        case VK_F6: return view(Aov::SpecularAlbedo);
+        case VK_F7: return view(Aov::RawCombined);
+        case PtMis: return {cfg.ptMis, s.mode.pipeline() == Pipeline::RestirPt};
+        case NdlDefault: return {false, s.hasHub};
+        case NdlTemporal: return {ndl && cfg.ndl.temporal, ndl && s.hasHub};
+        case NdlGrid: return {game && cfg.ndl.grid, game};
+        case NdlGtao: return {game && cfg.ndl.gtao, game};
+        case NdlSsgi: return {game && cfg.ndl.ssgi, game};
+        case NdlFreeze: return {ndl && n.freezeWeights, ndl};
+        case NdlAdvance: case NdlReset: return {false, ndl};
+        case NdlCapture: return {false, ndl && s.lastNdl.width != 0};
+        case 22060: return {cfg.dofTemporal, s.dof >= 3};
+        default: break;
     }
-    EnableMenuItem(s.ndlMenu, NdlCapture, ndl && s.lastNdl.width ? MF_ENABLED : MF_GRAYED);
-    EnableMenuItem(s.ndlMenu, NdlGrid, ndl && cfg.ndl.profile == 3 ? MF_ENABLED : MF_GRAYED);
-    CheckMenuItem(s.ndlMenu, NdlGrid, cfg.ndl.profile == 3 && cfg.ndl.grid ? MF_CHECKED : MF_UNCHECKED);
-    const bool game = ndl && cfg.ndl.profile == 3;
-    for (auto id : {NdlGtao, NdlSsgi}) {
-        EnableMenuItem(s.ndlMenu, id, game ? MF_ENABLED : MF_GRAYED);
-        const bool on = id == NdlGtao ? cfg.ndl.gtao : cfg.ndl.ssgi;
-        CheckMenuItem(s.ndlMenu, id, game && on ? MF_CHECKED : MF_UNCHECKED);
+    if (in(SceneBase, shotCount)) return choice(id-SceneBase == s.selected);
+    if (in(PipelineBase, 4)) return choice(id-PipelineBase == static_cast<UINT>(s.mode.pipeline()), id != PipelineBase+3 || s.hasHub);
+    if (in(PresetBase, static_cast<UINT>(RenderMode::presets.size()))) {
+        const std::string_view name = RenderMode::presets[id-PresetBase];
+        return choice(!s.modified && s.mode.name == name,
+                      s.hasHub || name == "progressive" || name == "balanced" || name == "quality");
     }
-    ModifyMenuW(s.denoise, VK_TAB, MF_BYCOMMAND | MF_STRING | (s.compare ? MF_CHECKED : MF_UNCHECKED),
-                VK_TAB, game && cfg.ndl.screenLighting() ? L"Sans effets / avec effets\tTab"
-                                                        : L"Brut \u00e0 gauche, trait\u00e9 \u00e0 droite\tTab");
+    if (in(ModBase, static_cast<UINT>(s.mods.size())))
+        return choice(!s.modified && s.mode.name == rayxel::pathText(s.mods[id-ModBase].stem()));
+    if (in(ResolutionBase, static_cast<UINT>(std::size(resolutions)))) return choice(id-ResolutionBase == s.resolution);
+    if (in(PtCandidatesBase, 5)) return choice(cfg.ptCandidates == id-PtCandidatesBase, s.mode.pipeline() == Pipeline::RestirPt);
+    // The camera surface is bounce zero: the last bounce cannot read the cache.
+    if (in(NrcBounceBase, 33)) return choice(n.nrcCacheBounce == id-NrcBounceBase, n.enableNrc && id-NrcBounceBase < cfg.maxBounces);
+    if (in(BounceBase, 33)) return choice(cfg.maxBounces == id-BounceBase);
+    if (in(ToneBase, 4)) return choice(static_cast<UINT>(s.toneMap) == id-ToneBase);
+    if (in(ExposureBase, 2*kMaxStops+1)) return choice(s.stops == static_cast<int>(id-ExposureBase) - kMaxStops);
+    // Mods accept values outside the suggested choices.
+    if (in(NdlScaleBase, 5)) return choice(cfg.ndlScale == id-NdlScaleBase, ndl);
+    if (in(NdlModelBase, 3)) return choice(static_cast<UINT>(cfg.ndl.model) == id-NdlModelBase, ndl);
+    if (in(NdlStepsBase, 3)) return choice(cfg.ndl.steps == id-NdlStepsBase, ndl);
+    if (in(NdlProfileBase, 4)) return choice(cfg.ndl.profile == id-NdlProfileBase, ndl);
+    if (in(NdlStartBase, 3)) {
+        auto trained = cfg.ndl;
+        trained.start = rayxel::neural::NdlStart::Trained;
+        const auto start = trained.pretrained() ? cfg.ndl.start : rayxel::neural::NdlStart::Cold;
+        return choice(static_cast<UINT>(start) == id-NdlStartBase, game && (id == NdlStartBase || trained.pretrained()));
+    }
+    if (in(NdlCorrectionBase, 17)) return choice(cfg.ndl.correction == id-NdlCorrectionBase, game && (id <= NdlCorrectionBase+1 || cfg.ndl.spp == 1));
+    if (in(NdlSppBase, 33)) return choice(cfg.ndl.spp == id-NdlSppBase, ndl);
+    if (in(NdlPointsBase, rayxel::neural::NdlSettings::maxPoints+1)) return choice(cfg.ndl.points == id-NdlPointsBase, ndl);
+    if (in(NdlRunBase, 1025)) return {false, ndl};
+    if (in(DofBase, 5)) return choice(s.dof == id-DofBase, id < DofBase+3 || s.hasHub);
+    if (in(FocusBase, backMark+1)) return choice(s.focus == id-FocusBase, s.dof != 0);
+    if (in(ApertureBase, static_cast<UINT>(std::size(fStops)))) return choice(s.aperture == id-ApertureBase, s.dof != 0);
+    if (in(22061, 8)) return choice(cfg.dofDebug == id-22061, s.dof >= 3);
+    if (in(22070, 3)) return choice(cfg.dofCap == (id == 22070 ? 4.f : id == 22071 ? 7.f : 12.f), s.dof >= 3);
+    if (in(22073, 2)) return choice(cfg.dofBlades == (id == 22073 ? 0u : 6u), s.dof == 3);
+    if (in(22075, 2)) return choice(cfg.dofRotation == (id == 22075 ? 0.f : .52359878f), s.dof == 3);
+    if (in(22077, 3)) {
+        const auto cap = SandboxState::maxLensSpp(s.outputSize({s.width, s.height}));
+        const UINT spp = 1u << (id-22077);
+        return choice(std::min(s.mode.dofSpp, cap) == spp, s.dof == 4 && spp <= cap);
+    }
+    return {};
+}
+
+// Returns whether the menu offers anything. A submenu that offers nothing is grayed.
+bool updateItems(const SandboxState& s, HMENU menu) {
+    bool any = false;
+    for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+        MENUITEMINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU;
+        if (!GetMenuItemInfoW(menu, i, TRUE, &info) || (info.fType & MFT_SEPARATOR)) continue;
+        ItemState state;
+        if (info.hSubMenu) state.enabled = updateItems(s, info.hSubMenu) || menu == s.bar;
+        else state = itemState(s, info.wID);
+        any |= state.enabled;
+        info.fMask = MIIM_FTYPE | MIIM_STATE;
+        info.fType = state.radio ? MFT_RADIOCHECK : MFT_STRING;
+        info.fState = (state.on ? MFS_CHECKED : MFS_UNCHECKED) | (state.enabled ? MFS_ENABLED : MFS_GRAYED);
+        SetMenuItemInfoW(menu, i, TRUE, &info);
+    }
+    return any;
+}
+
+void checkMenu(const SandboxState& s) {
+    auto rename = [&](UINT id, const std::wstring& text) { ModifyMenuW(s.bar, id, MF_BYCOMMAND | MF_STRING, id, text.c_str()); };
+    const auto& cfg = s.mode.settings;
+    const auto& n = cfg.neural;
+    const auto pipeline = s.mode.pipeline();
+    const bool ndl = pipeline == Pipeline::CyNdl;
+
+    std::wstring hint;
+    if (!s.hasHub) hint = L"Indisponibles : CyNNL n'a pas d\u00e9marr\u00e9 sur ce GPU";
+    else if (ndl) hint = L"CyNDL remplace le transport : seuls quelques modules s'ajoutent";
+    else if (pipeline == Pipeline::RestirDiGi) hint = L"Transport neuronal : choisir Wavefront ou ReSTIR PT dans Rendu";
+    else {
+        for (auto [on, name] : {std::pair{n.enableNrc, L"CyNRC"}, {n.enableNpg, L"CyNPG"}, {n.enableNvc, L"CyNVC"},
+                                {n.enableNcc, L"CyNCC"}, {n.enableBssrdf, L"CyBSSRDF"}, {n.enable3dgne, L"Cy3DGNE"}, {n.enableNfi, L"CyNFI"}})
+            if (on) hint += (hint.empty() ? L"Actifs : " : L", ") + std::wstring(name);
+        if (hint.empty()) hint = L"Aucun module actif";
+    }
+    rename(ModulesHint, hint);
+
     wchar_t summary[180]{};
-    if (ndl) {
+    if (ndl && cfg.ndl.profile == 3)
+        std::swprintf(summary, std::size(summary), L"%llu images  /  %u chemins + %u pour les sondes",
+                      static_cast<unsigned long long>(s.lastNdl.ndlFrames), s.lastNdl.ndlTracedPaths, s.lastNdl.ndlProbePaths);
+    else if (ndl)
         std::swprintf(summary, std::size(summary), L"%llu images  /  %llu mises \u00e0 jour  /  %u chemins par image",
                       static_cast<unsigned long long>(s.lastNdl.ndlFrames),
-                      static_cast<unsigned long long>(s.lastNdl.ndlUpdates), s.lastNdl.ndlTrainingPaths);
-        if (cfg.ndl.profile == 3)
-            std::swprintf(summary, std::size(summary), L"%llu images  /  %u chemins + %u pour les sondes",
-                          static_cast<unsigned long long>(s.lastNdl.ndlFrames),
-                          s.lastNdl.ndlTrainingPaths, s.lastNdl.ndlProbePaths);
-    }
-    ModifyMenuW(s.ndlMenu, NdlStats, MF_BYCOMMAND | MF_STRING | MF_GRAYED, NdlStats,
-                ndl ? summary : L"Charger CyNDL Live pour acc\u00e9der aux options");
-    CheckMenuItem(s.ndlMenu, NdlFreeze, n.freezeWeights && ndl ? MF_CHECKED : MF_UNCHECKED);
-    auto radio = [](HMENU menu, UINT base, UINT value) {
-        // Mods accept values outside the suggested menu choices.
-        for (int i = 0; i < GetMenuItemCount(menu); ++i)
-            CheckMenuItem(menu, i, MF_BYPOSITION | (GetMenuItemID(menu, i) == base+value ? MF_CHECKED : MF_UNCHECKED));
-    };
-    radio(s.ndlSpp, NdlSppBase, cfg.ndl.spp);
-    radio(s.ndlPoints, NdlPointsBase, cfg.ndl.points);
-    radio(s.ndlBounce, NdlBounceBase, cfg.maxBounces);
-    radio(s.ndlSteps, NdlStepsBase, cfg.ndl.steps);
-    radio(s.ndlModel, NdlModelBase, static_cast<UINT>(cfg.ndl.model));
-    radio(s.ndlProfile, NdlProfileBase, cfg.ndl.profile);
-    radio(s.ndlScale, NdlScaleBase, cfg.ndlScale);
-    const bool pt = s.mode.pipeline() == Pipeline::RestirPt;
-    const auto count = GetMenuItemCount(s.modules);
-    EnableMenuItem(s.modules, count-3, MF_BYPOSITION | (s.mode.pipeline() == Pipeline::CyNdl ? MF_ENABLED : MF_GRAYED));
-    CheckMenuRadioItem(s.ndlOptions, NdlScaleBase+1, NdlScaleBase+4,
-                       NdlScaleBase+s.mode.settings.ndlScale, MF_BYCOMMAND);
-    EnableMenuItem(s.modules, count-2, MF_BYPOSITION | (pt ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(s.modules, count-1, MF_BYPOSITION | (n.enableNrc && s.mode.settings.maxBounces > 1u ? MF_ENABLED : MF_GRAYED));
-    CheckMenuItem(s.ptOptions, PtMis, s.mode.settings.ptMis ? MF_CHECKED : MF_UNCHECKED);
-    CheckMenuRadioItem(s.ptOptions, PtCandidatesBase+1, PtCandidatesBase+4,
-                       PtCandidatesBase+s.mode.settings.ptCandidates, MF_BYCOMMAND);
-    const auto bounces = s.mode.settings.maxBounces;
-    // The camera surface is bounce zero. Offer only reachable cache queries.
-    if (GetMenuItemCount(s.nrcOptions) != static_cast<int>(bounces)-1) {
-        while (GetMenuItemCount(s.nrcOptions) > 0) DeleteMenu(s.nrcOptions, 0, MF_BYPOSITION);
-        for (UINT i = 1; i < bounces; ++i) {
-            const auto text = L"Rebond " + std::to_wstring(i);
-            AppendMenuW(s.nrcOptions, MF_STRING, NrcBounceBase+i, text.c_str());
-        }
-    }
-    if (bounces > 1)
-        CheckMenuRadioItem(s.nrcOptions, NrcBounceBase+1, NrcBounceBase+bounces-1,
-                           NrcBounceBase+n.nrcCacheBounce, MF_BYCOMMAND);
+                      static_cast<unsigned long long>(s.lastNdl.ndlUpdates), s.lastNdl.ndlTracedPaths);
+    rename(NdlStats, ndl ? summary : L"CyNDL inactif : les r\u00e9glages ci-dessous sont indisponibles");
+    rename(VK_TAB, ndl && cfg.ndl.profile == 3 && cfg.ndl.screenLighting() ? L"Sans effets \u00e0 gauche, avec effets \u00e0 droite\tTab"
+                                                                         : L"Brut \u00e0 gauche, trait\u00e9 \u00e0 droite\tTab");
+    updateItems(s, s.bar);
 }
 
 void changeMode(HWND hwnd, SandboxState& s, rayxel::Result<RenderMode> result, bool modified = false) {
     if (!result) {
-        MessageBoxA(hwnd, result.status().message.c_str(), "RayXel", MB_OK | MB_ICONWARNING);
+        warn(hwnd, result.status().message);
         return;
     }
     auto next = result.takeValue();
     const auto& n = next.settings.neural;
     if (!s.hasHub && (next.pipeline() == Pipeline::CyNdl || n.enableNrc || n.enableNpg || n.enableNvc || n.enableNcc || n.enableBssrdf ||
                       n.enableNkp || n.enable3dgne || n.enableNfi)) {
-        MessageBoxA(hwnd, "CyNNL indisponible sur ce GPU.", "RayXel", MB_OK | MB_ICONWARNING);
+        warn(hwnd, "CyNNL indisponible sur ce GPU.");
         return;
     }
     if (auto st = next.validate(); !st) {
-        MessageBoxA(hwnd, st.message.c_str(), "RayXel", MB_OK | MB_ICONWARNING);
+        warn(hwnd, st.message);
         return;
     }
     if (!s.pendingReturn)
@@ -596,8 +767,9 @@ void restoreSelection(SandboxState& s) {
 }
 
 void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
+    auto in = [command](UINT base, UINT count) { return command >= base && command < base+count; };
     if (command < PipelineBase) {
-        SendMessageA(hwnd, WM_KEYDOWN, command, 0);
+        SendMessageW(hwnd, WM_KEYDOWN, command, 0);
     } else if ((command>=SceneBase && command<SceneBase+shotCount) ||
                command==SceneNext || command==ScenePrev || command==SceneHome) {
         if (command==SceneNext) s.selected=(s.selected+1)%shotCount;
@@ -671,11 +843,20 @@ void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
         s.meter.reset();
     } else if (command == NdlDefault) {
         changeMode(hwnd, s, RenderMode::preset("cyndl"));
-    } else if (command >= NdlScaleBase && command <= NdlPointsBase + rayxel::neural::NdlSettings::maxPoints) {
+    } else if (command == Shortcuts) {
+        showShortcuts(hwnd);
+    } else if (in(ToneBase, 4)) {
+        s.toneMap = static_cast<rayxel::render::ToneMapOperator>(command - ToneBase);
+    } else if (in(ExposureBase, 2*kMaxStops+1)) {
+        s.stops = static_cast<int>(command - ExposureBase) - kMaxStops;
+    } else if (in(BounceBase+1, 32)) {
+        s.mode.settings.maxBounces = command - BounceBase;
+        s.modified = s.requestReset = true;
+    } else if (in(NdlScaleBase, 100) || in(NdlSppBase, 100) || in(NdlRunBase, 1025) ||
+               in(NdlPointsBase, rayxel::neural::NdlSettings::maxPoints+1)) {
         if (s.mode.pipeline() != Pipeline::CyNdl) return;
         auto& cfg = s.mode.settings;
         auto& ndl = cfg.ndl;
-        auto selected = [command](HMENU menu) { return GetMenuState(menu, command, MF_BYCOMMAND) != UINT(-1); };
         if (command == NdlCapture) {
             s.captureNdl = s.lastNdl.width != 0;
             return;
@@ -690,11 +871,11 @@ void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
             s.meter.reset();
             return;
         }
-        if (command == NdlFreeze || command == NdlReset) {
-            SendMessageA(hwnd, WM_KEYDOWN, command == NdlFreeze ? 'F' : 'X', 0);
+        if (command == NdlFreeze || command == NdlReset || command == NdlTemporal) {
+            SendMessageW(hwnd, WM_KEYDOWN, command == NdlFreeze ? 'F' : command == NdlReset ? 'X' : 'Z', 0);
             return;
         }
-        if (command == NdlAdvance || selected(s.ndlRun)) {
+        if (command == NdlAdvance || in(NdlRunBase+1, 1024)) {
             s.ndlRemaining = command == NdlAdvance ? 1u : command - NdlRunBase;
             cfg.neural.freezeWeights = false;
             if (command != NdlAdvance) s.requestResetNdl = true;
@@ -702,24 +883,23 @@ void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
             s.paused = false;
             return;
         }
-        if (selected(s.ndlScale)) cfg.ndlScale = command - NdlScaleBase;
-        else if (selected(s.ndlPoints)) ndl.points = command - NdlPointsBase;
-        else if (selected(s.ndlSpp)) ndl.spp = command - NdlSppBase;
-        else if (selected(s.ndlSteps)) ndl.steps = command - NdlStepsBase;
-        else if (selected(s.ndlBounce)) cfg.maxBounces = command - NdlBounceBase;
-        else if (selected(s.ndlProfile)) {
-            if (ndl.profile == command - NdlProfileBase) return;
-            ndl.profile = command - NdlProfileBase;
+        // These choices restart the training: a frozen network would keep its previous weights.
+        auto restart = [&](auto& value, auto next) {
+            if (value == next) return false;
+            value = next;
             cfg.neural.freezeWeights = false;
             s.ndlRemaining = 0;
-        }
-        else if (selected(s.ndlModel)) {
-            const auto model = static_cast<rayxel::neural::NdlModel>(command - NdlModelBase);
-            if (model == ndl.model) return;
-            ndl.model = model;
-            cfg.neural.freezeWeights = false;
-            s.ndlRemaining = 0;
-        } else return;
+            return true;
+        };
+        if (in(NdlScaleBase+1, 4)) cfg.ndlScale = command - NdlScaleBase;
+        else if (in(NdlPointsBase, rayxel::neural::NdlSettings::maxPoints+1)) ndl.points = command - NdlPointsBase;
+        else if (in(NdlSppBase+1, 32)) ndl.spp = command - NdlSppBase;
+        else if (in(NdlStepsBase+1, 2)) ndl.steps = command - NdlStepsBase;
+        else if (in(NdlCorrectionBase, 17)) ndl.correction = command - NdlCorrectionBase;
+        else if (in(NdlProfileBase, 4)) { if (!restart(ndl.profile, command - NdlProfileBase)) return; }
+        else if (in(NdlModelBase, 3)) { if (!restart(ndl.model, static_cast<rayxel::neural::NdlModel>(command - NdlModelBase))) return; }
+        else if (in(NdlStartBase, 3)) { if (!restart(ndl.start, static_cast<rayxel::neural::NdlStart>(command - NdlStartBase))) return; }
+        else return;
         s.modified = s.requestReset = true;
     } else if (command == PtMis || (command > PtCandidatesBase && command <= PtCandidatesBase+4)) {
         if (s.mode.pipeline() != Pipeline::RestirPt) return;
@@ -740,9 +920,9 @@ void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
             file = s.modDir / ("Custom-" + std::to_string(index++) + ".rxmod");
         } while (!ec && std::filesystem::exists(file, ec));
         if (auto st = s.mode.saveMod(file); !st)
-            MessageBoxA(hwnd, st.message.c_str(), "RayXel", MB_OK | MB_ICONWARNING);
+            warn(hwnd, st.message);
         else {
-            s.mode.name = file.stem().string();
+            s.mode.name = rayxel::pathText(file.stem());
             s.modified = false;
             refreshMods(s);
         }
@@ -752,7 +932,7 @@ void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
 }
 
 LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* st = reinterpret_cast<SandboxState*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
+    auto* st = reinterpret_cast<SandboxState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
         case WM_EXITMENULOOP:
         case WM_EXITSIZEMOVE:
@@ -782,7 +962,6 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_RBUTTONDOWN:
             if (st && !st->dragging) {
-                if (st->aov != rayxel::render::AovType::Combined && (st->mode.finalFrame || st->mode.oidnIdle)) st->requestReset = true;
                 st->aov = rayxel::render::AovType::Combined;
                 st->movingSplit = st->compare = true;
                 st->moveSplit(static_cast<short>(LOWORD(lParam)));
@@ -833,6 +1012,16 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (st) {
                 auto& n = st->mode.settings.neural;
                 const auto key = static_cast<UINT>(wParam);
+                if (key==VK_LEFT || key==VK_RIGHT || key==VK_UP || key==VK_DOWN) {
+                    auto& orbit=st->orbit;
+                    const float step=(GetKeyState(VK_SHIFT)&0x8000) ? .65f : .15f;
+                    const float forward=step*float((key==VK_UP)-(key==VK_DOWN));
+                    const float side=step*float((key==VK_RIGHT)-(key==VK_LEFT));
+                    orbit.targetX+=std::cos(orbit.yaw)*side-std::sin(orbit.yaw)*forward;
+                    orbit.targetZ-=std::sin(orbit.yaw)*side+std::cos(orbit.yaw)*forward;
+                    st->paused=false;
+                    return 0;
+                }
                 if (key==VK_NEXT || key==VK_PRIOR || key==VK_HOME) {
                     if (!(lParam & (1L<<30))) menuCommand(hwnd,*st,key==VK_HOME ? SceneHome :
                                                          key==VK_NEXT ? SceneNext : ScenePrev);
@@ -852,8 +1041,6 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     ((key >= VK_F1 && key <= VK_F4) || key == '7')) return 0;
                 const bool viewKey = (key >= '0' && key <= '9') || (key >= VK_F1 && key <= VK_F7);
                 if (viewKey) st->compare = false;
-                if ((st->mode.finalFrame || st->mode.oidnIdle) && (viewKey || key == 'T'))
-                    st->requestReset = true;
                 if ((key == VK_SPACE || key == VK_TAB || key == VK_F9 || key == VK_F11) && (lParam & (1L << 30))) return 0;
                 switch (wParam) {
                     case VK_ESCAPE: st->running = false; break;
@@ -862,7 +1049,6 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     case VK_F12: if (!(lParam & (1L << 30))) openManual(hwnd); break;
                     case VK_F11: st->showTime = !st->showTime; break;
                     case VK_TAB:
-                        if (st->aov != rayxel::render::AovType::Combined && (st->mode.finalFrame || st->mode.oidnIdle)) st->requestReset = true;
                         st->aov = rayxel::render::AovType::Combined;
                         st->compare = !st->compare;
                         break;
@@ -885,7 +1071,7 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     case '0': st->aov = rayxel::render::AovType::Cryptomatte; break;
                     case 'T':
                         st->toneMap = static_cast<rayxel::render::ToneMapOperator>(
-                            (static_cast<rayxel::u32>(st->toneMap) + 1u) % 3u);
+                            (static_cast<rayxel::u32>(st->toneMap) + 1u) % 4u);
                         break;
                     case 'H':
                         if (!(lParam & (1L << 30))) {
@@ -972,7 +1158,7 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         default:
-            return DefWindowProcA(hwnd, msg, wParam, lParam);
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
 #endif
@@ -980,6 +1166,11 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 } // namespace
 
 int main(int argc, char** argv) {
+    for (const auto& shot : rayxel::app::intelShots) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(intelFile(shot), ec)) shots.push_back(shot);
+    }
+    shotCount = static_cast<rayxel::u32>(shots.size());
     bool headless = false;
     bool presentTest = false, sceneTest=false, modTest=false;
     rayxel::u32 selected=0, dofMode=0;
@@ -987,6 +1178,7 @@ int main(int argc, char** argv) {
     bool live = false, split = false, fastNkp = false, fastOidn = false;
     bool validation = true, explicitMode = false, explicitFrames = false;
     bool benchmark = false;
+    bool streamLod = false;
     auto mode = RenderMode::preset("realtime").takeValue();
     rayxel::u32 headlessFrames = 8u;
     rayxel::u32 width = 1280u;
@@ -1005,7 +1197,7 @@ int main(int argc, char** argv) {
             std::string name=nextVal();
             selected=0;
             while (selected<shotCount && name!=shots[selected].key) ++selected;
-            if (selected==shotCount) { std::fprintf(stderr,"Unknown scene. See --help.\n"); return 1; }
+            if (selected==shotCount) { std::fprintf(stderr,"Unknown or missing scene. Prepare Intel samples with scripts/intel_scenes.py. See --help.\n"); return 1; }
         }
         else if(arg=="--dof"||arg=="--focus"||arg=="--f-stop"||arg.starts_with("--dof-")){
             auto key=arg.substr(2);std::replace(key.begin(),key.end(),'-','_');
@@ -1025,6 +1217,7 @@ int main(int argc, char** argv) {
             mode = result.takeValue();
         }
         else if (arg == "--no-validation") validation = false;
+        else if (arg == "--stream-lod") streamLod = true;
         else if (arg == "--benchmark") benchmark = headless = true;
         else if (arg == "--headless") headless = true;
         else if (arg == "--png" || arg == "--png-interpolated") {
@@ -1052,7 +1245,7 @@ int main(int argc, char** argv) {
         else if (arg == "--shaders") shaderDir = nextVal();
         else if (arg == "--help") {
             std::puts("rayxel_sandbox [--preset realtime|realtime-pt|progressive|neural|balanced|quality|cyndl | --mod file.rxmod]\n"
-                      "  [--scene showcase|cornell|jade|ambre|porcelaine|orbites|focus] [--dof off|physical|realtime|neural-realtime|neural-pt] [--dof-debug 0..7 --dof-temporal 0|1]\n"
+                      "  [--stream-lod] [--scene showcase|cornell|jade|ambre|porcelaine|orbites|focus|sponza|sponza-base|jungle] [--dof off|physical|realtime|neural-realtime|neural-pt] [--dof-debug 0..7 --dof-temporal 0|1]\n"
                       "  [--live] [--split] [--nkp-fast] [--oidn-fast] [--width W --height H] [--no-validation]\n"
                       "  [--render-size auto|640x640|1024x1024|1536x1536|2048x2048|1280x720|1920x1080|2560x1440|3840x2160]\n"
                       "  [--ndl-spp 1..32 --ndl-points auto|1..16384 --ndl-steps 1|2]\n"
@@ -1129,15 +1322,18 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto device = devRes.takeValue();
+        rxs::Textures textures(*device);
+        rxs::Bounds bounds;
+        rayxel::scene::Scene scene(*device);
+        std::unique_ptr<rxs::GeometryStream> stream;
+        if (auto st = loadShot(scene, shots[selected], textures, bounds, streamLod, stream); !st) {
+            std::fprintf(stderr,"Scene error: %s\n",st.message.c_str()); return 1;
+        }
         rayxel::neural::NeuralHub hub;
         if (request.usable()) {
-            if (auto st = hub.initialize(*device, request, {-1.2f,-0.2f,-1.2f}, {1.2f,2.2f,1.2f}); !st) {
+            if (auto st = hub.initialize(*device, request, bounds.lo, bounds.hi); !st) {
                 std::fprintf(stderr, "%s\n", st.message.c_str()); return 1;
             }
-        }
-        rayxel::scene::Scene scene(*device);
-        if (auto st = rayxel::app::loadSet(scene,shots[selected].id); !st) {
-            std::fprintf(stderr,"Scene error: %s\n",st.message.c_str()); return 1;
         }
         RenderSession session(*device);
         if (auto st = session.initialize(shaderDir); !st) { std::fprintf(stderr, "%s\n", st.message.c_str()); return 1; }
@@ -1146,6 +1342,7 @@ int main(int argc, char** argv) {
         if(mode.dof==4&&!mode.finalFrame)rs.samplesPerStep=mode.dofSpp;
         rs.width = width;
         rs.height = height;
+        rs.ndl.weights = trainedWeights(shots[selected]);
         OrbitController orbit;
         orbit.frame(selected);
         const auto homeYaw=orbit.yaw;
@@ -1160,6 +1357,16 @@ int main(int argc, char** argv) {
                 orbit.yaw = homeYaw + 0.18f * std::sin(0.055f * static_cast<float>(f));
                 scene.setCamera(orbit.toCamera({width,height},dofMode,initialFocus,initialAperture,mode));
             }
+            // Charge the page read and GPU replacement to the frame in streaming tests.
+            double streamMs = 0;
+            if (stream) {
+                const auto start = std::chrono::steady_clock::now();
+                if (auto st = stream->update(scene); !st) {
+                    std::fprintf(stderr, "LOD error: %s\n", st.message.c_str());
+                    return 1;
+                }
+                streamMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+            }
             if (mode.finalFrame)
                 rs.samplesPerStep = std::min(rs.samplesPerStep, mode.samples - session.stats().accumulatedSamples);
             if (auto st = session.renderStep(scene, rs); !st) {
@@ -1168,13 +1375,21 @@ int main(int argc, char** argv) {
             }
             if (f == 0) first = session.stats().lastStepMs;
             if (f >= warm) {
-                times.push_back(session.stats().lastStepMs);
+                times.push_back(session.stats().lastStepMs + streamMs);
                 total += times.back();
                 if (session.hasInterpolatedFrame()) ++intermediate;
             }
             if ((mode.finalFrame || (mode.oidnIdle && !benchmark)) && session.stats().accumulatedSamples >= mode.samples) break;
         }
         if (times.empty()) return 1;
+        if (benchmark) {
+            if (stream) std::printf("[LOD] switches=%u (including initial load)\n", stream->switches);
+            const auto& b = scene.bvhStats();
+            std::printf("[BVH] builds=%llu refits=%llu reuse=%llu rebases=%llu BLAS=%llu resident=%llu\n",
+                static_cast<unsigned long long>(b.builds), static_cast<unsigned long long>(b.refits),
+                static_cast<unsigned long long>(b.reuses), static_cast<unsigned long long>(b.rebases),
+                static_cast<unsigned long long>(b.blasBuildBytes), static_cast<unsigned long long>(b.blasResidentBytes));
+        }
         // Publishing OIDN invalidates the last intermediate. Export it first.
         if (!interpolatedPng.empty() && !rayxel::app::saveDisplayPng(session, width, height, interpolatedPng, true)) {
             std::fprintf(stderr, "No CyNFI frame or PNG export failed: %s\n", interpolatedPng.c_str()); return 1;
@@ -1244,25 +1459,25 @@ int main(int argc, char** argv) {
     state.width = width;
     state.height = height;
 
-    HINSTANCE hInst = GetModuleHandleA(nullptr);
-    WNDCLASSA wc{};
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
     wc.lpfnWndProc = sandboxWndProc;
     wc.hInstance = hInst;
-    wc.lpszClassName = "RayXelSandboxWnd";
-    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
-    RegisterClassA(&wc);
+    wc.lpszClassName = L"RayXelSandboxWnd";
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    RegisterClassW(&wc);
 
     RECT rc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, TRUE);
-    HWND hwnd = CreateWindowExA(
-        0, wc.lpszClassName, "RayXel Sandbox", WS_OVERLAPPEDWINDOW | (presentTest ? 0u : WS_VISIBLE),
+    HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName, L"RayXel", WS_OVERLAPPEDWINDOW | (presentTest ? 0u : WS_VISIBLE),
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, hInst, nullptr);
     if (!hwnd) {
-        std::fprintf(stderr, "CreateWindowExA failed (%lu)\n", GetLastError());
+        std::fprintf(stderr, "CreateWindowExW failed (%lu)\n", GetLastError());
         return 1;
     }
-    SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
     SetMenu(hwnd, makeMenu(state));
 
     rayxel::neural::NeuralDeviceRequest neuralReq{};
@@ -1287,29 +1502,62 @@ int main(int argc, char** argv) {
     }
 
     state.hasHub = neuralHub.isInitialized();
+    ModifyMenuW(state.bar, GpuName, MF_BYCOMMAND | MF_STRING | MF_GRAYED, GpuName, widen(device->capabilities().deviceName).c_str());
     if (presentTest) {
         for (UINT i = 0; i < std::size(resolutions); ++i) {
-            SendMessageA(hwnd, WM_COMMAND, ResolutionBase + i, 0);
+            SendMessageW(hwnd, WM_COMMAND, ResolutionBase + i, 0);
             checkMenu(state);
-            if (state.resolution != i || !(GetMenuState(state.resolutionMenu, ResolutionBase+i, MF_BYCOMMAND) & MF_CHECKED))
+            if (state.resolution != i || !(GetMenuState(state.bar, ResolutionBase+i, MF_BYCOMMAND) & MF_CHECKED))
                 return 1;
         }
-        SendMessageA(hwnd, WM_COMMAND, ResolutionBase + resolution, 0);
+        SendMessageW(hwnd, WM_COMMAND, ResolutionBase + resolution, 0);
         std::puts("[Present] Resolution menu OK");
         static_assert(SandboxState::maxLensSpp({1920,1080})==4);
         static_assert(SandboxState::maxLensSpp({2560,1440})==2);
         static_assert(SandboxState::maxLensSpp({3840,2160})==1);
         const auto initialMode=state.mode;
-        SendMessageA(hwnd, WM_COMMAND, FocusBase + 5, 0);
-        SendMessageA(hwnd, WM_COMMAND, ApertureBase + 2, 0);
+        SendMessageW(hwnd, WM_COMMAND, FocusBase + 5, 0);
+        SendMessageW(hwnd, WM_COMMAND, ApertureBase + 2, 0);
         for (auto id : {DofBase+1, DofBase+2, DofBase+3, DofBase+4, DofBase+0}) {
-            SendMessageA(hwnd, WM_COMMAND, id, 0);
+            SendMessageW(hwnd, WM_COMMAND, id, 0);
             checkMenu(state);
             if (id==DofBase+4 && (state.mode.pipeline()!=Pipeline::Wavefront || state.mode.finalFrame ||
                                   state.mode.settings.neural.enableNkp || state.mode.oidn)) return 1;
-            if (state.dof != UINT(id-DofBase) || !(GetMenuState(state.dofMenu,id,MF_BYCOMMAND) & MF_CHECKED) ||
+            if (state.dof != UINT(id-DofBase) || !(GetMenuState(state.bar,id,MF_BYCOMMAND) & MF_CHECKED) ||
                 state.focus != 5 || state.aperture != 2) return 1;
         }
+        // Every command appears once and is found from the bar.
+        std::vector<UINT> ids;
+        auto collect = [&](auto&& self, HMENU menu) -> bool {
+            for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+                if (auto sub = GetSubMenu(menu, i)) {
+                    if (!GetMenuItemCount(sub) || !self(self, sub)) return false;
+                } else if (const UINT id = GetMenuItemID(menu, i)) {
+                    if (std::find(ids.begin(), ids.end(), id) != ids.end() || !GetMenuStringW(menu, i, nullptr, 0, MF_BYPOSITION)) {
+                        std::fprintf(stderr, "Menu command %u is duplicated or has no text\n", id);
+                        return false;
+                    }
+                    ids.push_back(id);
+                }
+            }
+            return true;
+        };
+        if (!collect(collect, state.bar)) return 1;
+        const auto initialView = state.display();
+        for (const UINT id : {UINT(VK_F7), UINT('3'), UINT(VK_F5), UINT('1'), ToneBase+3u, ToneBase+0u, ExposureBase+5u,
+                              ExposureBase+3u, BounceBase+2u, BounceBase+6u}) {
+            SendMessageW(hwnd, WM_COMMAND, id, 0);
+            checkMenu(state);
+            if (!(GetMenuState(state.bar, id, MF_BYCOMMAND) & MF_CHECKED)) {
+                std::fprintf(stderr, "Menu command %u is not checked\n", id);
+                return 1;
+            }
+        }
+        state.aov = initialView.aov;
+        state.toneMap = initialView.toneMap;
+        state.compare = initialView.compare;
+        state.stops = initialView.stops;
+        std::printf("[Present] %zu menu commands OK\n", ids.size());
         state.mode=initialMode;
         state.modified=false;
         state.pendingReturn.reset();
@@ -1322,18 +1570,16 @@ int main(int argc, char** argv) {
     if (presentTest && !sceneTest && !modTest && state.hasHub && state.mode.pipeline() == Pipeline::CyNdl) {
         const auto initial = state.mode;
         for (int step = 0; step < 2; ++step) {
-            SendMessageA(hwnd, step ? WM_KEYDOWN : WM_COMMAND, 'Z', 0);
+            SendMessageW(hwnd, step ? WM_KEYDOWN : WM_COMMAND, 'Z', 0);
             checkMenu(state);
             const auto& cfg = state.mode.settings;
             const bool enabled = step ? initial.settings.ndl.temporal : !initial.settings.ndl.temporal;
             if (cfg.ndl.temporal != enabled || cfg.stabilize || cfg.neural.enableNkp ||
                 state.requestResetNdl || cfg.neural.enableNfi != initial.settings.neural.enableNfi ||
                 cfg.neural.freezeWeights != initial.settings.neural.freezeWeights || !state.mode.validate()) return 1;
-            for (auto menu : {state.denoise, state.ndlMenu, state.modules}) {
-                const auto flags = GetMenuState(menu, 'Z', MF_BYCOMMAND);
-                if (flags == UINT(-1) || (flags & (MF_GRAYED | MF_DISABLED)) ||
-                    bool(flags & MF_CHECKED) != enabled) return 1;
-            }
+            const auto flags = GetMenuState(state.bar, NdlTemporal, MF_BYCOMMAND);
+            if (flags == UINT(-1) || (flags & (MF_GRAYED | MF_DISABLED)) || bool(flags & MF_CHECKED) != enabled ||
+                !(GetMenuState(state.bar, 'Z', MF_BYCOMMAND) & MF_GRAYED)) return 1;
         }
         std::puts("[Present] CyNDL temporal menu and shortcut OK");
         if (initial.settings.ndl.profile == 3) {
@@ -1341,8 +1587,8 @@ int main(int argc, char** argv) {
             const bool reset = state.requestReset;
             for (int step=0; step<4; ++step) {
                 const bool ao = step%2 == 0;
-                if (step < 2) SendMessageA(hwnd, WM_KEYDOWN, ao ? VK_F1 : VK_F2, 0);
-                else SendMessageA(hwnd, WM_COMMAND, ao ? NdlGtao : NdlSsgi, 0);
+                if (step < 2) SendMessageW(hwnd, WM_KEYDOWN, ao ? VK_F1 : VK_F2, 0);
+                else SendMessageW(hwnd, WM_COMMAND, ao ? NdlGtao : NdlSsgi, 0);
                 checkMenu(state);
                 const auto& active = state.mode.settings;
                 const auto& live = active.ndl;
@@ -1352,33 +1598,33 @@ int main(int argc, char** argv) {
                     state.requestReset != reset || state.requestResetNdl ||
                     active.neural.freezeWeights != initial.settings.neural.freezeWeights) return 1;
                 for (auto id : {NdlGtao, NdlSsgi}) {
-                    const UINT flags = GetMenuState(state.ndlMenu, id, MF_BYCOMMAND);
+                    const UINT flags = GetMenuState(state.bar, id, MF_BYCOMMAND);
                     if (flags == UINT(-1) || (flags & (MF_GRAYED | MF_DISABLED)) ||
                         bool(flags & MF_CHECKED) != (id == NdlGtao ? live.gtao : live.ssgi)) return 1;
                 }
             }
             std::puts("[Present] Independent GTAO and SSGI controls OK");
         }
-        SendMessageA(hwnd, WM_COMMAND, PipelineBase+2, 0);
+        SendMessageW(hwnd, WM_COMMAND, PipelineBase+2, 0);
         if (state.mode.pipeline() != Pipeline::RestirPt) return 1;
-        SendMessageA(hwnd, WM_COMMAND, PipelineBase+3, 0);
-        SendMessageA(hwnd, WM_COMMAND, NdlScaleBase+4, 0);
-        SendMessageA(hwnd, WM_COMMAND, 'F', 0);
-        SendMessageA(hwnd, WM_COMMAND, 'K', 0);
+        SendMessageW(hwnd, WM_COMMAND, PipelineBase+3, 0);
+        SendMessageW(hwnd, WM_COMMAND, NdlScaleBase+4, 0);
+        SendMessageW(hwnd, WM_COMMAND, 'F', 0);
+        SendMessageW(hwnd, WM_COMMAND, 'K', 0);
         checkMenu(state);
         if (state.mode.pipeline() != Pipeline::CyNdl || state.mode.settings.ndlScale != 4 ||
             !state.mode.settings.neural.freezeWeights || state.mode.settings.neural.enableNkp ||
-            !(GetMenuState(state.ndlOptions, NdlScaleBase+4, MF_BYCOMMAND) & MF_CHECKED)) return 1;
-        for (auto id : {NdlSppBase+4, NdlPointsBase+2048, NdlStepsBase+1, NdlBounceBase+12, NdlModelBase+2})
-            SendMessageA(hwnd, WM_COMMAND, id, 0);
+            !(GetMenuState(state.bar, NdlScaleBase+4, MF_BYCOMMAND) & MF_CHECKED)) return 1;
+        for (auto id : {NdlSppBase+4, NdlPointsBase+2048, NdlStepsBase+1, BounceBase+12, NdlModelBase+2})
+            SendMessageW(hwnd, WM_COMMAND, id, 0);
         checkMenu(state);
         const auto& cfg = state.mode.settings;
         if (cfg.ndl.spp != 4 || cfg.ndl.points != 2048 || cfg.ndl.steps != 1 || cfg.maxBounces != 12 ||
             cfg.ndl.model != rayxel::neural::NdlModel::Ultra || cfg.neural.freezeWeights ||
-            !(GetMenuState(state.ndlSpp, NdlSppBase+4, MF_BYCOMMAND) & MF_CHECKED)) return 1;
+            !(GetMenuState(state.bar, NdlSppBase+4, MF_BYCOMMAND) & MF_CHECKED)) return 1;
         state.mode = initial;
         state.modified = false;
-        if (headlessFrames >= 10) SendMessageA(hwnd, WM_COMMAND, NdlRunBase+8, 0);
+        if (headlessFrames >= 10) SendMessageW(hwnd, WM_COMMAND, NdlRunBase+8, 0);
         checkMenu(state);
         std::puts("[Present] CyNDL menu OK");
     }
@@ -1388,17 +1634,17 @@ int main(int argc, char** argv) {
         const auto initial = state.mode;
         checkMenu(state);
         for (const char key : std::string_view("NGVCB")) {
-            UINT before = GetMenuState(state.modules, key, MF_BYCOMMAND);
-            SendMessageA(hwnd, WM_COMMAND, key, 0);
+            UINT before = GetMenuState(state.bar, key, MF_BYCOMMAND);
+            SendMessageW(hwnd, WM_COMMAND, key, 0);
             checkMenu(state);
-            UINT after = GetMenuState(state.modules, key, MF_BYCOMMAND);
+            UINT after = GetMenuState(state.bar, key, MF_BYCOMMAND);
             if ((before & (MF_GRAYED | MF_DISABLED)) || !((before ^ after) & MF_CHECKED)) {
-                std::fprintf(stderr, "PT menu did not toggle %c\\n", key);
+                std::fprintf(stderr, "PT menu did not toggle %c\n", key);
                 return 1;
             }
         }
-        SendMessageA(hwnd, WM_COMMAND, PtCandidatesBase+3, 0);
-        SendMessageA(hwnd, WM_COMMAND, PtMis, 0);
+        SendMessageW(hwnd, WM_COMMAND, PtCandidatesBase+3, 0);
+        SendMessageW(hwnd, WM_COMMAND, PtMis, 0);
         if (state.mode.settings.ptCandidates != 3u || state.mode.settings.ptMis == initial.settings.ptMis)
             return 1;
         state.mode = initial;
@@ -1425,6 +1671,8 @@ int main(int argc, char** argv) {
     }
     auto swapchain = scRes.takeValue();
 
+    std::unique_ptr<rxs::Textures> textures;
+    std::unique_ptr<rxs::GeometryStream> stream;
     std::unique_ptr<rayxel::scene::Scene> scene;
     UINT loaded=shotCount;
 
@@ -1445,6 +1693,7 @@ int main(int argc, char** argv) {
     bool qualityReady = false;
     rayxel::u64 qualityVersion = 0;
     double totalRenderMs = 0.0;
+    SandboxState::Display shown{};
     bool previousFrozen = false, previousSplit = false;
     auto nextFrame = std::chrono::steady_clock::now();
     bool switched = false;
@@ -1452,9 +1701,9 @@ int main(int argc, char** argv) {
     while (state.running) {
         if (presentTest && realCount >= headlessFrames) break;
         MSG msg{};
-        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
         }
         if (!state.running) break;
         if (modTest && !switched && realCount == switchAt) {
@@ -1465,36 +1714,39 @@ int main(int argc, char** argv) {
                          state.mode.name.c_str(), realCount, int(qualityReady));
             const UINT command = ModBase + static_cast<UINT>(mod - state.mods.begin());
             const auto prior = state.mode.name;
-            SendMessageA(hwnd, WM_COMMAND, command, 0);
+            SendMessageW(hwnd, WM_COMMAND, command, 0);
             if (state.mode.name != "Neural-Lab" || !state.pendingReturn) return 1;
             restoreSelection(state);
             if (state.mode.name != prior || state.pendingReturn || !state.requestReset) return 1;
-            SendMessageA(hwnd, WM_COMMAND, command, 0);
+            SendMessageW(hwnd, WM_COMMAND, command, 0);
             if (state.mode.name != "Neural-Lab" || !state.requestReset) return 1;
             midBeforeSwitch = midCount;
             switched = true;
         }
         if (sceneTest && realCount && realCount%2==0 && loaded==(selected+realCount/2-1)%shotCount) {
             if (realCount==2) {
-                SendMessageA(hwnd,WM_KEYDOWN,VK_PRIOR,0);
+                SendMessageW(hwnd,WM_KEYDOWN,VK_PRIOR,0);
                 if (state.selected!=(loaded+shotCount-1)%shotCount) return 1;
-                SendMessageA(hwnd,WM_COMMAND,SceneBase+loaded,0);
+                SendMessageW(hwnd,WM_COMMAND,SceneBase+loaded,0);
                 const auto initialYaw=state.orbit.yaw;
                 state.orbit.yaw+=.5f;
-                SendMessageA(hwnd,WM_KEYDOWN,VK_HOME,0);
+                SendMessageW(hwnd,WM_KEYDOWN,VK_HOME,0);
                 if (state.orbit.yaw!=initialYaw) return 1;
             }
-            SendMessageA(hwnd,WM_KEYDOWN,VK_NEXT,0);
+            SendMessageW(hwnd,WM_KEYDOWN,VK_NEXT,0);
         }
         if (loaded!=state.selected) {
             // Complete the scene before retiring the previous TLAS. Reuse the
             // renderer and pipelines but never reuse a previous scene's training.
+            auto nextTextures=std::make_unique<rxs::Textures>(*device);
+            rxs::Bounds bounds;
             auto next=std::make_unique<rayxel::scene::Scene>(*device);
             const auto& shot=shots[state.selected];
-            if (auto st=rayxel::app::loadSet(*next,shot.id); !st) {
+            std::unique_ptr<rxs::GeometryStream> nextStream;
+            if (auto st=loadShot(*next,shot,*nextTextures,bounds,streamLod,nextStream); !st) {
                 std::fprintf(stderr,"Cannot load %s: %s\n",shot.key,st.message.c_str());
                 if (presentTest || !scene) { failed=true; break; }
-                MessageBoxA(hwnd,st.message.c_str(),"RayXel",MB_ICONWARNING);
+                warn(hwnd, st.message);
                 state.selected=loaded;
                 state.orbit.frame(loaded);
                 continue;
@@ -1507,7 +1759,18 @@ int main(int argc, char** argv) {
                 state.lastNdl={};
                 state.captureNdl=state.requestResetNdl=false;
             }
+            if (shot.imported() || (scene && shots[loaded].imported())) {
+                // Invalidate only after loading succeeded. The cache's world domain changes too.
+                if (auto st = neuralHub.setSceneBounds(bounds.lo, bounds.hi); !st) {
+                    std::fprintf(stderr, "Scene bounds: %s\n", st.message.c_str());
+                    failed=true;
+                    break;
+                }
+                state.requestResetNeural=false;
+            }
             scene=std::move(next);
+            textures=std::move(nextTextures);
+            stream=std::move(nextStream);
             loaded=state.selected;
             state.requestReset=true;
             qualityReady=false;
@@ -1515,7 +1778,7 @@ int main(int argc, char** argv) {
             state.meter.reset();
             checkMenu(state);
             std::printf("[Scene] %s | %u instances | %u lights\n",shot.key,scene->instanceCount(),scene->lightCount());
-            if (sceneTest && !(GetMenuState(state.sceneMenu,SceneBase+loaded,MF_BYCOMMAND)&MF_CHECKED)) return 1;
+            if (sceneTest && !(GetMenuState(state.bar,SceneBase+loaded,MF_BYCOMMAND)&MF_CHECKED)) return 1;
         }
         // Read the displayed frame before rendering again, including while paused.
         if (state.captureNdl) {
@@ -1541,9 +1804,15 @@ int main(int argc, char** argv) {
                                           MB_OK | (saved ? MB_ICONINFORMATION : MB_ICONERROR));
             else if (!saved) return 1;
         }
+        const auto wanted = state.display();
         if (!presentTest && (state.paused || IsIconic(hwnd))) {
             state.meter.reset();
-            if (state.paused) SetWindowTextA(hwnd, "RayXel | Pause - Espace pour reprendre");
+            const bool ready = !IsIconic(hwnd) && scene && session.stats().accumulatedSamples && !state.requestReset;
+            if (ready && !(wanted == shown) && session.setDisplay(wanted.aov, wanted.toneMap, wanted.exposure())) {
+                shown = wanted;
+                (void)session.presentToSwapchain(*swapchain, wanted.compare ? wanted.split : 0.0f);
+            }
+            if (state.paused) SetWindowTextW(hwnd, L"RayXel | Pause : Espace pour reprendre");
             WaitMessage();
             continue;
         }
@@ -1582,17 +1851,25 @@ int main(int argc, char** argv) {
         if (state.dof==4 && !active.finalFrame)
             rs.samplesPerStep=std::min(active.dofSpp,SandboxState::maxLensSpp(output));
         scene->setCamera(state.orbit.toCamera(output,state.dof,state.focus,state.aperture,state.mode));
+        if (stream) {
+            if (auto st = stream->update(*scene); !st) {
+                std::fprintf(stderr,"LOD error: %s\n",st.message.c_str());
+                failed = true;
+                break;
+            }
+        }
+        rs.ndl.weights = trainedWeights(shots[loaded]);
         rs.width = output.width;
         rs.height = output.height;
         rs.toneMap = state.toneMap;
+        rs.exposure = wanted.exposure();
         rs.displayAov = state.aov;
         rs.resetAccumulation = state.requestReset;
         if (state.requestReset || previousFrozen != rs.neural.freezeWeights || previousSplit != state.compare)
             state.meter.reset();
         previousFrozen = rs.neural.freezeWeights;
         previousSplit = state.compare;
-        const bool idleFinish = active.oidnIdle && RenderSession::hasOidn() && !presentTest &&
-                                state.aov == rayxel::render::AovType::Combined;
+        const bool idleFinish = active.oidnIdle && RenderSession::hasOidn() && !presentTest;
         const bool finish = active.finalFrame || idleFinish;
         if (state.requestReset || qualityVersion != scene->version() || !finish ||
             session.stats().width != rs.width || session.stats().height != rs.height) {
@@ -1614,14 +1891,13 @@ int main(int argc, char** argv) {
                     restoreSelection(state);
                     const auto message = rejected + " : " + st.message + "\n\nRetour au mode " + state.mode.name + ".";
                     std::fprintf(stderr, "%s\n", message.c_str());
-                    MessageBoxA(hwnd, message.c_str(), "RayXel - Mode indisponible", MB_OK | MB_ICONWARNING);
+                    warn(hwnd, message, L"RayXel - Mode indisponible");
                     continue;
                 }
                 if (!presentTest && state.resolution && st.code != rayxel::StatusCode::DeviceLost &&
                     output != swapchain->extent()) {
                     menuCommand(hwnd, state, ResolutionBase);
-                    MessageBoxA(hwnd, st.message.c_str(), "RayXel - Retour a la taille de la fenetre",
-                                MB_OK | MB_ICONWARNING);
+                    warn(hwnd, st.message, L"RayXel - Retour \u00e0 la taille de la fen\u00eatre");
                     continue;
                 }
                 failed = true;
@@ -1648,6 +1924,13 @@ int main(int argc, char** argv) {
                 // Include the final OIDN pass, excluding waits between progressive steps.
                 totalRenderMs += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - renderStart).count();
+            }
+        }
+        else if (!(wanted == shown)) {
+            if (auto st = session.setDisplay(wanted.aov, wanted.toneMap, wanted.exposure()); !st) {
+                failed = true;
+                std::fprintf(stderr, "display error: %s\n", st.message.c_str());
+                break;
             }
         }
         // A generated frame has no corresponding raw path trace.
@@ -1681,8 +1964,8 @@ int main(int argc, char** argv) {
             if (realCount == 9) {
                 if (session.stats().ndlFrames != 8 || session.stats().ndlTrainingPaths ||
                     !active.settings.neural.freezeWeights) return 1;
-                SendMessageA(hwnd, WM_COMMAND, NdlCapture, 0);
-                SendMessageA(hwnd, WM_COMMAND, NdlAdvance, 0);
+                SendMessageW(hwnd, WM_COMMAND, NdlCapture, 0);
+                SendMessageW(hwnd, WM_COMMAND, NdlAdvance, 0);
             } else if (realCount == 10) {
                 if (session.stats().ndlFrames != 9 || !active.settings.neural.freezeWeights) return 1;
                 std::puts("[Present] CyNDL finite training and single step OK");
@@ -1708,7 +1991,7 @@ int main(int argc, char** argv) {
         if (active.pipeline() == Pipeline::CyNdl) {
             char status[40]{};
             if (state.ndlRemaining) std::snprintf(status, sizeof(status), " | reste %u", state.ndlRemaining);
-            else if (active.settings.neural.freezeWeights) std::snprintf(status, sizeof(status), " | Fige");
+            else if (active.settings.neural.freezeWeights) std::snprintf(status, sizeof(status), " | Fig\u00e9");
             std::snprintf(progress, sizeof(progress), "%s | %llu img%s | %u spp x %u pts | %u MAJ/img | 1/%u",
                           rs.ndl.modelName(), static_cast<unsigned long long>(stats.ndlFrames), status,
                           rs.ndl.spp, stats.ndlPoints, rs.ndl.steps, rs.ndlScale);
@@ -1717,26 +2000,26 @@ int main(int argc, char** argv) {
         if (active.pipeline() != Pipeline::CyNdl) std::snprintf(title, sizeof(title),
                       "RayXel | %s | %s%ux%u | %s%s | %s | %s | %s | %s%s%s%s%s%s%s%s%s%s%s",
                       shots[loaded].key, timing, stats.width, stats.height, active.name.c_str(), state.modified ? "*" : "", active.pipelineName(),
-                      progress, state.compare ? "Brut | Traite" : aovName(state.aov),
+                      progress, state.compare ? "Brut | Trait\u00e9" : aovName(state.aov),
                       n.nkpUpscale ? (n.nkpFast ? "NKP 2x rapide " : "NKP 2x ") :
                           n.enableNkp ? (n.nkpFast ? "NKP rapide " : "NKP ") : "",
                       n.enable3dgne ? "3DGNE " : "", n.enableNfi ? "NFI " : "",
                       n.enableNrc ? "NRC " : "", n.enableNpg ? "NPG " : "", n.enableNvc ? "NVC " : "",
                       n.enableNcc ? "NCC " : "", n.enableBssrdf ? "BSSRDF " : rs.randomWalkSss ? "Walk " : "",
-                      n.freezeWeights && active.pipeline() != Pipeline::CyNdl ? "[FROZEN] " : "",
-                      !active.finalFrame ? (idleFinish && !session.oidnBackend().empty() ? "OIDN fixe" : "") : !qualityReady ? "Rendering" : session.oidnBackend().empty() ? "Raw" :
+                      n.freezeWeights && active.pipeline() != Pipeline::CyNdl ? "[Fig\u00e9] " : "",
+                      !active.finalFrame ? (idleFinish && !session.oidnBackend().empty() ? "OIDN fixe" : "") : !qualityReady ? "Calcul" : session.oidnBackend().empty() ? "Brut" :
                           active.oidnFast ? "OIDN rapide" : "OIDN",
-                      state.requestSave ? " [Save queued]" : "");
+                      state.requestSave ? " [Enregistrement en attente]" : "");
         else std::snprintf(title, sizeof(title), "RayXel | %s | %s%ux%u | CyNDL %s %s | Temporel %s%s%s | %s%s%s",
                           shots[loaded].key, timing, stats.width, stats.height, rs.ndl.profileName(), progress,
                           rs.ndl.temporal ? "ON" : "OFF",
                           rs.ndl.profile == 3 ? (rs.ndl.gtao ? " | GTAO ON" : " | GTAO OFF") : "",
                           rs.ndl.profile == 3 ? (rs.ndl.ssgi ? " | SSGI ON" : " | SSGI OFF") : "",
-                          state.compare ? (rs.ndl.screenLighting() ? "Sans | Avec" : "Brut | Traite") : aovName(state.aov),
+                          state.compare ? (rs.ndl.screenLighting() ? "Sans | Avec" : "Brut | Trait\u00e9") : aovName(state.aov),
                           n.enable3dgne ? " 3DGNE" : "", n.enableNfi ? " NFI" : "");
         auto captionDof=std::string(title);
         if(!session.stats().dofStatus.empty())captionDof+=" | "+session.stats().dofStatus;
-        SetWindowTextA(hwnd,captionDof.c_str());
+        SetWindowTextW(hwnd, widen(captionDof).c_str());
         if (sceneTest && (loaded!=(selected+(realCount-1)/2)%shotCount ||
             (active.pipeline()==Pipeline::CyNdl && session.stats().ndlFrames!=(realCount-1)%2+1))) return 1;
         if (presentTest && realCount == headlessFrames) {
@@ -1752,6 +2035,7 @@ int main(int argc, char** argv) {
             if (!caption.starts_with("RayXel | ") || (state.showTime &&
                 (caption.find(" ms") == caption.npos || caption.find(" FPS") == caption.npos))) failed = true;
         }
+        shown = wanted;
         if (qualityReady && !presentTest) WaitMessage();
     }
 

@@ -28,6 +28,9 @@ ConstantBuffer<RasterGiUpsamplePC> pc;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float4> gIndirectOut;  // fullWidth * fullHeight
 [[vk::binding(5, 0)]] StructuredBuffer<uint>     gLowSlot;      // low-res pixel -> prediction row (or invalid)
 
+// Only keeps the division below defined: depths are compared by their ratio, whatever the unit of length.
+static const float kMinDepth = 1e-20;
+
 // Sanitized demodulated prediction of a low-res pixel; 0 for a pixel the query pass skipped.
 float3 lowPrediction(uint lowIdx) {
     uint slot = gLowSlot[lowIdx];
@@ -56,7 +59,7 @@ public void mainRasterGiUpsample(uint3 dtid : SV_DispatchThreadID) {
     float3 centerN = cynrcSafeNormalize(nVal.xyz);
     float4 kdDepth = gDiffuseDepth[fullIdx];
     float3 kd = kdDepth.xyz;
-    float  centerDepth = max(kdDepth.w, 1e-4);
+    float  centerDepth = max(kdDepth.w, kMinDepth);
     float3 ks = gSpecular[fullIdx].xyz;
     bool factorize = (pc.space.radiometryFlags & CYNRC_SPACE_FLAG_FACTORIZE) != 0u;
 
@@ -71,6 +74,10 @@ public void mainRasterGiUpsample(uint3 dtid : SV_DispatchThreadID) {
         float  wSum  = 0.0;
         float  invSigma = 1.0 / max(pc.bilateralDepthSigma, 1e-4);
         uint   halfOff = pc.resDivisor >> 1u;
+
+        // The valid tap that looks most like this pixel, for when the weights reject them all.
+        uint  bestTap  = CYNRC_INVALID_INDEX;
+        float bestCost = 0.0;
 
         // 3x3 low-res neighborhood around nearest tap for smooth, robust edge-stopping
         int nearX = int(round(lowCoord.x));
@@ -91,14 +98,14 @@ public void mainRasterGiUpsample(uint3 dtid : SV_DispatchThreadID) {
                 }
 
                 float3 tapN = cynrcSafeNormalize(tapNVal.xyz);
-                float  tapDepth = max(gDiffuseDepth[tapFullIdx].w, 1e-4);
+                float  tapDepth = max(gDiffuseDepth[tapFullIdx].w, kMinDepth);
 
                 // Spatial Gaussian weight relative to sub-texel lowCoord
                 float2 dPos = float2(float(lx), float(ly)) - lowCoord;
                 float wSpatial = exp(-0.5 * dot(dPos, dPos));
 
                 // Depth edge-stopping weight (relative depth difference)
-                float relDepthDiff = abs(tapDepth - centerDepth) / max(centerDepth, 0.1);
+                float relDepthDiff = abs(tapDepth - centerDepth) / centerDepth;
                 float wDepth = exp(-relDepthDiff * invSigma);
 
                 // Normal edge-stopping weight
@@ -106,7 +113,16 @@ public void mainRasterGiUpsample(uint3 dtid : SV_DispatchThreadID) {
                 float wNormal = pow(nDot, pc.bilateralNormalPow);
 
                 float w = wSpatial * wDepth * wNormal;
-                float3 tapVal = lowPrediction(uint(ly) * pc.lowWidth + uint(lx));
+                uint  lowIdx = uint(ly) * pc.lowWidth + uint(lx);
+                float3 tapVal = lowPrediction(lowIdx);
+
+                // -log(w), with 1 - cos for -log(cos): still ordered where w underflows to 0
+                float cost = 0.5 * dot(dPos, dPos) + relDepthDiff * invSigma
+                           + pc.bilateralNormalPow * (1.0 - dot(centerN, tapN));
+                if (bestTap == CYNRC_INVALID_INDEX || cost < bestCost) {
+                    bestTap  = lowIdx;
+                    bestCost = cost;
+                }
 
                 accum += tapVal * w;
                 wSum += w;
@@ -115,12 +131,9 @@ public void mainRasterGiUpsample(uint3 dtid : SV_DispatchThreadID) {
 
         if (wSum > 1e-6) {
             demodGi = accum / wSum;
-        } else {
-            // Fallback to nearest valid low-res tap
-            uint lx = uint(clamp(nearX, 0, int(pc.lowWidth) - 1));
-            uint ly = uint(clamp(nearY, 0, int(pc.lowHeight) - 1));
-            demodGi = lowPrediction(ly * pc.lowWidth + lx);
-        }
+        } else if (bestTap != CYNRC_INVALID_INDEX) {
+            demodGi = lowPrediction(bestTap);
+        } // else no surface was queried around this pixel: 0
     }
 
     // Remodulate by full-resolution surface reflectance

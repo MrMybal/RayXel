@@ -2,9 +2,9 @@
 
 ## Tester CyNDOF 0.1.0
 
-Dans [RayXel Studios](../RayXel-Studios.cmd), choisir **Mods → CyNDOF-RT** pour ReSTIR PT avec CyNKP 2× ou **Mods → CyNDOF-PT** pour Wavefront natif à 2 spp. Les poids sont inclus dans le dossier `models` voisin de `shaders`. Ces modes expérimentaux gardent le cadrage de la scène.
+Dans [RayXel Studios](../RayXel-Studios.cmd), choisir **Préréglages → CyNDOF-RT** pour ReSTIR PT avec CyNKP 2× ou **Préréglages → CyNDOF-PT** pour Wavefront natif à 2 spp. Les poids sont inclus dans le dossier `models` voisin de `shaders`. Ces modes expérimentaux gardent le cadrage de la scène.
 
-Dans **Image → Profondeur de champ**, changer la mise au point entre les deux sujets. **Diagnostic CyNDOF → A/B** affiche la référence à gauche et la reconstruction à droite. **Optique CyNDOF** propose 1, 2 ou 4 spp en PT (maximum 2 en QHD, 1 en 4K), la rotation et les lamelles en RT. Le changement de mise au point réinitialise l'historique.
+Dans **Image → Profondeur de champ**, changer la mise au point entre les deux sujets. **CyNDOF / diagnostic → Avant / après** affiche la référence à gauche et la reconstruction à droite. **CyNDOF / optique** propose 1, 2 ou 4 spp en PT (maximum 2 en QHD, 1 en 4K), la rotation et les lamelles en RT. Le changement de mise au point réinitialise l'historique.
 
 Sélectionner **CyNDOF PT** dans ce menu active Wavefront et retire l'upscaling, CyNKP, CyNFI, Cy3DGNE et OIDN. Pour conserver CyNDL ou ReSTIR, sélectionner **CyNDOF RT**. Un changement vers ces pipelines remplace PT par RT. Choisir un preset rétablit les réglages du preset.
 
@@ -19,15 +19,15 @@ Double-cliquer sur [RayXel-Live.cmd](../RayXel-Live.cmd) depuis l'Explorateur. L
 | Voir toute l'image brute ou traitée | **F7** ou **1** |
 | Tester CyNKP rapide et standard | **M** si CyNKP est actif |
 | Activer CyNKP ou changer sa résolution | **K** pour le filtre, **U** pour la reconstruction 2× |
-| Tester un autre pipeline ou un mod | Menus **Pipeline**, **Presets**, **Modules**, **Débruitage** et **Mods** |
+| Tester un autre pipeline ou un mod | Menus **Rendu**, **Préréglages**, **Modules neuronaux** et **Débruitage** |
 | Tester le rendu final | **H** pour alterner avec le mode interactif, **Y** pour OIDN et **F8** pour OIDN rapide |
-| Masquer ou afficher les compteurs | **F11** ou **Image → Afficher le temps de rendu (ms) et les FPS** |
+| Masquer ou afficher les compteurs | **F11** ou **Affichage → Temps de rendu et images/s dans le titre** |
 | Activer ou retirer la limite de 30 images calculées par seconde | **F9** |
 
 Les compteurs sont actualisés toutes les demi-secondes. Les **ms** mesurent la durée moyenne d'une étape de rendu, avec les traitements actifs. Les **FPS** comptent les images présentées à la fenêtre par seconde, avec les attentes de synchronisation et la limite F9. Avec CyNFI, la cadence des images calculées apparaît entre parenthèses. Par exemple, 60 FPS dont 30 rendus correspondent à 30 images calculées et 30 images interpolées par seconde.
 
 Après une pause ou un changement de mode, la cadence réapparaît dès que la première mesure est disponible. Un rendu final terminé affiche le temps de calcul cumulé avec le débruitage éventuel et 0 FPS au repos. Dans la CLI, la cadence de calcul exclut l'affichage et la première image quand plusieurs images interactives sont demandées.
-| Conserver les réglages | **Mods → Enregistrer la configuration** |
+| Conserver les réglages | **Préréglages → Enregistrer les réglages actuels** |
 
 La séparation est appliquée à l'affichage. Elle conserve les deux côtés de la même image calculée, sans modifier la sortie enregistrée. Avec la reconstruction 2×, le côté brut montre la grille tracée à demi-résolution par axe. Les images intermédiaires de CyNFI restent calculées mais ne sont pas présentées pendant la comparaison.
 
@@ -35,7 +35,7 @@ La séparation est appliquée à l'affichage. Elle conserve les deux côtés de 
 
 Les options `--nkp-fast` et `--oidn-fast` existent dans les deux applications. Dans un mod, utiliser `modules=upscale,nkp-fast,steady` pour la reconstruction 2× rapide avec stabilisation, ou `modules=walk,oidn-fast` avec le preset `balanced` pour le rendu final. Les presets d'origine conservent leurs filtres habituels.
 
-Le sandbox démarre sur **Temps réel** avec ReSTIR DI/GI et CyNKP 2× si CyNNL est disponible. Les changements de caméra conservent le pipeline choisi. Le menu **Pipeline** sélectionne le calcul de la lumière. **Presets** charge une configuration complète. **Modules** active les traitements compatibles. **Mods** charge ou enregistre un fichier de configuration.
+Le sandbox démarre sur **Temps réel** avec ReSTIR DI/GI et CyNKP 2× si CyNNL est disponible. Les changements de caméra conservent le pipeline choisi. Le menu **Rendu** sélectionne le calcul de la lumière. **Préréglages** charge une configuration complète, fournie ou lue dans le dossier `mods`, et enregistre la configuration courante. **Modules neuronaux** active les traitements compatibles.
 
 | Preset | Pipeline | Réglages initiaux |
 |---|---|---|
@@ -49,7 +49,7 @@ Le sandbox démarre sur **Temps réel** avec ReSTIR DI/GI et CyNKP 2× si CyNNL 
 
 ## Choisir la résolution de rendu
 
-Dans **Image → Résolution de rendu**, choisir un carré de 640, 1 024, 1 536 ou 2 048 pixels de côté, ou un format 16:9 en HD (1 280 × 720), Full HD (1 920 × 1 080), QHD (2 560 × 1 440) ou 4K UHD (3 840 × 2 160). **Automatique** suit la taille de la fenêtre. Les lanceurs démarrent en 640 × 640.
+Dans **Rendu → Résolution de rendu**, choisir un carré de 640, 1 024, 1 536 ou 2 048 pixels de côté, ou un format 16:9 en HD (1 280 × 720), Full HD (1 920 × 1 080), QHD (2 560 × 1 440) ou 4K UHD (3 840 × 2 160). **Automatique** suit la taille de la fenêtre. Les lanceurs démarrent en 640 × 640.
 
 La barre de titre indique la résolution de sortie. En taille fixe, agrandir la fenêtre change seulement la taille de l'aperçu. Les bandes éventuelles autour de l'image ne figurent pas dans les captures. La touche **Tab** et le glisser au clic droit permettent toujours de comparer le brut et le résultat traité.
 
@@ -65,11 +65,11 @@ Exemple avec une fenêtre de 960 × 540 et un rendu Full HD en inférence native
 
 ## Tester CyNDL Live
 
-Lancer [RayXel-CyNDL.cmd](../RayXel-CyNDL.cmd) ou choisir **Presets → CyNDL Live**. Le menu **Pipeline → CyNDL Live** conserve les réglages compatibles de la configuration courante. L'ancien preset `neural` reste disponible pour Wavefront avec CyNKP.
+Lancer [RayXel-CyNDL.cmd](../RayXel-CyNDL.cmd) ou choisir **Préréglages → CyNDL Live**. Le menu **Rendu → CyNDL** conserve les réglages compatibles de la configuration courante. L'ancien preset `neural` reste disponible pour Wavefront avec CyNKP.
 
 ### Stabiliser le rendu CyNDL
 
-Dans **Débruitage → CyNDL / Stabilité temporelle**, appuyer sur **Z** pour comparer avec et sans historique. Le même réglage est disponible dans **CyNDL**. Le titre indique **Temporel ON** ou **Temporel OFF**. La bascule efface l'historique du filtre et conserve les poids, le compteur d'apprentissage et la grille de sondes. Déplacer la caméra réutilise les surfaces visibles dans les deux vues.
+Dans **CyNDL → Stabilité temporelle**, appuyer sur **Z** pour comparer avec et sans historique. Le titre indique **Temporel ON** ou **Temporel OFF**. La bascule efface l'historique du filtre et conserve les poids, le compteur d'apprentissage et la grille de sondes. Déplacer la caméra réutilise les surfaces visibles dans les deux vues.
 
 - **Classique** stabilise la prédiction HDR. Les reflets nets gardent moins d'historique en mouvement.
 - **Qualité** et **Deux réseaux** utilisent la reprojection native de CyNDL.
@@ -81,8 +81,8 @@ Le réglage est activé par défaut. Les mods le conservent dans `ndl_temporal=1
 
 ### Comparer deux essais
 
-1. Dans le menu **CyNDL**, régler **Points d'apprentissage par image** sur 2 048 et **Samples par point** sur 1. Choisir **Repartir de zéro puis figer → 256 images**. Garder la caméra fixe.
-2. Lorsque le titre indique « Fige », choisir **CyNDL → Enregistrer cet essai en PNG**. Le fichier est enregistré dans `captures/CyNDL` depuis le lanceur. Chaque essai reçoit un nom distinct. La capture conserve la passe affichée, y compris en pause.
+1. Dans le menu **CyNDL**, régler **Points d'apprentissage par image** sur 2 048 et **Échantillons par point** sur 1. Choisir **Repartir de zéro puis figer après → 256 images**. Garder la caméra fixe.
+2. Lorsque le titre indique « Figé », choisir **CyNDL → Enregistrer cet essai en PNG**. Le fichier est enregistré dans `captures/CyNDL` depuis le lanceur. Chaque essai reçoit un nom distinct. La capture conserve la passe affichée, y compris en pause.
 3. Passer à 4 ou 16 samples, puis recommencer avec la même durée et le même cadrage. Ouvrir le [comparateur CyNDL](../RayXel-CyNDL.html), cliquer sur **Ajouter mes PNG** et sélectionner les deux captures. **Superposer** fonctionne avec deux images de mêmes dimensions.
 4. Essayer **8** pour le diffus, **9** pour le spéculaire et **1** pour l'image complète. Les touches **E** et **I** permettent d'ajouter Cy3DGNE et CyNFI. Les modules de transport ReSTIR, CyNKP et OIDN sont incompatibles avec ce pipeline. **Tab** compare les effets de post-traitement appliqués à la prédiction de CyNDL.
 
@@ -90,22 +90,34 @@ Le réglage est activé par défaut. Les mods le conservent dans `ndl_temporal=1
 
 | Réglage | Valeurs dans le menu | Effet |
 |---|---|---|
-| Samples par point | **1**, 2, 4, 8, 16, 32 | Moyenne des chemins indépendants tracés sur chaque pixel choisi avant l'apprentissage. |
+| Échantillons par point | **1**, 2, 4, 8, 16, 32 | Moyenne des chemins indépendants tracés sur chaque pixel choisi avant l'apprentissage. |
 | Points d'apprentissage par image | **Auto** ou 256 à 16 384 | Nombre de pixels distincts tirés par image. Auto prend 1,5 % des pixels, arrondi au supérieur et limité à 16 384. |
-| Rebonds maximum | 1 à 32, **6** par défaut | Profondeur des chemins de référence. |
+| Rebonds maximum (menu **Rendu**) | 1 à 32, **6** par défaut | Profondeur des chemins de référence. |
 | Mises à jour par image | 1 ou **2** | Nombre d'étapes d'optimisation sur le même lot de points. |
-| Réseau | Lite, **Balanced**, Ultra | Changer de réseau réinitialise ses poids et reprend l'apprentissage. |
+| Réseau | Léger, **Équilibré**, Ultra | Changer de réseau réinitialise ses poids et reprend l'apprentissage. |
 | Résolution d'inférence | Native, **1/2**, 1/4 | Diviseur par axe. Le G-buffer et l'image finale conservent la résolution de sortie choisie. |
 
-Le budget par image vaut **points × samples par point**. Par exemple, 2 048 points à 4 spp donnent 8 192 chemins de référence. Ils servent à entraîner le réseau qui prédit ensuite l'éclairage de l'image. Le budget peut atteindre 524 288 chemins à 32 spp sur 16 384 points. Les réglages élevés peuvent ralentir fortement l'affichage.
+Le budget par image vaut **points × échantillons par point**. Par exemple, 2 048 points à 4 spp donnent 8 192 chemins de référence. Ils servent à entraîner le réseau qui prédit ensuite l'éclairage de l'image. Le budget peut atteindre 524 288 chemins à 32 spp sur 16 384 points. Les réglages élevés peuvent ralentir fortement l'affichage.
 
 **F** fige ou reprend l'apprentissage. Une fois les poids figés, aucun chemin d'apprentissage n'est tracé. L'inférence reste active. **Apprendre une image de plus puis figer** avance d'une image. **X** remet uniquement CyNDL à zéro et relance l'apprentissage continu. Le titre compte les images d'apprentissage. Le menu indique aussi le total des mises à jour et les chemins tracés sur la dernière image.
 
-Les changements de samples, de points, de rebonds, de mises à jour et de résolution conservent les poids. Pour comparer à partir du même état initial, utiliser **Repartir de zéro puis figer** à chaque essai. Les choix vont de 8 à 1 024 images. Une comparaison à coût proche peut opposer 8 192 points à 1 spp et 2 048 points à 4 spp. Le nombre de chemins est le même, le nombre de points vus par le réseau diffère.
+Les changements de samples, de points, de rebonds, de mises à jour et de résolution conservent les poids. Pour comparer à partir du même état initial, utiliser **Repartir de zéro puis figer après** à chaque essai. Les choix vont de 8 à 1 024 images. Une comparaison à coût proche peut opposer 8 192 points à 1 spp et 2 048 points à 4 spp. Le nombre de chemins est le même, le nombre de points vus par le réseau diffère.
+
+### Partir de poids déjà appris
+
+Le profil **Jeu** avec le réseau équilibré démarre avec des poids appris au lieu d'une image noire. **CyNDL → Départ du profil Jeu** ou `ndl_start` choisit le point de départ.
+
+| `ndl_start` | Départ |
+|---|---|
+| `trained` (défaut) | Poids de la scène s'ils existent (`models/cyndl/scene-sponza.cyndl` et `scene-jungle.cyndl`), sinon le décodeur |
+| `decoder` | Décodeur appris sur d'autres scènes, grilles vides |
+| `cold` | Rien d'appris |
+
+**CyNDL → Correction du profil Jeu par des chemins tracés** ou `ndl_correction` corrige l'image là où les chemins tracés contredisent la prédiction. Les valeurs sont `off` (défaut), `points` (aux points d'apprentissage), `16` et `4` (un pixel sur 16 ou sur 4, avec 1 échantillon par point). `CyNDL-Jeu.rxmod` utilise `16`. Les options `--ndl-start` et `--ndl-correction` acceptent les mêmes valeurs. La grille de sondes ne couvre que le volume central de Showcase et Cornell. Ailleurs, le réseau est utilisé seul.
 
 Les poids sont propres à la scène et restent en mémoire pendant la session. Les fichiers de mods conservent les réglages. La caméra utilise une projection sans profondeur de champ. Les reflets, la transmission et les zones récemment découvertes peuvent manquer de détails. Les AOV diffus et spéculaire contiennent la lumière totale. Les quatre passes directes et indirectes et la variance sont à zéro.
 
-Les options `--ndl-spp` (1 à 32), `--ndl-points` (auto ou 1 à 16 384), `--ndl-steps` (1 ou 2), `--ndl-model` (lite, balanced ou ultra) et `--ndl-scale` (1, 2 ou 4) sont communes au sandbox et à la CLI. Les valeurs sont enregistrées par **Mods → Enregistrer la configuration**.
+Les options `--ndl-spp` (1 à 32), `--ndl-points` (auto ou 1 à 16 384), `--ndl-steps` (1 ou 2), `--ndl-model` (lite, balanced ou ultra) et `--ndl-scale` (1, 2 ou 4) sont communes au sandbox et à la CLI. Les valeurs sont enregistrées par **Préréglages → Enregistrer les réglages actuels**.
 
 En ligne de commande, `--frames` compte les images calculées. Pour le preset CyNDL, `--spp` reste un alias de `--frames`. Utiliser `--ndl-spp` pour changer le nombre de chemins par point. La première commande apprend pendant 256 images et exporte la dernière. La seconde fige les poids après 512 images d'apprentissage avant de calculer la sortie native.
 
@@ -118,24 +130,24 @@ Le [comparateur local](../build/quality-comparison.html#cyndl) permet de choisir
 
 ## Activer les modules en ReSTIR PT
 
-Pour les activer tous au démarrage, lancer [RayXel-PT-Neural.cmd](../RayXel-PT-Neural.cmd). Dans une fenêtre déjà ouverte avec la nouvelle version, choisir **Pipeline → ReSTIR PT** puis **Modules**, ou charger [ReSTIR-PT-Neural](ReSTIR-PT-Neural.rxmod) depuis **Mods** pour démarrer avec les cinq modules de transport. Les touches basculent les modules individuellement. Les cases cochées indiquent ce qui est demandé. L'effet dépend des surfaces éclairées et des lumières présentes.
+Pour les activer tous au démarrage, lancer [RayXel-PT-Neural.cmd](../RayXel-PT-Neural.cmd). Dans une fenêtre déjà ouverte avec la nouvelle version, choisir **Rendu → ReSTIR PT** puis **Modules neuronaux**, ou charger [ReSTIR-PT-Neural](ReSTIR-PT-Neural.rxmod) depuis **Préréglages** pour démarrer avec les cinq modules de transport. Les touches basculent les modules individuellement. Les cases cochées indiquent ce qui est demandé. L'effet dépend des surfaces éclairées et des lumières présentes.
 
 | Touche | Calcul en ReSTIR PT |
 |---|---|
-| **N** | CyNRC estime la suite du chemin à partir du rebond choisi dans **Modules → CyNRC / Premier rebond du cache**. |
+| **N** | CyNRC estime la suite du chemin à partir du rebond choisi dans **Modules neuronaux → CyNRC / premier rebond lu dans le cache**. |
 | **G** | CyNPG guide la direction du prochain rebond sur les surfaces compatibles. |
 | **V** | CyNVC pondère le choix de la lumière quand il y en a plusieurs. |
 | **C** | CyNCC estime les caustiques sur les surfaces diffusantes. |
 | **B** | CyBSSRDF traite la diffusion sous la surface sur les matériaux qui la demandent. **J** choisit la marche aléatoire et désactive CyBSSRDF. |
 | **F**, **X** | Figer ou reprendre l'apprentissage, réinitialiser les poids. |
 
-**Modules → Réglages ReSTIR PT** permet de choisir de 1 à 4 candidats et de basculer le MIS. Chaque candidat supplémentaire a un coût GPU. Le mod Neural commence à 1 candidat, avec 5 rebonds, MIS, CyNRC à partir du rebond 3 et CyNKP 2× stabilisé. L'apprentissage reste actif. Les réglages de transport restent en place lors du passage de Wavefront à ReSTIR PT. **Mods → Enregistrer la configuration** conserve la combinaison choisie, sans enregistrer les poids appris.
+**Rendu → Réglages ReSTIR PT** permet de choisir de 1 à 4 candidats et de basculer le MIS. Chaque candidat supplémentaire a un coût GPU. Le mod Neural commence à 1 candidat, avec 5 rebonds, MIS, CyNRC à partir du rebond 3 et CyNKP 2× stabilisé. L'apprentissage reste actif. Les réglages de transport restent en place lors du passage de Wavefront à ReSTIR PT. **Préréglages → Enregistrer les réglages actuels** conserve la combinaison choisie, sans enregistrer les poids appris.
 
-CyNKP se règle dans **Débruitage**. Cy3DGNE et CyNFI restent dans **Modules**. Avec CyNKP, CyNFI désactive la stabilisation à l'arrêt et réciproquement. La stabilisation temporelle CyNDL peut rester active avec CyNFI. Lancer le mod Neural pour expérimenter, puis essayer **ReSTIR-PT-Fidele** pour comparer les matériaux. La combinaison de tous les modèles ne garantit ni une réduction du bruit ni un gain de vitesse.
+CyNKP se règle dans **Débruitage**. Cy3DGNE et CyNFI restent dans **Modules neuronaux**. Avec CyNKP, CyNFI désactive la stabilisation à l'arrêt et réciproquement. La stabilisation temporelle CyNDL peut rester active avec CyNFI. Lancer le mod Neural pour expérimenter, puis essayer **ReSTIR-PT-Fidele** pour comparer les matériaux. La combinaison de tous les modèles ne garantit ni une réduction du bruit ni un gain de vitesse.
 
 ## Comparer les variantes Fidèle
 
-Dans **Mods**, sélectionner un fichier pour l'appliquer à la caméra courante. **R** relance le rendu. Le menu **Presets** permet de retrouver le ReSTIR PT initial. Le mod **Neural-Lab** conserve les huit modules pour les essais.
+Dans **Préréglages**, sélectionner un fichier pour l'appliquer à la caméra courante. **R** relance le rendu. Le même menu permet de retrouver le ReSTIR PT initial. Le mod **Neural-Lab** conserve les huit modules pour les essais.
 
 - [ReSTIR-PT-Fidele](ReSTIR-PT-Fidele.rxmod) évalue quatre chemins par rayon primaire, avec six rebonds maximum. Le mélange des échantillons de la lumière et du matériau (MIS) rétablit notamment le reflet du plafonnier. La diffusion dans la cire est calculée par marche aléatoire. La reconstruction CyNKP 2× stabilise le résultat à l'arrêt. Pour réduire le travail GPU, essayer deux candidats.
 - [Neural-Lab-Fidele](Neural-Lab-Fidele.rxmod) active CyNPG, CyNVC et CyNCC. CyNRC intervient à partir du quatrième rebond. La marche aléatoire remplace CyBSSRDF et Cy3DGNE est désactivé pour préserver les couleurs. L'aperçu garde CyNKP et CyNFI. À 128 spp sur une vue fixe, OIDN traite une fois le HDR brut avec les guides natifs. Le titre affiche **OIDN fixe**. Le calcul reprend au prochain déplacement.
@@ -175,9 +187,13 @@ Les variantes 2× tracent aussi un rayon de guidage par pixel de sortie. Live-In
 
 Dans le sandbox, **P** ou **O** bascule entre Wavefront et la variante correspondante de ReSTIR. **H** passe au rendu final puis revient à la configuration précédente. **J** active la marche aléatoire, **Y** active OIDN dans les modes finaux ou à l’arrêt en aperçu Wavefront natif et **Z** stabilise les vues fixes. Les autres touches figurent dans les menus et dans le [guide du jalon 3](../JALON_3.md).
 
+## Voir les matériaux neuronaux CyNM
+
+La scène **Matériaux neuronaux** (`--scene materiaux`) montre quatre matériaux appris par [CyNM](../vendor/cynm), un vernis automobile, un velours, un métal brossé et un tissage. Leurs fichiers sont dans `models/cynm`. Seuls le path tracing Wavefront et les modes finaux évaluent ces réseaux. ReSTIR et CyNDL utilisent les paramètres OpenPBR de remplacement du matériau.
+
 ## Créer un mod
 
-Utiliser **Mods → Enregistrer la configuration** pour créer un nouveau `Custom-N.rxmod`. Il conserve le pipeline, les modules, le budget d'échantillons, le plafond de rebonds et la limite indirecte. La caméra, la vue AOV et les poids appris appartiennent à la session. Le dossier utilisé est `mods` dans le répertoire courant, avec repli sur le dossier du projet. Après édition d'un fichier, choisir **Mods → Actualiser la liste** et sélectionner le mod.
+Utiliser **Préréglages → Enregistrer les réglages actuels** pour créer un nouveau `Custom-N.rxmod`. Il conserve le pipeline, les modules, le budget d'échantillons, le plafond de rebonds et la limite indirecte. La caméra, la vue AOV et les poids appris appartiennent à la session. Le dossier utilisé est `mods` dans le répertoire courant, avec repli sur le dossier du projet. Après édition d'un fichier, choisir **Préréglages → Actualiser la liste** et sélectionner le mod.
 
 Un fichier texte UTF-8 peut également être écrit à la main. Le nom du fichier devient le nom du mod.
 
@@ -204,4 +220,4 @@ modules=upscale,steady
 - [Live-Wavefront](Live-Wavefront.rxmod) trace un chemin par pixel d'entrée et reconstruit en 2×.
 - [Live-Interpolation](Live-Interpolation.rxmod) combine ReSTIR DI/GI, CyNKP 2× et CyNFI.
 - [Guided-128](Guided-128.rxmod) utilise CyNPG et CyNVC en progressif avec OIDN.
-- [Neural-Lab](Neural-Lab.rxmod) active les cinq modules de transport et les trois post-traitements neuronaux. Cette configuration expérimentale modifie fortement le verre et le métal sur Showcase.
+- [Neural-Lab](Neural-Lab.rxmod) active les cinq modules de transport et les trois post-traitements neuronaux. Cy3DGNE y utilise son filtre analytique. Son réseau (`3dgne-model`, touche **L**) a été appris sur un autre moteur et colore en vert les zones sombres. Il doit être réentraîné sur des images RayXel avant d'être utile ici.

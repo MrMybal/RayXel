@@ -6,8 +6,9 @@
 #include "cynnl/version.hpp"
 
 #include <cmath>
+#include <string>
 
-static_assert(CYNNL_VERSION >= 300, "CyNRC requires CyNNL 0.3.0 or newer");
+static_assert(CYNNL_VERSION >= 400, "CyNRC requires CyNNL 0.4.0 or newer");
 
 namespace cynrc {
 
@@ -52,26 +53,42 @@ NrcSpaceParams NrcConfig::toSpaceParams() const noexcept {
     return p;
 }
 
+Status validateSpaceParams(const NrcSpaceParams& space) {
+    const auto invalid = [](const char* what) {
+        return Status::error(StatusCode::InvalidArgument, std::string("CyNRC space parameters: ") + what);
+    };
+    const Vec3 boxMin(space.aabbMin);
+    const Vec3 boxMax(space.aabbMax);
+    if (!isFinite(boxMin) || !isFinite(boxMax)) {
+        return invalid("the scene box (aabbMin, aabbMax) must be finite");
+    }
+    if (boxMax.x <= boxMin.x || boxMax.y <= boxMin.y || boxMax.z <= boxMin.z) {
+        return invalid("aabbMax must be strictly greater than aabbMin");
+    }
+    if (!isFinite(boxMax - boxMin)) {
+        return invalid("the size of the scene box overflows a float");
+    }
+    if (space.mappingMode > static_cast<uint32_t>(SpaceMappingMode::LogContraction)) {
+        return invalid("unknown mapping mode (SpaceMappingMode)");
+    }
+    if (space.contractionRadius <= 0.0f || !std::isfinite(space.contractionRadius)) {
+        return invalid("contractionRadius must be positive");
+    }
+    if (space.demodEpsilon <= 0.0f || !std::isfinite(space.demodEpsilon)) {
+        return invalid("demodEpsilon must be positive");
+    }
+    if (space.maxTrainRadiance <= 0.0f || !std::isfinite(space.maxTrainRadiance)) {
+        return invalid("maxTrainRadiance must be positive");
+    }
+    if (space.spreadTerminationC < 0.0f || !std::isfinite(space.spreadTerminationC)) {
+        return invalid("spreadTerminationC must be >= 0");
+    }
+    return Status::success();
+}
+
 Status validateNrcConfig(const NrcConfig& cfg) {
-    if (!isFinite(cfg.aabbMin) || !isFinite(cfg.aabbMax)) {
-        return Status::error(StatusCode::InvalidArgument, "NrcConfig AABB must be finite");
-    }
-    if (cfg.aabbMax.x <= cfg.aabbMin.x ||
-        cfg.aabbMax.y <= cfg.aabbMin.y ||
-        cfg.aabbMax.z <= cfg.aabbMin.z) {
-        return Status::error(StatusCode::InvalidArgument, "NrcConfig aabbMax must be strictly greater than aabbMin");
-    }
-    if (cfg.contractionRadius <= 0.0f || !std::isfinite(cfg.contractionRadius)) {
-        return Status::error(StatusCode::InvalidArgument, "NrcConfig contractionRadius must be positive");
-    }
-    if (cfg.demodEpsilon <= 0.0f || !std::isfinite(cfg.demodEpsilon)) {
-        return Status::error(StatusCode::InvalidArgument, "NrcConfig demodEpsilon must be positive");
-    }
-    if (cfg.maxTrainRadiance <= 0.0f || !std::isfinite(cfg.maxTrainRadiance)) {
-        return Status::error(StatusCode::InvalidArgument, "NrcConfig maxTrainRadiance must be positive");
-    }
-    if (cfg.spreadTerminationC < 0.0f || !std::isfinite(cfg.spreadTerminationC)) {
-        return Status::error(StatusCode::InvalidArgument, "NrcConfig spreadTerminationC must be >= 0");
+    if (Status st = validateSpaceParams(cfg.toSpaceParams()); !st.ok()) {
+        return st;
     }
     if (cfg.trainSpreadTerminationC < 0.0f || !std::isfinite(cfg.trainSpreadTerminationC)) {
         return Status::error(StatusCode::InvalidArgument, "NrcConfig trainSpreadTerminationC must be >= 0");

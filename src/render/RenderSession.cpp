@@ -38,7 +38,7 @@ struct alignas(16) GpuPrimarySurface {
 };
 static_assert(sizeof(GpuPrimarySurface) == 96, "GpuPrimarySurface size mismatch");
 
-struct alignas(16) GpuWavefrontPathState {
+struct GpuWavefrontPathState {
     f32 radiance[3];
     u32 rngState;
     f32 throughput[3];
@@ -61,8 +61,9 @@ struct alignas(16) GpuWavefrontPathState {
     f32 padPath0;
     f32 directDiffuse[4];
     f32 directSpecular[4];
+    f32 rayTMin;
 };
-static_assert(sizeof(GpuWavefrontPathState) == 208, "WavefrontPathState size mismatch");
+static_assert(sizeof(GpuWavefrontPathState) == 212, "WavefrontPathState size mismatch");
 
 struct alignas(16) GpuWavefrontHit {
     u32 pathIndex;
@@ -176,6 +177,8 @@ static_assert(offsetof(GpuWavefrontCounters, missCmd) == 48);
 static_assert(offsetof(GpuWavefrontCounters, surfaceCmd) == 64);
 static_assert(offsetof(GpuWavefrontCounters, shadowCmd) == 80);
 
+constexpr u32 kStraightSheets = 8u; // sheets a path may cross on top of its bounces
+
 struct GpuWavefrontParams {
     u64 camera;
     u64 meshes;
@@ -228,15 +231,18 @@ struct GpuWavefrontParams {
     // Classic ping-pong history, or Game reflection guide and reconstructed HDR.
     u64 ndlPrevious, ndlCurrent;
     u32 ndlResolvedIndex, ndlScreen;
-    u32 lensFrame, lensPad;
+    u32 lensFrame, areaLightCount;
     u64 lensSamples;
     u32 lensSpp, lensSlot;
+    u64 neuralMaterials; // CyNM table, 0 = OpenPBR everywhere
+    u64 reserved;
 };
 static_assert(offsetof(GpuWavefrontParams, ptReplay) == 248);
 static_assert(offsetof(GpuWavefrontParams, ndlCount) == 300);
 static_assert(offsetof(GpuWavefrontParams, ndlDirect) == 304);
 static_assert(offsetof(GpuWavefrontParams, ndlPrevious) == 336);
-static_assert(sizeof(GpuWavefrontParams) == 384, "WavefrontParams size mismatch");
+static_assert(offsetof(GpuWavefrontParams, neuralMaterials) == 384);
+static_assert(sizeof(GpuWavefrontParams) == 400, "WavefrontParams size mismatch");
 
 struct alignas(16) GpuPostAovParams {
     u64 camera;
@@ -319,10 +325,13 @@ struct alignas(16) GpuRestirParams {
     u64 prevPt, curPt, outPt;
     u32 ptFlags;
     f32 indirectClamp;
+    u32 areaLightCount;
+    u32 straightSheets;
 };
 static_assert(offsetof(GpuRestirParams, prevPt) == 240);
 static_assert(offsetof(GpuRestirParams, ptFlags) == 264);
-static_assert(sizeof(GpuRestirParams) == 272);
+static_assert(offsetof(GpuRestirParams, areaLightCount) == 272);
+static_assert(sizeof(GpuRestirParams) == 288);
 
 struct ToneMapPushConstants {
     u32 accumHdrIndex;
@@ -360,19 +369,19 @@ Result<std::vector<u32>> readSpirvFile(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         return Result<std::vector<u32>>::error(StatusCode::NotFound,
-                                               "Failed to open SPIR-V shader: " + path.string());
+                                               "Failed to open SPIR-V shader: " + pathText(path));
     }
     const std::streamsize byteSize = f.tellg();
     if (byteSize <= 0 || (byteSize % 4) != 0) {
         return Result<std::vector<u32>>::error(StatusCode::InvalidArgument,
-                                               "Invalid SPIR-V file size: " + path.string());
+                                               "Invalid SPIR-V file size: " + pathText(path));
     }
     std::vector<u32> words(static_cast<std::size_t>(byteSize / 4));
     f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char*>(words.data()), byteSize);
     if (!f) {
         return Result<std::vector<u32>>::error(StatusCode::IoError,
-                                               "Failed reading SPIR-V shader: " + path.string());
+                                               "Failed reading SPIR-V shader: " + pathText(path));
     }
     return std::move(words);
 }
@@ -443,10 +452,19 @@ Status RenderSession::loadComputePipeline(std::string_view spvPath, std::string_
 }
 
 Status RenderSession::initialize(std::string_view shaderDir) {
-    if (initialized_) {
-        shutdown();
-    }
+    shutdown();
     shaderDir_ = std::string(shaderDir);
+    created_ = true;
+    if (Status st = createResources(); !st) {
+        shutdown(); // release what was created before the failure
+        return st;
+    }
+    initialized_ = true;
+    forceReset_ = true;
+    return Status::ok();
+}
+
+Status RenderSession::createResources() {
 
     if (!device_.capabilities().hasRayQuery) {
         return Status::error(StatusCode::UnsupportedFeature,
@@ -573,14 +591,12 @@ Status RenderSession::initialize(std::string_view shaderDir) {
     auto restirPbRes = device_.createBuffer(restirPbDesc);
     if (!restirPbRes) return restirPbRes.status();
     restirParamsBuf_ = restirPbRes.value();
-
-    initialized_ = true;
-    forceReset_ = true;
     return Status::ok();
 }
 
 void RenderSession::shutdown() {
-    if (!initialized_) return;
+    if (!created_) return;
+    created_ = false;
     (void)device_.waitIdle();
     if (timingPool_.valid()) { device_.destroyQueryPool(timingPool_); timingPool_ = {}; }
     destroyResolutionResources();
@@ -594,6 +610,7 @@ void RenderSession::shutdown() {
 
     destroyPipe(pipeGen_); destroyPipe(pipePrepIsect_); destroyPipe(pipePrepShade_); destroyPipe(pipePrepShadow_);
     destroyPipe(pipeIsect_); destroyPipe(pipeShadeBg_); destroyPipe(pipeShadeSurf_); destroyPipe(pipeShadow_);
+    destroyPipe(pipeShadeNeural_);
     destroyPipe(pipePrepNeural_); destroyPipe(pipeFinalizeTrain_); destroyPipe(pipeTraceCaustics_);
     destroyPipe(pipeNdlGbuffer_); destroyPipe(pipeNdlTargets_); destroyPipe(pipeNdlResolve_);
     destroyPipe(pipeNdlProbes_); destroyPipe(pipeNdlGuide_);
@@ -601,6 +618,7 @@ void RenderSession::shutdown() {
     destroyPipe(pipeAccum_); destroyPipe(pipePackPostAovs_); destroyPipe(pipeResolvePostHdr_);
     destroyPipe(pipeRestirGbuf_); destroyPipe(pipeRestirDiInit_); destroyPipe(pipeRestirDiReuse_);
     destroyPipe(pipePtTemporal_); destroyPipe(pipePtSpatial_);
+    destroyPipe(pipePtSunTemporal_); destroyPipe(pipePtSunSpatial_);
     destroyPipe(pipeRestirGiInit_); destroyPipe(pipeRestirGiReuse_);
     destroyPipe(pipeDof_);
     destroyPipe(pipeToneMap_); destroyPipe(pipePresent_);
@@ -608,6 +626,7 @@ void RenderSession::shutdown() {
 
     destroySh(shGen_); destroySh(shPrepIsect_); destroySh(shPrepShade_); destroySh(shPrepShadow_);
     destroySh(shIsect_); destroySh(shShadeBg_); destroySh(shShadeSurf_); destroySh(shShadow_);
+    destroySh(shShadeNeural_);
     destroySh(shPrepNeural_); destroySh(shFinalizeTrain_); destroySh(shTraceCaustics_);
     destroySh(shNdlGbuffer_); destroySh(shNdlTargets_); destroySh(shNdlResolve_);
     destroySh(shNdlProbes_); destroySh(shNdlGuide_);
@@ -615,6 +634,7 @@ void RenderSession::shutdown() {
     destroySh(shAccum_); destroySh(shPackPostAovs_); destroySh(shResolvePostHdr_);
     destroySh(shRestirGbuf_); destroySh(shRestirDiInit_); destroySh(shRestirDiReuse_);
     destroySh(shPtTemporal_); destroySh(shPtSpatial_);
+    destroySh(shPtSunTemporal_); destroySh(shPtSunSpatial_);
     destroySh(shRestirGiInit_); destroySh(shRestirGiReuse_);
     destroySh(shDof_);
     destroySh(shToneMap_); destroySh(shPresentVs_); destroySh(shPresentFs_);
@@ -624,6 +644,7 @@ void RenderSession::shutdown() {
     if (neuralParamsBuf_.valid()) { device_.destroyBuffer(neuralParamsBuf_); neuralParamsBuf_ = {}; }
     if (postParamsBuf_.valid()) { device_.destroyBuffer(postParamsBuf_); postParamsBuf_ = {}; }
     if (restirParamsBuf_.valid()) { device_.destroyBuffer(restirParamsBuf_); restirParamsBuf_ = {}; }
+    if (readbackBuf_.valid()) { device_.destroyBuffer(readbackBuf_); readbackBuf_ = {}; readbackBytes_ = 0; }
     initialized_ = false;
 }
 
@@ -739,12 +760,13 @@ Status RenderSession::ensureResolutionResources(u32 width, u32 height, bool upsc
     }
     if (ndlPaths) {
         if (auto st = makeBuf(numPixels * (quality ? sizeof(cyndl::QualitySurface) : sizeof(cyndl::GBuffer)), "RayXel.Ndl.Surface", ndlBuffers_.gbuffer); !st) return st;
-        if (auto st = makeBuf(std::min(ndlPaths, neural::NdlSettings::maxPoints) * (quality ? sizeof(cyndl::QualitySample) : sizeof(cyndl::Sample)), "RayXel.Ndl.Samples", ndlBuffers_.samples); !st) return st;
+        const u64 ndlTargets = std::min<u64>(ndlPaths, std::max<u64>(numPixels, neural::NdlSettings::maxPoints));
+        if (auto st = makeBuf(ndlTargets * (quality ? sizeof(cyndl::QualitySample) : sizeof(cyndl::Sample)), "RayXel.Ndl.Samples", ndlBuffers_.samples); !st) return st;
         if (auto st = makeBuf(numPixels * sizeof(cyndl::Pixel), "RayXel.Ndl.HDR", ndlBuffers_.hdr); !st) return st;
         if (auto st = makeBuf(numPixels * (quality ? sizeof(cyndl::Radiance) : sizeof(cyndl::Lobes)), "RayXel.Ndl.Lobes", ndlBuffers_.lobes); !st) return st;
     }
     if (guided) {
-        if (auto st = makeBuf(neural::NdlSettings::maxPoints * sizeof(cyndl::Vec3), "RayXel.Ndl.Direct", ndlBuffers_.direct); !st) return st;
+        if (auto st = makeBuf(std::min<u64>(ndlPaths, std::max<u64>(numPixels, neural::NdlSettings::maxPoints)) * sizeof(cyndl::Vec3), "RayXel.Ndl.Direct", ndlBuffers_.direct); !st) return st;
         if (auto st = makeBuf(numPixels * sizeof(cyndl::IndirectGuide), "RayXel.Ndl.Guide", ndlBuffers_.guide); !st) return st;
         if (auto st = makeBuf(kNdlProbes * 6ull * 32, "RayXel.Ndl.Probes", ndlBuffers_.probes); !st) return st;
         const u64 blocks = ((tw + 1ull) / 2) * ((th + 1ull) / 2);
@@ -861,9 +883,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         const u64 pixels = static_cast<u64>(settings.width) * settings.height;
         if (pixels > 65535ull * 128ull || settings.width > 65535u || settings.height > 65535u)
             return Status::error(StatusCode::InvalidArgument, "Image exceeds CyNDL dispatch limits");
-        const u64 requested = settings.ndl.points ? settings.ndl.points : (pixels * 15ull + 999ull) / 1000ull;
-        const auto points = std::min<u64>({pixels, requested, neural::NdlSettings::maxPoints});
-        ndlPaths = static_cast<u32>(points) * settings.ndl.spp;
+        ndlPaths = settings.ndl.tracedPoints(pixels) * settings.ndl.spp;
         if (!pipeNdlGbuffer_.valid()) {
             if (auto st = loadComputePipeline("lighting/NdlGbuffer.cs.spv", "csNdlGbuffer",
                                               "RayXel.CyNDL.Gbuffer", shNdlGbuffer_, pipeNdlGbuffer_); !st) return st;
@@ -883,14 +903,6 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         return Status::error(StatusCode::UnsupportedFeature, "Neural ReSTIR PT requires an initialized NeuralHub");
     if (settings.enableRestirPt && (settings.ptCandidates < 1u || settings.ptCandidates > 4u))
         return Status::error(StatusCode::InvalidArgument, "ReSTIR PT expects 1..4 fresh candidates");
-    if (settings.enableRestirPt && !batchedPt && !pipePtTemporal_.valid()) {
-        if (auto st = loadComputePipeline("realtime/RestirPtInitialTemporal.cs.spv", "csRestirPtInitialTemporal",
-                                         "RayXel.ReSTIR.PtTemporal", shPtTemporal_, pipePtTemporal_); !st) return st;
-    }
-    if (settings.enableRestirPt && !batchedPt && !pipePtSpatial_.valid()) {
-        if (auto st = loadComputePipeline("realtime/RestirPtSpatialResample.cs.spv", "csRestirPtSpatialResample",
-                                         "RayXel.ReSTIR.PtSpatial", shPtSpatial_, pipePtSpatial_); !st) return st;
-    }
     const bool upscale = settings.neural.nkpUpscale;
     if (settings.randomWalkSss && (settings.neural.enableBssrdf || (useRestir && !settings.enableRestirPt)))
         return Status::error(StatusCode::InvalidArgument, "Random walk SSS requires Wavefront or ReSTIR PT without CyBSSRDF");
@@ -992,23 +1004,47 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     auto bindRes = scene.syncToGpu(settings.width, settings.height, &sceneChanged);
     if (!bindRes) return bindRes.status();
     const scene::GpuSceneBindings& sb = bindRes.value();
+    const bool sun = sb.simpleDirectional;
+    auto& temporalPipe = sun ? pipePtSunTemporal_ : pipePtTemporal_;
+    auto& spatialPipe = sun ? pipePtSunSpatial_ : pipePtSpatial_;
+    if (settings.enableRestirPt && !batchedPt) {
+        if (!temporalPipe.valid()) {
+            auto st = loadComputePipeline(sun ? "realtime/RestirPtSunTemporal.cs.spv"
+                                              : "realtime/RestirPtInitialTemporal.cs.spv",
+                "csRestirPtInitialTemporal", "RayXel.ReSTIR.PtTemporal",
+                sun ? shPtSunTemporal_ : shPtTemporal_, temporalPipe);
+            if (!st) return st;
+        }
+        if (!spatialPipe.valid()) {
+            auto st = loadComputePipeline(sun ? "realtime/RestirPtSunSpatial.cs.spv"
+                                              : "realtime/RestirPtSpatialResample.cs.spv",
+                "csRestirPtSpatialResample", "RayXel.ReSTIR.PtSpatial",
+                sun ? shPtSunSpatial_ : shPtSpatial_, spatialPipe);
+            if (!st) return st;
+        }
+    }
 
     const u32 maxBounces = std::clamp(settings.maxBounces, 1u, 32u);
+    // Coverage and particle sheets take a vertex of the path, not a bounce.
+    const u32 pathVertices = maxBounces + (sb.straightSheets ? kStraightSheets : 0u);
     const u32 samplesPerStep = (useRestir || ndl) ? 1u : std::clamp(settings.samplesPerStep, 1u, 16u);
     const u32 numPixels = traceWidth_ * traceHeight_;
     const auto jitter = upscale ? cynkp::haltonJitter2D(stats_.frameIndex) : cynkp::Vec2{};
 
     // One output sample, up to 7 serial path evaluations. Reuse the same queues
     // and inference buffers for each fresh, temporal and spatial candidate.
-    const u32 ndlTrain = n.freezeWeights ? 0u : ndlPaths;
-    const u32 probePaths = guided && ndlTrain ? kNdlProbePaths : 0u;
+    // The correction also traces paths while the weights are frozen.
+    const u32 ndlTrain = n.freezeWeights && !settings.ndl.corrected() ? 0u : ndlPaths;
+    const u32 probePaths = guided && ndlTrain && !n.freezeWeights ? kNdlProbePaths : 0u;
     const u32 ndlPoints = ndlTrain ? ndlTrain / settings.ndl.spp : 0u;
+    const u32 ndlLearned = n.freezeWeights ? 0u
+        : std::min(ndlPoints, settings.ndl.trainingPoints(static_cast<u64>(settings.width) * settings.height));
     u32 ndlFrame = 0;
     const u32 pathBatches = batchedPt ? settings.ptCandidates + 3u : samplesPerStep;
     if (ndl) {
-        if (auto st = neuralHub_->ensureNdl(&scene, sb.contentVersion, settings.width, settings.height,
+        if (auto st = neuralHub_->ensureNdl(&scene, sb.worldVersion, settings.width, settings.height,
                                              settings.ndlScale, settings.ndl); !st) return st;
-        ndlFrame = static_cast<u32>(neuralHub_->info().ndlFrames);
+        ndlFrame = static_cast<u32>(neuralHub_->info().ndlTraced);
     }
     const bool hasNeural = transport && neuralHub_ && neuralHub_->isInitialized();
     u32 neuralMask = 0u;
@@ -1024,8 +1060,30 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         if (settings.neural.enableBssrdf) neuralMask |= (1u << 8u);
         if (settings.neural.enableBssrdf && settings.neural.bssrdfBurleyFallback) neuralMask |= (1u << 9u);
         if (Status st = neuralHub_->ensureSessionsFor(settings.neural); !st) return st;
-        if (Status st = neuralHub_->ensurePixelCapacity(numPixels); !st) return st;
+        if (Status st = neuralHub_->ensurePixelCapacity(numPixels, settings.neural); !st) return st;
     }
+
+    // CyNM networks shade in the wavefront kernel only. ReSTIR and CyNDL use the analytic fallback.
+    u64 neuralMaterials = 0ull;
+    const auto materialNets = scene.neuralMaterials();
+    if (!materialNets.empty() && n.enableMaterials && !ndl && !useRestir && neuralHub_ &&
+        neuralHub_->isInitialized() && failedMaterials_ != sb.contentVersion) {
+        Status st = Status::ok();
+        if (!pipeShadeNeural_.valid())
+            st = loadComputePipeline("wavefront/WavefrontShadeSurfaceNeural.cs.spv", "csWavefrontShadeSurface",
+                                     "RayXel.WF.ShadeNeural", shShadeNeural_, pipeShadeNeural_);
+        if (st) {
+            auto table = neuralHub_->ensureMaterials(materialNets);
+            if (table) neuralMaterials = table.value();
+            else st = table.status();
+        }
+        if (!st) {
+            // A missing network must not stop the render: these materials keep their OpenPBR look.
+            detail::log(LogLevel::Warning, "CyNM materials disabled: %s", st.message.c_str());
+            failedMaterials_ = sb.contentVersion;
+        }
+    }
+    if (neuralMaterials) neuralMask |= (1u << 13u);
 
     if (ndl) neuralMask |= (1u << 12u);
     if (useRestir) neuralMask |= (1u << 10u);
@@ -1043,22 +1101,26 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     }
 
     // Camera motion restarts progressive samples, but keeps reprojection history.
-    const bool resetHistory = lensChanged || forceReset_ || settings.resetAccumulation || lastScene_ != &scene ||
+    const bool contentEdited = lastScene_ == &scene && sb.contentVersion != lastContentVersion_;
+    const bool otherReset = lensChanged || forceReset_ || settings.resetAccumulation || lastScene_ != &scene ||
                               (settings.enableRestirPt && (settings.ptCandidates != lastPtCandidates_ || settings.ptMis != lastPtMis_)) ||
                               (settings.neural.enableNrc && settings.neural.nrcCacheBounce != lastNrcBounce_) ||
-                              sb.contentVersion != lastContentVersion_ || maxBounces != lastMaxBounces_ ||
+                              sb.worldVersion != lastWorldVersion_ || maxBounces != lastMaxBounces_ ||
                               std::abs(settings.fireflyClamp - lastFireflyClamp_) > 1e-6f ||
                               settings.randomWalkSss != lastRandomWalkSss_ ||
                               settings.indirectClamp != lastIndirectClamp_ || neuralMask != lastNeuralMask_;
+    const bool resetHistory = otherReset || contentEdited;
     const bool reuseProbes = guided && ndlProbesValid_ && ndlFrame != 0 && !forceReset_ &&
                              lastScene_ == &scene && sb.contentVersion == lastContentVersion_ &&
                              maxBounces == lastMaxBounces_ && settings.randomWalkSss == lastRandomWalkSss_;
     const bool ndlResolveTemporal = ndl && settings.ndl.temporal && (!quality || guided);
     const bool ndlScreen = ndl && settings.ndl.screenLighting();
-    const bool resetNdlHistory = ndl && (resetHistory || ndlFrame != stats_.ndlFrames ||
+    // CyNDL Game follows an edit through QualityFrame::lightingChange, which keeps its surface history.
+    const bool resetNdlHistory = ndl && ((guided ? otherReset : resetHistory) || ndlFrame != lastNdlTraced_ ||
         settings.ndlScale != lastNdlScale_ || settings.ndl.temporal != lastNdl_.temporal ||
         settings.ndl.profile != lastNdl_.profile || settings.ndl.model != lastNdl_.model ||
-        (guided && settings.ndl.grid != lastNdl_.grid) || n.freezeWeights != lastNdlFrozen_);
+        (guided && (settings.ndl.grid != lastNdl_.grid || settings.ndl.correction != lastNdl_.correction)) ||
+        n.freezeWeights != lastNdlFrozen_);
     // A lens change invalidates temporal history. The Game reconstruction
     // also runs a spatial filter, so present the raw first frame while priming it.
     const bool ndlProcessed = ndlScreen || (ndlResolveTemporal && (!guided || !resetNdlHistory));
@@ -1123,6 +1185,11 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                 postMask != lastPostMask_ || !oidnBackend_.empty();
             dof.history = restart ? 1u : std::min(lastDof_.history + 1u, ndl ? 24u : 128u);
         }
+    }
+    // Continuous motion is a series of small changes; a single edit may be a lamp switched on.
+    const f32 lightingChange = !contentEdited ? 0.0f : contentEdited_ ? 0.25f : 1.0f;
+    if (contentEdited && hasNeural) {
+        if (Status st = neuralHub_->notifySceneChange(lightingChange); !st) return st;
     }
     if (resetHistory) restirHistoryValid_ = false;
     if (capture || resetHistory || sceneChanged || lastSceneVersion_ != sb.sceneVersion || useRestir || upscale || ndl)
@@ -1252,6 +1319,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
             p.width = traceWidth_;
             p.height = traceHeight_;
             p.lightCount = sb.lightCount;
+            p.areaLightCount = sb.areaLightCount;
             p.tlasIndex = sb.tlasBindlessIndex;
             p.maxBounces = maxBounces;
             p.sampleIndex = batchedPt ? s : stats_.accumulatedSamples + s;
@@ -1288,6 +1356,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                 }
                 p.sampleIndex = ndlFrame;
             }
+            p.neuralMaterials = neuralMaterials;
             p.frameIndex = ndl ? ndlFrame : stats_.frameIndex;
             p.lensFrame = stats_.frameIndex;
             if(capture){
@@ -1347,6 +1416,8 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         rp.width = traceWidth_;
         rp.height = traceHeight_;
         rp.lightCount = sb.lightCount;
+        rp.areaLightCount = sb.areaLightCount;
+        rp.straightSheets = sb.straightSheets ? kStraightSheets : 0u;
         rp.tlasIndex = sb.tlasBindlessIndex;
         rp.frameIndex = stats_.frameIndex;
         rp.historyValid = restirHistoryValid_ ? 1u : 0u;
@@ -1500,8 +1571,8 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         };
         runRestir(pipeRestirGbuf_);
         if (settings.enableRestirPt) {
-            runRestir(pipePtTemporal_);
-            runRestir(pipePtSpatial_);
+            runRestir(temporalPipe);
+            runRestir(spatialPipe);
         } else {
             runRestir(pipeRestirDiInit_);
             runRestir(pipeRestirDiReuse_);
@@ -1548,7 +1619,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
             addComputeToComputeAndIndirectBarrier(*cmd);
 
             // 2. Wavefront Bounce Loop
-            for (u32 bounce = 0u; bounce < maxBounces; ++bounce) {
+            for (u32 bounce = 0u; bounce < pathVertices; ++bounce) {
                 const u64 pCur = ((bounce & 1u) == 0u) ? pEven : pOdd;
 
                 // Prep Intersect indirect args & reset miss/hit/shadow/next counters
@@ -1593,7 +1664,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                 cmd->pushConstants(pCur);
                 cmd->dispatchIndirect(countersBuf_, offsetof(GpuWavefrontCounters, missCmd));
 
-                cmd->bindComputePipeline(pipeShadeSurf_);
+                cmd->bindComputePipeline(neuralMaterials ? pipeShadeNeural_ : pipeShadeSurf_);
                 cmd->pushConstants(pCur);
                 cmd->dispatchIndirect(countersBuf_, offsetof(GpuWavefrontCounters, surfaceCmd));
                 addComputeToComputeAndIndirectBarrier(*cmd);
@@ -1661,7 +1732,8 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         const float spread = ndlScreen ? 2.f * std::tan(std::clamp(scene.camera().verticalFovDeg, 1.f, 175.f)
                                                        * (3.141592654f / 360.f)) / float(settings.height) : 0.f;
         if (auto st = neuralHub_->recordNdl(*cmd, ndlBuffers_, settings.width, settings.height,
-                                             settings.ndlScale, ndlPoints, settings.ndl.steps, spread); !st) return st;
+                                             settings.ndlScale, ndlPoints, ndlLearned, settings.ndl.steps, spread,
+                                             lightingChange); !st) return st;
         addComputeToComputeAndIndirectBarrier(*cmd);
         stamp(4);
         dispatchNdl(pipeNdlResolve_, gx8, gy8);
@@ -1675,8 +1747,10 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         cmd->dispatch(outX, outY, 1u);
         addComputeToComputeAndIndirectBarrier(*cmd);
 
+        const neural::PostProcessView view{sb.camera, settings.exposure * scene.camera().exposure,
+                                           jitter.x, jitter.y, resetPostHist};
         if (Status st = neuralHub_->recordPostProcess(*cmd, settings.width, settings.height,
-                                                      settings.neural, resetPostHist, jitter.x, jitter.y); !st) {
+                                                      settings.neural, view); !st) {
             return st;
         }
         addComputeToComputeAndIndirectBarrier(*cmd);
@@ -1727,6 +1801,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         tpc.exposure = settings.exposure * scene.camera().exposure;
         tpc.upscale = upscale;
         tpc.pad1 = 0u;
+        lastToneMapPass_ = std::bit_cast<decltype(lastToneMapPass_)>(tpc);
 
         cmd->bindComputePipeline(pipeToneMap_);
         cmd->pushConstants(tpc);
@@ -1778,6 +1853,9 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     lastRandomWalkSss_ = settings.randomWalkSss;
     lastScene_ = &scene;
     lastContentVersion_ = sb.contentVersion;
+    lastWorldVersion_ = sb.worldVersion;
+    contentEdited_ = contentEdited;
+    stats_.neuralMaterials = neuralMaterials ? static_cast<u32>(materialNets.size()) : 0u;
     lastSceneVersion_ = sb.sceneVersion;
     lastNeuralMask_ = neuralMask;
     lastPostMask_ = postMask;
@@ -1789,17 +1867,21 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     lastAperture_ = camera.apertureRadius;
     lastUsedPostProcess_ = hasPost || ndlProcessed;
     oidnBackend_.clear();
-    lastExposure_ = settings.exposure * scene.camera().exposure;
+    lastCameraExposure_ = scene.camera().exposure;
+    lastExposure_ = settings.exposure * lastCameraExposure_;
     lastToneMap_ = settings.toneMap;
     lastDisplayAov_ = settings.displayAov;
     hasInterpolatedFrame_ = hasPost && !resetPostHist && settings.displayAov == AovType::Combined &&
                             neuralHub_->hasInterpolatedFrame();
-    stats_.ndlTrainingPaths = ndlTrain;
+    stats_.ndlTracedPaths = ndlTrain;
+    stats_.ndlTrainingPaths = n.freezeWeights ? 0u : ndlTrain;
     stats_.ndlProbePaths = probePaths;
-    stats_.ndlPoints = ndl ? ndlPaths / settings.ndl.spp : 0u;
+    stats_.ndlPoints = ndl ? settings.ndl.trainingPoints(static_cast<u64>(settings.width) * settings.height) : 0u;
     const auto ndlInfo = ndl ? neuralHub_->info() : neural::NeuralHubInfo{};
     stats_.ndlUpdates = ndlInfo.ndlUpdates;
     stats_.ndlFrames = ndlInfo.ndlFrames;
+    stats_.ndlPretrained = ndlInfo.ndlPretrained;
+    lastNdlTraced_ = static_cast<u32>(ndlInfo.ndlTraced);
     stats_.stableFrames = stableFrames;
     stats_.accumulatedSamples += samplesPerStep;
     stats_.frameIndex += 1u;
@@ -1859,6 +1941,34 @@ Status RenderSession::publishOidn(const std::vector<f32>& rgba) {
     cmd->pushConstants(tpc);
     cmd->dispatch((allocWidth_ + 7) / 8, (allocHeight_ + 7) / 8, 1);
     return device_.submitAndWait(std::move(cmd));
+}
+
+Status RenderSession::setDisplay(AovType aov, ToneMapOperator toneMap, f32 exposure) {
+    if (!stats_.accumulatedSamples || !displayTex_.valid())
+        return Status::error(StatusCode::GraphInvalidState, "Nothing rendered to display");
+    if (static_cast<u32>(aov) > static_cast<u32>(AovType::RawCombined) ||
+        static_cast<u32>(toneMap) > static_cast<u32>(ToneMapOperator::Filmic) || !std::isfinite(exposure) || exposure < 0.0f)
+        return Status::error(StatusCode::InvalidArgument, "Invalid display view, tone mapping or exposure");
+    auto src = device_.textureInfo(aovTexture(aov));
+    if (!src) return src.status();
+    auto tpc = std::bit_cast<ToneMapPushConstants>(lastToneMapPass_);
+    // The other views have an index of their own in the pass.
+    if (aov == AovType::Combined || aov >= AovType::Cryptomatte) tpc.accumHdrIndex = src.value().bindlessStorageIndex;
+    tpc.aovViewMode = static_cast<u32>(aov);
+    tpc.toneMapOp = static_cast<u32>(toneMap);
+    tpc.exposure = exposure * lastCameraExposure_;
+    auto list = device_.beginCommandList(rhi::QueueType::Graphics);
+    if (!list) return list.status();
+    auto cmd = list.takeValue();
+    cmd->bindComputePipeline(pipeToneMap_);
+    cmd->pushConstants(tpc);
+    cmd->dispatch((allocWidth_ + 7) / 8, (allocHeight_ + 7) / 8, 1);
+    if (auto st = device_.submitAndWait(std::move(cmd)); !st) return st;
+    lastDisplayAov_ = aov;
+    lastToneMap_ = toneMap;
+    lastExposure_ = tpc.exposure;
+    hasInterpolatedFrame_ = false;
+    return Status::ok();
 }
 
 Status RenderSession::presentToSwapchain(rhi::Swapchain& swapchain, f32 rawSplit) {
@@ -1922,7 +2032,8 @@ Status RenderSession::presentTexture(rhi::Swapchain& swapchain, rhi::TextureHand
 
         rhi::TextureBarrierDesc tbDst{};
         tbDst.texture = acq.texture;
-        tbDst.srcStage = rhi::PipelineStage::TopOfPipe;
+        // Chains with the semaphore of the acquire: the transition must not start before it.
+        tbDst.srcStage = rhi::PipelineStage::ColorAttachmentOutput;
         tbDst.srcAccess = rhi::AccessFlags::None;
         tbDst.dstStage = rhi::PipelineStage::ColorAttachmentOutput;
         tbDst.dstAccess = rhi::AccessFlags::ColorAttachmentWrite;
@@ -1985,9 +2096,8 @@ Status RenderSession::presentTexture(rhi::Swapchain& swapchain, rhi::TextureHand
         cmd->pipelineBarrier(b);
     }
 
-    if (Status st = device_.submitAndWait(std::move(cmd)); !st) {
-        return st;
-    }
+    // Nothing on the CPU depends on this copy: the next step waits for the queue anyway.
+    if (auto submitted = device_.submit(std::move(cmd)); !submitted) return submitted.status();
     return swapchain.present(acq.imageIndex);
 }
 
@@ -2025,71 +2135,91 @@ Status RenderSession::readInterpolatedRgba8(std::vector<u8>& outRgba8) {
     return readTextureRgba8(interpolatedDisplay_, outRgba8);
 }
 
+Status RenderSession::readDisplayRgba8(std::span<u8> outRgba8) { return readTextureRgba8(displayTex_, outRgba8); }
+
 Status RenderSession::readTextureRgba8(rhi::TextureHandle texture, std::vector<u8>& outRgba8) {
-    if (!texture.valid() || allocWidth_ == 0u || allocHeight_ == 0u) {
+    outRgba8.resize(static_cast<std::size_t>(allocWidth_) * allocHeight_ * 4u);
+    return readTextureRgba8(texture, std::span<u8>(outRgba8));
+}
+
+Status RenderSession::readTextureRgba8(rhi::TextureHandle texture, std::span<u8> outRgba8) {
+    if (!texture.valid() || allocWidth_ == 0u || allocHeight_ == 0u)
         return Status::error(StatusCode::GraphInvalidState, "No rendered display texture");
+    if (outRgba8.size() != static_cast<std::size_t>(allocWidth_) * allocHeight_ * 4u)
+        return Status::error(StatusCode::InvalidArgument, "Display buffer of the wrong size");
+    return readback(texture, {allocWidth_, allocHeight_}, outRgba8.data(), outRgba8.size());
+}
+
+// Copies a General-layout texture to the CPU through a buffer kept between calls.
+Status RenderSession::readback(rhi::TextureHandle texture, Extent2D extent, void* dst, u64 bytes) {
+    if (readbackBytes_ < bytes) {
+        if (readbackBuf_.valid()) device_.destroyBuffer(readbackBuf_);
+        readbackBuf_ = {};
+        readbackBytes_ = 0;
+        rhi::BufferDesc desc{};
+        desc.size = bytes;
+        desc.usage = rhi::BufferUsage::TransferDst;
+        desc.memory = rhi::MemoryUsage::GpuToCpu;
+        desc.registerBindless = false;
+        desc.debugName = "RayXel.Readback";
+        auto created = device_.createBuffer(desc);
+        if (!created) return created.status();
+        readbackBuf_ = created.value();
+        readbackBytes_ = bytes;
     }
-    const u64 bytes = static_cast<u64>(allocWidth_) * static_cast<u64>(allocHeight_) * 4ull;
-    rhi::BufferDesc rbDesc{};
-    rbDesc.size = bytes;
-    rbDesc.usage = rhi::BufferUsage::TransferDst;
-    rbDesc.memory = rhi::MemoryUsage::GpuToCpu;
-    rbDesc.registerBindless = false;
-    rbDesc.debugName = "RayXel.ReadbackRgba8";
-    auto rbRes = device_.createBuffer(rbDesc);
-    if (!rbRes) return rbRes.status();
-    const rhi::BufferHandle rb = rbRes.value();
+    auto list = device_.beginCommandList(rhi::QueueType::Graphics);
+    if (!list) return list.status();
+    auto cmd = list.takeValue();
 
-    auto cmdRes = device_.beginCommandList(rhi::QueueType::Graphics);
-    if (!cmdRes) { device_.destroyBuffer(rb); return cmdRes.status(); }
-    auto cmd = cmdRes.takeValue();
+    rhi::TextureBarrierDesc tb{};
+    tb.texture = texture;
+    tb.srcStage = rhi::PipelineStage::ComputeShader;
+    tb.srcAccess = rhi::AccessFlags::ShaderWrite;
+    tb.dstStage = rhi::PipelineStage::Transfer;
+    tb.dstAccess = rhi::AccessFlags::TransferRead;
+    tb.oldLayout = rhi::TextureLayout::General;
+    tb.newLayout = rhi::TextureLayout::TransferSrc;
+    rhi::BarrierBatch toCopy{};
+    toCopy.textureBarriers.push_back(tb);
+    cmd->pipelineBarrier(toCopy);
 
-    {
-        rhi::BarrierBatch b{};
-        rhi::TextureBarrierDesc tb{};
-        tb.texture = texture;
-        tb.srcStage = rhi::PipelineStage::ComputeShader;
-        tb.srcAccess = rhi::AccessFlags::ShaderWrite;
-        tb.dstStage = rhi::PipelineStage::Transfer;
-        tb.dstAccess = rhi::AccessFlags::TransferRead;
-        tb.oldLayout = rhi::TextureLayout::General;
-        tb.newLayout = rhi::TextureLayout::TransferSrc;
-        b.textureBarriers.push_back(tb);
-        cmd->pipelineBarrier(b);
+    rhi::BufferTextureCopyRegion region{};
+    region.textureExtent = {extent.width, extent.height, 1u};
+    cmd->copyTextureToBuffer(texture, rhi::TextureLayout::TransferSrc, readbackBuf_, region);
+
+    std::swap(tb.srcStage, tb.dstStage);
+    std::swap(tb.oldLayout, tb.newLayout);
+    tb.srcAccess = rhi::AccessFlags::TransferRead;
+    tb.dstAccess = rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite;
+    rhi::BarrierBatch toShader{};
+    toShader.textureBarriers.push_back(tb);
+    cmd->pipelineBarrier(toShader);
+
+    if (Status st = device_.submitAndWait(std::move(cmd)); !st) return st;
+    return device_.readBuffer(readbackBuf_, dst, bytes);
+}
+
+// Neighbouring pixels mostly show the same object: hash its name once per run.
+static f32 cryptomatteId(u32 id, u32& lastId, f32& lastHash) {
+    if (id != lastId) {
+        lastId = id;
+        lastHash = io::cryptomatteIdFloat(id);
     }
-
-    rhi::BufferTextureCopyRegion reg{};
-    reg.textureExtent = {allocWidth_, allocHeight_, 1u};
-    cmd->copyTextureToBuffer(texture, rhi::TextureLayout::TransferSrc, rb, reg);
-
-    {
-        rhi::BarrierBatch b{};
-        rhi::TextureBarrierDesc tb{};
-        tb.texture = texture;
-        tb.srcStage = rhi::PipelineStage::Transfer;
-        tb.srcAccess = rhi::AccessFlags::TransferRead;
-        tb.dstStage = rhi::PipelineStage::ComputeShader;
-        tb.dstAccess = rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite;
-        tb.oldLayout = rhi::TextureLayout::TransferSrc;
-        tb.newLayout = rhi::TextureLayout::General;
-        b.textureBarriers.push_back(tb);
-        cmd->pipelineBarrier(b);
-    }
-
-    Status st = device_.submitAndWait(std::move(cmd));
-    if (st) {
-        outRgba8.resize(static_cast<std::size_t>(bytes));
-        st = device_.readBuffer(rb, outRgba8.data(), bytes);
-    }
-    device_.destroyBuffer(rb);
-    return st;
+    return lastHash;
 }
 
 Status RenderSession::readAovRgba32f(AovType aov, std::vector<f32>& outRgba32f) {
+    outRgba32f.resize(static_cast<std::size_t>(allocWidth_) * allocHeight_ * 4u);
+    return readAovRgba32f(aov, std::span<f32>(outRgba32f));
+}
+
+Status RenderSession::readAovRgba32f(AovType aov, std::span<f32> outRgba32f) {
     if (auto st = readRawAov(aov, outRgba32f); !st) return st;
     if (aov == AovType::Cryptomatte) {
+        u32 lastId[2] = {};
+        f32 lastHash[2] = {};
         for (std::size_t i = 0; i < outRgba32f.size(); i += 2)
-            outRgba32f[i] = io::cryptomatteIdFloat(std::bit_cast<u32>(outRgba32f[i]));
+            outRgba32f[i] = cryptomatteId(std::bit_cast<u32>(outRgba32f[i]), lastId[i / 2 % 2], lastHash[i / 2 % 2]);
     } else if (aov == AovType::Depth) {
         for (std::size_t i = 0; i < outRgba32f.size(); i += 4)
             outRgba32f[i] = outRgba32f[i+1] = outRgba32f[i+2] = outRgba32f[i+3];
@@ -2098,83 +2228,37 @@ Status RenderSession::readAovRgba32f(AovType aov, std::vector<f32>& outRgba32f) 
 }
 
 Status RenderSession::readRawAov(AovType aov, std::vector<f32>& outRgba32f, bool beforeDof) {
+    outRgba32f.resize(static_cast<std::size_t>(allocWidth_) * allocHeight_ * 4u);
+    return readRawAov(aov, std::span<f32>(outRgba32f), beforeDof);
+}
+
+Status RenderSession::readRawAov(AovType aov, std::span<f32> out, bool beforeDof) {
     const auto tex = beforeDof && aov == AovType::Combined && dofResolved_ && !lastDof_.history
         ? (lastUsedPostProcess_ ? reconstructedHdrTex_ : accumHdrTex_) : aovTexture(aov);
-    if (!tex.valid() || allocWidth_ == 0u || allocHeight_ == 0u) {
+    if (!tex.valid() || allocWidth_ == 0u || allocHeight_ == 0u)
         return Status::error(StatusCode::GraphInvalidState, "No rendered AOV texture");
-    }
+    if (out.size() != static_cast<std::size_t>(allocWidth_) * allocHeight_ * 4u)
+        return Status::error(StatusCode::InvalidArgument, "AOV buffer of the wrong size");
     const bool full = (aov == AovType::Combined && (dofResolved_ || lastUsedPostProcess_ || !oidnBackend_.empty()));
     const u32 w = full ? allocWidth_ : traceWidth_;
     const u32 h = full ? allocHeight_ : traceHeight_;
-    const u64 bytes = static_cast<u64>(w) * static_cast<u64>(h) * 4ull * sizeof(f32);
-    rhi::BufferDesc rbDesc{};
-    rbDesc.size = bytes;
-    rbDesc.usage = rhi::BufferUsage::TransferDst;
-    rbDesc.memory = rhi::MemoryUsage::GpuToCpu;
-    rbDesc.registerBindless = false;
-    rbDesc.debugName = "RayXel.ReadbackRgba32f";
-    auto rbRes = device_.createBuffer(rbDesc);
-    if (!rbRes) return rbRes.status();
-    const rhi::BufferHandle rb = rbRes.value();
-
-    auto cmdRes = device_.beginCommandList(rhi::QueueType::Graphics);
-    if (!cmdRes) { device_.destroyBuffer(rb); return cmdRes.status(); }
-    auto cmd = cmdRes.takeValue();
-
-    {
-        rhi::BarrierBatch b{};
-        rhi::TextureBarrierDesc tb{};
-        tb.texture = tex;
-        tb.srcStage = rhi::PipelineStage::ComputeShader;
-        tb.srcAccess = rhi::AccessFlags::ShaderWrite;
-        tb.dstStage = rhi::PipelineStage::Transfer;
-        tb.dstAccess = rhi::AccessFlags::TransferRead;
-        tb.oldLayout = rhi::TextureLayout::General;
-        tb.newLayout = rhi::TextureLayout::TransferSrc;
-        b.textureBarriers.push_back(tb);
-        cmd->pipelineBarrier(b);
+    if (Status st = readback(tex, {w, h}, out.data(), static_cast<u64>(w) * h * 4u * sizeof(f32)); !st) return st;
+    if (w != allocWidth_ || h != allocHeight_) {
+        // Replicate a half-resolution pass in place, from the end: a pixel never lands on one still to read.
+        for (std::size_t y = allocHeight_; y-- > 0u;)
+            for (std::size_t x = allocWidth_; x-- > 0u;) {
+                const std::size_t src = (y / 2u * w + x / 2u) * 4u, dst = (y * allocWidth_ + x) * 4u;
+                for (std::size_t c = 0u; c < 4u; ++c) out[dst + c] = out[src + c];
+            }
     }
-
-    rhi::BufferTextureCopyRegion reg{};
-    reg.textureExtent = {w, h, 1u};
-    cmd->copyTextureToBuffer(tex, rhi::TextureLayout::TransferSrc, rb, reg);
-
-    {
-        rhi::BarrierBatch b{};
-        rhi::TextureBarrierDesc tb{};
-        tb.texture = tex;
-        tb.srcStage = rhi::PipelineStage::Transfer;
-        tb.srcAccess = rhi::AccessFlags::TransferRead;
-        tb.dstStage = rhi::PipelineStage::ComputeShader;
-        tb.dstAccess = rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite;
-        tb.oldLayout = rhi::TextureLayout::TransferSrc;
-        tb.newLayout = rhi::TextureLayout::General;
-        b.textureBarriers.push_back(tb);
-        cmd->pipelineBarrier(b);
-    }
-
-    Status st = device_.submitAndWait(std::move(cmd));
-    if (st) {
-        outRgba32f.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
-        st = device_.readBuffer(rb, outRgba32f.data(), bytes);
-    }
-    if (st && (w != allocWidth_ || h != allocHeight_)) {
-        auto src = std::move(outRgba32f);
-        outRgba32f.resize(static_cast<std::size_t>(allocWidth_) * allocHeight_ * 4u);
-        for (u32 y = 0; y < allocHeight_; ++y)
-            for (u32 x = 0; x < allocWidth_; ++x)
-                std::copy_n(&src[((y/2u) * w + x/2u) * 4ull], 4,
-                            &outRgba32f[(y * allocWidth_ + x) * 4ull]);
-    }
-    device_.destroyBuffer(rb);
-    return st;
+    return Status::ok();
 }
 
-Status RenderSession::saveDisplayPpm(std::string_view filePath) {
+Status RenderSession::saveDisplayPpm(const std::filesystem::path& filePath) {
     std::vector<u8> rgba;
     if (Status st = readDisplayRgba8(rgba); !st) return st;
 
-    std::ofstream out(std::filesystem::path(filePath), std::ios::binary);
+    std::ofstream out(filePath, std::ios::binary);
     if (!out) return Status::error(StatusCode::IoError, "Failed to open PPM output");
     out << "P6\n" << allocWidth_ << ' ' << allocHeight_ << "\n255\n";
     std::vector<u8> rgb(static_cast<std::size_t>(allocWidth_) * allocHeight_ * 3u);
@@ -2188,11 +2272,11 @@ Status RenderSession::saveDisplayPpm(std::string_view filePath) {
     return out ? Status::ok() : Status::error(StatusCode::IoError, "Failed writing PPM output");
 }
 
-Status RenderSession::saveCombinedHdr(std::string_view filePath) {
+Status RenderSession::saveCombinedHdr(const std::filesystem::path& filePath) {
     std::vector<f32> rgba;
     if (Status st = readAovRgba32f(AovType::Combined, rgba); !st) return st;
 
-    std::ofstream out(std::filesystem::path(filePath), std::ios::binary);
+    std::ofstream out(filePath, std::ios::binary);
     if (!out) return Status::error(StatusCode::IoError, "Failed to open HDR output");
     out << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << allocHeight_ << " +X " << allocWidth_ << "\n";
     const std::size_t n = static_cast<std::size_t>(allocWidth_) * allocHeight_;
@@ -2204,7 +2288,7 @@ Status RenderSession::saveCombinedHdr(std::string_view filePath) {
     return out ? Status::ok() : Status::error(StatusCode::IoError, "Failed writing HDR output");
 }
 
-Status RenderSession::saveMultiLayerExr(std::string_view filePath) {
+Status RenderSession::saveMultiLayerExr(const std::filesystem::path& filePath) {
     if (allocWidth_ == 0u || allocHeight_ == 0u) {
         return Status::error(StatusCode::GraphInvalidState, "No rendered frame to export as EXR");
     }
@@ -2285,10 +2369,12 @@ Status RenderSession::saveMultiLayerExr(std::string_view filePath) {
 
     if (auto st = readRawAov(AovType::Cryptomatte, layer); !st) return st;
     std::set<u32> uniqueIds;
+    u32 lastId[2] = {};
+    f32 lastHash[2] = {};
     for (std::size_t i = 0; i < layer.size(); i += 2) {
         const u32 id = std::bit_cast<u32>(layer[i]);
-        if (id) uniqueIds.insert(id);
-        layer[i] = io::cryptomatteIdFloat(id);
+        if (id && id != lastId[i / 2 % 2]) uniqueIds.insert(id);
+        layer[i] = cryptomatteId(id, lastId[i / 2 % 2], lastHash[i / 2 % 2]);
     }
     addRgb("CryptoObject00", layer);
     addChan("CryptoObject00.A", layer, 3u);
@@ -2300,7 +2386,7 @@ Status RenderSession::saveMultiLayerExr(std::string_view filePath) {
     img.stringAttributes.push_back({"cryptomatte/3ae39a5/conversion", "uint32_to_float32"});
     img.stringAttributes.push_back({"cryptomatte/3ae39a5/manifest", io::cryptomatteManifestJson(idVec)});
 
-    return io::writeExrFile(std::filesystem::path(filePath), img);
+    return io::writeExrFile(filePath, img);
 }
 
 } // namespace rayxel::render

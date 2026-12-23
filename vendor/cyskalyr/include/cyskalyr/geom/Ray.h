@@ -121,6 +121,9 @@ template <Real T> [[nodiscard]] constexpr T inverseOrInfinity(T value) noexcept 
     if (value == T(0)) {
         return Constants<T>::infinity;
     }
+    if (std::is_constant_evaluated() && T(0.25) * Constants<T>::minPositive >= abs(value)) {
+        return copySign(Constants<T>::infinity, value); // a constant expression may not overflow
+    }
     return T(1) / value;
 }
 #if defined(_MSC_VER) && !defined(__clang__)

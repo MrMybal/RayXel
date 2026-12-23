@@ -1,4 +1,5 @@
 #include "cytexyr/imageio/ImageCodec.h"
+#include "detail/PathText.h"
 #include "detail/Trace.h"
 
 #include "cytexyr/core/Half.h"
@@ -10,7 +11,6 @@
 #include "tinyexr.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,9 +45,14 @@ const char* imageFileFormatName(ImageFileFormat f) noexcept {
 }
 
 ImageFileFormat imageFileFormatFromPath(const std::filesystem::path& path) noexcept {
-    std::string ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::filesystem::path extension = path.extension();
+    std::string ext;
+    for (const auto c : extension.native()) {
+        if (static_cast<std::uint32_t>(c) > 127u) { // none of ours, and maybe not in the code page
+            return ImageFileFormat::automatic;
+        }
+        ext.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+    }
     if (ext == ".png") {
         return ImageFileFormat::png;
     }
@@ -134,12 +139,12 @@ Status writeFileBytes(const std::filesystem::path& path, std::span<const std::ui
     f = std::fopen(path.c_str(), "wb");
 #endif
     if (f == nullptr) {
-        return Status(StatusCode::ioError, "cannot create file: " + path.string());
+        return Status(StatusCode::ioError, "cannot create file: " + detail::pathText(path));
     }
     const bool ok = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
     const bool closed = std::fclose(f) == 0;
     if (!ok || !closed) {
-        return Status(StatusCode::ioError, "short write: " + path.string());
+        return Status(StatusCode::ioError, "short write: " + detail::pathText(path));
     }
     CYTEXYR_TRACE_ADD(writtenBytes, bytes.size());
     return Status::success();
@@ -388,6 +393,20 @@ Status saveWithStb(const Image& image, ImageFileFormat format, std::vector<std::
 
 } // namespace
 
+namespace {
+
+/// Colors that a file without color space stores in sRGB: albedo and ui, except in the formats of
+/// linear or non-color data (float, BC4, BC5).
+bool isColorTexture(TextureUsage usage, PixelFormat format) noexcept {
+    if (usage != TextureUsage::albedo && usage != TextureUsage::ui) {
+        return false;
+    }
+    const PixelFormatInfo& info = pixelFormatInfo(format);
+    return !info.floatingPoint && info.family != BlockFamily::bc4 && info.family != BlockFamily::bc5;
+}
+
+} // namespace
+
 Status loadImageFromMemory(std::span<const std::uint8_t> bytes, Image& out,
                            const ImageLoadOptions& opt) {
     CYTEXYR_TRACE_SCOPE("CyTexyr::loadImageFromMemory");
@@ -416,6 +435,9 @@ Status loadImageFromMemory(std::span<const std::uint8_t> bytes, Image& out,
         CYTEXYR_RETURN_IF_ERROR(detail::imageFromContainer(src, info, image));
         if (format == ImageFileFormat::dds || info.usage == TextureUsage::generic) {
             image.setUsage(opt.usage);
+        }
+        if (!info.colorSpaceStated && isColorTexture(opt.usage, info.format)) {
+            image.setColorSpace(ColorSpace::srgb);
         }
         break;
     }

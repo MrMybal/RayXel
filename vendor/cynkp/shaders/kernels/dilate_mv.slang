@@ -3,6 +3,8 @@
 
 module dilate_mv;
 
+import cynkp;
+
 struct DilateMvPC {
     uint width;
     uint height;
@@ -26,7 +28,7 @@ public void mainDilateMv(uint3 tid : SV_DispatchThreadID) {
     int cx = int(tid.x);
     int cy = int(tid.y);
 
-    float minD = 1e30;
+    float minD = 1e30; // above every sanitized depth: a sky keeps its motion
     float2 bestMv = float2(0.0, 0.0);
 
     [ForceUnroll]
@@ -36,7 +38,7 @@ public void mainDilateMv(uint3 tid : SV_DispatchThreadID) {
         for (int dx = -1; dx <= 1; ++dx) {
             int nx = clamp(cx + dx, 0, iw - 1);
             uint nIdx = uint(ny) * pc.width + uint(nx);
-            float d = gDepth[nIdx];
+            float d = cynkpSanitizeDepth(gDepth[nIdx]);
             if (d < minD) {
                 minD = d;
                 bestMv = gMotionVectors[nIdx];
@@ -45,6 +47,6 @@ public void mainDilateMv(uint3 tid : SV_DispatchThreadID) {
     }
 
     uint idx = tid.y * pc.width + tid.x;
-    gDilatedMv[idx] = bestMv;
+    gDilatedMv[idx] = cynkpSanitizeMotion(bestMv);
     gClosestDepth[idx] = minD;
 }

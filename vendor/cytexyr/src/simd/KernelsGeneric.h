@@ -16,6 +16,13 @@
 #include <cstring>
 
 namespace cytexyr::simd {
+// Everything below is local to the file that includes this header. Each backend is compiled with
+// its own instruction set (/arch:AVX512, /arch:AVX2, -msse2, none...) and instantiates the kernels
+// with ScalarV4 for the tail of a row. With external linkage those instances had one name in every
+// backend object and the linker kept one of them for all: the copy built with AVX-512 could be the
+// one the scalar, SSE2 and AVX2 backends call, on a processor that has no AVX-512. Checked by the
+// cytexyr_simd_linkage test.
+namespace {
 
 struct ScalarV4 {
     struct F {
@@ -264,4 +271,5 @@ inline void weightedSumRowsT(const float* const* rows, const float* weights,
     }
 }
 
+} // namespace
 } // namespace cytexyr::simd

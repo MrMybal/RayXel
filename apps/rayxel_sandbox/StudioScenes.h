@@ -2,7 +2,7 @@
 #include "rayxel/scene/BuiltinScenes.h"
 
 namespace rayxel::app {
-enum class Set : u32 { Showcase, Cornell, Jade, Amber, Porcelain, Orbits, Focus };
+enum class Set : u32 { Showcase, Cornell, Jade, Amber, Porcelain, Orbits, Focus, Materials, Sponza, SponzaBase, Jungle };
 
 struct Shot {
     Set id;
@@ -12,7 +12,8 @@ struct Shot {
     scene::Vec3f eye, aim, front, back;
     float lensMm;
     static constexpr float studioUnit = .24f;
-    float unit() const { return lensMm==0 ? 1.f : studioUnit; }
+    bool imported() const { return id==Set::Sponza || id==Set::SponzaBase || id==Set::Jungle; }
+    float unit() const { return lensMm==0 || imported() ? 1.f : studioUnit; }
 };
 
 inline constexpr Shot shots[]{
@@ -29,7 +30,22 @@ inline constexpr Shot shots[]{
     {Set::Orbits,"orbites",L"Orbites  /  N\u00e9ons et chrome",
         {1.2f,3.9f,9.4f},{0,1.13f,0},{1.63f,.29f,1.05f},{0,1.45f,0},52},
     {Set::Focus,"focus",L"Focus  /  \u00c9chiquier et bokeh",
-        {-.42f,1.72f,6.35f},{0,.61f,0},{-.83f,.898f,.83f},{1.66f,.898f,-1.66f},49}
+        {-.42f,1.72f,6.35f},{0,.61f,0},{-.83f,.898f,.83f},{1.66f,.898f,-1.66f},49},
+    {Set::Materials,"materiaux",L"Mat\u00e9riaux neuronaux  /  Vernis, velours, m\u00e9tal et tissage",
+        {.35f,2.75f,9.3f},{0,.98f,0},{-.62f,.62f,1.45f},{.05f,1.5f,-.95f},52}
+};
+
+// External assets are optional. Both framing and focus marks are in metres.
+inline constexpr Shot intelShots[]{
+    {Set::Sponza,"sponza",L"Intel  /  Sponza  /  Colorful Curtains",
+        {-8.6f,1.54f,-.32f},{-2.3f,2.58f,-.15f},
+        {-5.f,1.f,0.f},{6.f,2.f,1.f},16.5f},
+    {Set::SponzaBase,"sponza-base",L"Intel  /  Sponza  /  Sans rideaux",
+        {-8.6f,1.54f,-.32f},{-2.3f,2.58f,-.15f},
+        {-5.f,1.f,0.f},{6.f,2.f,1.f},16.5f},
+    {Set::Jungle,"jungle",L"Intel  /  Jungle Ruins (zone de la pyramide)",
+        {28.8f,1.385f,43.274f},{24.42f,1.468f,37.814f},
+        {26.f,1.f,40.f},{0.f,7.f,0.f},30.f}
 };
 
 [[nodiscard]] Status loadSet(scene::Scene&, Set);

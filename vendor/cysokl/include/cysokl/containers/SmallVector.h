@@ -61,6 +61,10 @@ struct InlineStorage<T, 0> {
 [[noreturn]] CY_COLD inline void containerOutOfMemory(usize bytes) noexcept {
     CY_PANIC("cysokl container: out of memory (%zu bytes requested)", bytes);
 }
+/// A size whose byte count does not even fit in usize.
+[[noreturn]] CY_COLD inline void containerTooLarge(usize elements, usize elementSize) noexcept {
+    CY_PANIC("cysokl container: out of memory (%zu elements of %zu bytes requested)", elements, elementSize);
+}
 [[noreturn]] CY_COLD inline void containerOutOfRange(usize index, usize size) noexcept {
     CY_PANIC("cysokl container: index %zu out of range (size %zu)", index, size);
 }
@@ -158,6 +162,8 @@ public:
     [[nodiscard]] bool isInline() const noexcept { return data_ == inline_.data(); }
     [[nodiscard]] const A& allocator() const noexcept { return alloc_; }
 
+    /// Exact: the block holds `newCapacity` elements, no more. Before a known number of additions,
+    /// call it once with the total; called before each small addition it would copy everything each time.
     void reserve(usize newCapacity) {
         if (newCapacity > capacity_) {
             reallocate(newCapacity);
@@ -252,7 +258,7 @@ public:
             size_ = count;
             return;
         }
-        reserve(count);
+        growTo(count);
         while (size_ < count) {
             std::construct_at(data_ + size_);
             ++size_;
@@ -267,7 +273,7 @@ public:
         }
         if (count > capacity_) {
             const T copy(value); // `value` may live in this vector
-            reserve(count);
+            growTo(count);
             appendCopies(count - size_, copy);
         } else {
             appendCopies(count - size_, value);
@@ -287,9 +293,7 @@ public:
         if constexpr (std::forward_iterator<It>) {
             reserve(static_cast<usize>(std::distance(first, last)));
         }
-        for (; first != last; ++first) {
-            emplace_back(*first);
-        }
+        appendRange(first, last);
     }
 
     void assign(std::initializer_list<T> init) { assign(init.begin(), init.end()); }
@@ -316,7 +320,7 @@ public:
         const usize index = indexOf(pos);
         const T copy(value);
         const usize oldSize = size_;
-        reserve(size_ + count);
+        growTo(sizeWith(count));
         appendCopies(count, copy);
         std::rotate(data_ + index, data_ + oldSize, data_ + size_);
         return data_ + index;
@@ -328,11 +332,9 @@ public:
         const usize index = indexOf(pos);
         const usize oldSize = size_;
         if constexpr (std::forward_iterator<It>) {
-            reserve(size_ + static_cast<usize>(std::distance(first, last)));
+            growTo(sizeWith(static_cast<usize>(std::distance(first, last))));
         }
-        for (; first != last; ++first) {
-            emplace_back(*first);
-        }
+        appendRange(first, last);
         std::rotate(data_ + index, data_ + oldSize, data_ + size_);
         return data_ + index;
     }
@@ -386,16 +388,38 @@ private:
         return static_cast<usize>(pos - data_);
     }
 
+    /// Makes room for `required` elements in an operation that may be repeated in small steps
+    /// (resize, insert): doubles the heap block, so that n steps cost O(n) and not O(n^2). The first
+    /// heap block has the exact size: a vector that is sized once wastes nothing.
+    void growTo(usize required) {
+        if (required > capacity_) {
+            reallocate(isInline() ? required : grownCapacity(required));
+        }
+    }
+
     [[nodiscard]] usize grownCapacity(usize required) const noexcept {
         if (CY_UNLIKELY(required > max_size())) {
-            detail::containerOutOfMemory(required);
+            detail::containerTooLarge(required, sizeof(T));
         }
         const usize doubled = capacity_ > max_size() / 2 ? max_size() : capacity_ * 2;
         const usize atLeast = doubled > 4 ? doubled : 4;
         return atLeast > required ? atLeast : required;
     }
 
+    /// size() + count; fatal when no vector can be that large (the sum could wrap around).
+    [[nodiscard]] usize sizeWith(usize count) const noexcept {
+        if (CY_UNLIKELY(count > max_size() - size_)) {
+            detail::containerTooLarge(count, sizeof(T));
+        }
+        return size_ + count;
+    }
+
     T* allocateBuffer(usize capacity) const {
+        // Every growth comes through here: a byte count that wraps around would give a small block
+        // with a huge capacity.
+        if (CY_UNLIKELY(capacity > max_size())) {
+            detail::containerTooLarge(capacity, sizeof(T));
+        }
         const usize bytes = capacity * sizeof(T);
         void* mem = alloc_.allocate(bytes, kAlign);
         if (CY_UNLIKELY(mem == nullptr)) {
@@ -447,10 +471,30 @@ private:
         return *element;
     }
 
+    /// Precondition: the capacity holds `count` more elements.
     void appendCopies(usize count, const T& value) {
-        for (usize i = 0; i < count; ++i) {
-            std::construct_at(data_ + size_, value);
-            ++size_;
+        if constexpr (detail::kBulkFillable<T>) {
+            std::uninitialized_fill_n(data_ + size_, count, value);
+            size_ += count;
+        } else {
+            for (usize i = 0; i < count; ++i) {
+                std::construct_at(data_ + size_, value);
+                ++size_;
+            }
+        }
+    }
+
+    /// Precondition, for forward iterators: the capacity holds the whole range.
+    template <typename It>
+    void appendRange(It first, It last) {
+        if constexpr (detail::BulkCopySource<It, T>) {
+            const auto count = static_cast<usize>(last - first);
+            detail::bulkCopy(first, count, data_ + size_);
+            size_ += count;
+        } else {
+            for (; first != last; ++first) {
+                emplace_back(*first);
+            }
         }
     }
 

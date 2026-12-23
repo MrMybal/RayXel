@@ -2,6 +2,7 @@
 #include <iostream>
 #include <cstring>
 #include <fstream>
+#include <random>
 using namespace cyndof;
 #define CHECK(v)                                                                                             \
     do {                                                                                                     \
@@ -16,7 +17,43 @@ template <class F> void reject(F fn) {
     }
     throw std::runtime_error("accepted invalid");
 }
-int main() {
+// A save must never write into the file it replaces: an interruption would leave neither the old model nor
+// the new one. A second link to the old file shows what happens to it.
+void replacing(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto file = dir / "kept.cnd", link = dir / "old.cnd", capture = dir / "kept.cnf", shot = dir / "old.cnf";
+    auto first = makeNetwork(), second = makeNetwork();
+    second.mlpMasterParams()[0] += 1;
+    saveModel(file, Mode::Realtime, first);
+    fs::create_hard_link(file, link);
+    saveModel(file, Mode::Realtime, second);
+    CHECK(loadModel(link, Mode::Realtime).mlpMasterParams() == first.mlpMasterParams());
+    CHECK(loadModel(file, Mode::Realtime).mlpMasterParams() == second.mlpMasterParams());
+    auto a = miniature(4, 1, 1, 1), b = miniature(4, 2, 1, 1);
+    writeCapture(capture, a);
+    fs::create_hard_link(capture, shot);
+    writeCapture(capture, b);
+    CHECK(readCapture(shot).frame.frame == 1 && readCapture(capture).frame.frame == 2);
+    // A save that fails leaves the previous file and no temporary one.
+    fs::create_directory(dir / "folder.cnd");
+    reject([&] { saveModel(dir / "folder.cnd", Mode::Realtime, first); });
+    reject([&] { saveModel(dir / "missing" / "a.cnd", Mode::Realtime, first); });
+    CHECK(std::distance(fs::directory_iterator(dir), {}) == 5);
+}
+int main() try {
+    // Each run has its own directory, so that two runs at once do not share files.
+    const auto dir = std::filesystem::temp_directory_path() / ("cyndof-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir / "replace");
+    std::filesystem::current_path(dir);
+    struct Clean {
+        std::filesystem::path dir;
+        ~Clean() {
+            std::error_code ec;
+            std::filesystem::current_path(dir.parent_path(), ec);
+            std::filesystem::remove_all(dir, ec);
+        }
+    } clean{dir};
+    replacing(dir / "replace");
     CpuSession s;
     for (auto [w, h] : {std::pair{1u, 1u}, {17u, 11u}, {127u, 73u}}) {
         std::vector<Guide> g(w * h, Guide{4});
@@ -139,13 +176,19 @@ int main() {
         guide.reliable = true;
         guide.id = U(guide.z);
     }
-    r.lens.focus = 4;
-    r.frame.cut = true;
-    s.process(r);
-    r.frame.cut = false;
-    r.frame.frame++;
-    auto both = s.process(r, true).debug[841];
-    CHECK(both.nearHistory > 0 && both.farHistory > 0);
+    auto second = [&](float focus) {
+        r.lens.focus = focus;
+        r.frame.cut = true;
+        r.frame.frame++;
+        s.process(r);
+        r.frame.cut = false;
+        r.frame.frame++;
+        return s.process(r, true).debug[841];
+    };
+    auto focused = second(4);
+    CHECK(focused.coc == 0 && focused.nearHistory > 0 && !focused.farHistory);
+    auto both = second(3.5f);
+    CHECK(both.coc > .5f && both.nearHistory > 0 && both.farHistory > 0);
     guides[840].motion = {1, 0};
     r.frame.frame++;
     auto far = s.process(r, true).debug[841];
@@ -169,4 +212,7 @@ int main() {
     CHECK(!s.process(r, true).debug[841].history);
     r.mode = Mode::Off;
     CHECK(!std::memcmp(s.process(r).hdr.data(), color.data(), color.size() * sizeof(RGB)));
+} catch (const std::exception &e) {
+    std::cerr << e.what() << "\n";
+    return 1;
 }

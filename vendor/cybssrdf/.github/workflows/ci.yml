@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   cpu-headless:
     name: Headless CPU-Only (${{ matrix.os }})
@@ -14,15 +17,20 @@ jobs:
         os: [ ubuntu-latest, windows-latest ]
     steps:
       - name: Checkout CyBSSRDF
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: CyBSSRDF
 
       - name: Checkout CyNNL 0.4.0
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ github.repository_owner }}/CyNNL
+          repository: MrMybal/CyNNL
+          ref: e2d1a90b2505ab5409361ef04d010060493e0131
           path: CyNNL
+
+      - name: Set up MSVC for Ninja
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Configure (CPU-only headless)
         shell: bash
@@ -47,3 +55,47 @@ jobs:
         shell: bash
         run: |
           ./build-cpu/cybssrdf-bake --backend cpu --preset tiny --material skin --steps 8 --batch 64 --output build-cpu/smoke.cybssrdf
+
+  vulkan-lavapipe:
+    name: Vulkan + Slang on Lavapipe (software GPU)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout CyBSSRDF
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: CyBSSRDF
+
+      - name: Checkout CyNNL 0.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MrMybal/CyNNL
+          ref: e2d1a90b2505ab5409361ef04d010060493e0131
+          path: CyNNL
+
+      - name: Install Ninja, Vulkan loader and Mesa Lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan-dev
+
+      - name: Select the installed Lavapipe driver
+        run: |
+          lavapipe_icd="$(dpkg -L mesa-vulkan-drivers | awk '/\/lvp_icd(\.[^/]*)?\.json$/ { print; exit }')"
+          test -f "$lavapipe_icd"
+          printf 'VK_DRIVER_FILES=%s\n' "$lavapipe_icd" >> "$GITHUB_ENV"
+
+      - name: Configure (Vulkan + Slang)
+        run: |
+          cmake -S CyBSSRDF -B build-vk -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCYBSSRDF_ENABLE_VULKAN=ON \
+            -DCYBSSRDF_BUILD_TESTS=ON \
+            -DCYBSSRDF_BUILD_CLI=OFF \
+            -DCYBSSRDF_WARNINGS_AS_ERRORS=ON \
+            -DCYNNL_DIR=CyNNL
+
+      - name: Build
+        run: cmake --build build-vk --parallel
+
+      # Every group but the GPU bake and its timing check, which need a real GPU
+      - name: Test (energy, reference walk, parity)
+        run: ./build-vk/cybssrdf-tests-vulkan library inference walk large-batches scene-reference

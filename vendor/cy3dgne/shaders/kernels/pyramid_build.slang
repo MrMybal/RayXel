@@ -13,7 +13,7 @@ struct PyramidPC {
     uint dstW;
     uint dstH;
     float depthToMeters; // host depth unit -> meters (levels 0 and 1)
-    uint pad0;
+    float exposureScale; // host radiance -> brightness of the models (levels 0 and 1)
     uint pad1;
     uint pad2;
 };
@@ -36,6 +36,11 @@ ConstantBuffer<PyramidPC> pc;
 #endif
 
 #if !defined(CY3DGNE_PYR_DOWNSAMPLE)
+// Without invalid values (see cy3dgne.slang)
+float3 loadColor(uint i) { return cy3dgneExposed(gBaseColorHDR[i], pc.exposureScale).rgb; }
+float3 loadNormal(uint i) { return cy3dgneSanitizeNormalMetallic(gNormalMetallic[i]).xyz; }
+float loadDepth(uint i) { return cy3dgneDepthMeters(gDepth[i], pc.depthToMeters); }
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 public void mainPyramidLevel0(uint3 tid : SV_DispatchThreadID) {
@@ -58,11 +63,11 @@ public void mainPyramidLevel0(uint3 tid : SV_DispatchThreadID) {
     uint iU = ym * w + x;
     uint iD = yp * w + x;
 
-    float dC = gDepth[iC] * pc.depthToMeters;
-    float dL = gDepth[iL] * pc.depthToMeters;
-    float dR = gDepth[iR] * pc.depthToMeters;
-    float dU = gDepth[iU] * pc.depthToMeters;
-    float dD = gDepth[iD] * pc.depthToMeters;
+    float dC = loadDepth(iC);
+    float dL = loadDepth(iL);
+    float dR = loadDepth(iR);
+    float dU = loadDepth(iU);
+    float dD = loadDepth(iD);
 
     float avgD = 0.25 * (dL + dR + dU + dD);
     float minD = min(min(dL, dR), min(dU, dD));
@@ -72,12 +77,10 @@ public void mainPyramidLevel0(uint3 tid : SV_DispatchThreadID) {
     float depthGrad0 = tanh((maxD - minD) / denomD);
     float cavity0 = clamp(((dC - avgD) / denomD) * 4.0, -1.0, 1.0);
 
-    float3 avgN = 0.2 * (gNormalMetallic[iC].xyz + gNormalMetallic[iL].xyz +
-                         gNormalMetallic[iR].xyz + gNormalMetallic[iU].xyz +
-                         gNormalMetallic[iD].xyz);
+    float3 avgN = 0.2 * (loadNormal(iC) + loadNormal(iL) + loadNormal(iR) + loadNormal(iU) + loadNormal(iD));
     float normalVar0 = clamp(1.0 - length(avgN), 0.0, 1.0);
 
-    float localLuma0 = cy3dgneHdrLogCompress(cy3dgneRgbLuma(gBaseColorHDR[iC].rgb));
+    float localLuma0 = cy3dgneHdrLogCompress(cy3dgneRgbLuma(loadColor(iC)));
     gOutLevel0[iC] = float4(depthGrad0, normalVar0, cavity0, localLuma0);
 }
 
@@ -115,9 +118,9 @@ public void mainPyramidLevel1(uint3 tid : SV_DispatchThreadID) {
     [ForceUnroll]
     for (int k = 0; k < 4; ++k) {
         uint p = idx[k];
-        float3 c = clamp(gBaseColorHDR[p].rgb, 0.0, 64.0);
+        float3 c = clamp(loadColor(p), 0.0, 64.0);
         sumC += c;
-        float d = gDepth[p] * pc.depthToMeters;
+        float d = loadDepth(p);
         sumD += d;
         minD = min(minD, d);
         maxD = max(maxD, d);
@@ -125,7 +128,7 @@ public void mainPyramidLevel1(uint3 tid : SV_DispatchThreadID) {
             sssC += c;
             sssW += 1.0;
         }
-        sumN += gNormalMetallic[p].xyz;
+        sumN += loadNormal(p);
     }
 
     float meanD = 0.25 * sumD;

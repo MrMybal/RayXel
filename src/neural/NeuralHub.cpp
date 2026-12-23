@@ -24,11 +24,15 @@
 #include <cynfi/vk/session.hpp>
 #include <cyndl/vk.hpp>
 #include <cyndl/quality_vk.hpp>
+#include <cynm/core/container.hpp>
+#include <cynm/vk/material.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <ranges>
+#include <span>
 #include <string>
 
 namespace rayxel::neural {
@@ -56,6 +60,63 @@ struct alignas(16) GpuBssrdfDeviceData {
 };
 static_assert(sizeof(GpuBssrdfDeviceData) == 256, "GpuBssrdfDeviceData must be 256 bytes");
 static_assert(offsetof(GpuBssrdfDeviceData, net) == 128 && offsetof(GpuBssrdfDeviceData, piMin) == 216);
+
+// One CyNM material of the surface kernel (matches RxNeuralMaterial in NeuralMaterial.slang)
+struct GpuNeuralMaterial {
+    cynm::InlineMaterial net{};
+    f32 sampling[4]{};
+    f32 tiling = 1.0f;
+    f32 pad[3]{};
+};
+static_assert(sizeof(GpuNeuralMaterial) == 288 && offsetof(GpuNeuralMaterial, sampling) == 256);
+
+// GpuCameraParams of CyNKP (matches CynkpCameraParams in cynkp.slang). Positions are relative to
+// the current camera, so large worlds keep their precision.
+struct GpuNkpCamera {
+    f32 posFov[4], forwardAspect[4], rightNear[4], upFar[4];
+    f32 prevRow0[4], prevRow1[4], prevRow2[4], prevRow3[4];
+};
+static_assert(sizeof(GpuNkpCamera) == 128);
+
+GpuNkpCamera packNkpCamera(const scene::GpuCamera& c) {
+    const auto xyz = [](const scene::Vec4f& v) { return scene::Vec3f{v.x, v.y, v.z}; };
+    const auto row = [](f32 (&out)[4], scene::Vec3f v, f32 w) { out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = w; };
+    const scene::Vec3f prevFwd = xyz(c.prevForwardAndTanX), prevUp = xyz(c.prevUpAndTanY);
+    const scene::Vec3f prevRight = scene::cross(prevFwd, prevUp), prevPos = xyz(c.prevCameraDelta);
+    const f32 tanX = std::max(c.prevForwardAndTanX.w, 1e-6f), tanY = std::max(c.prevUpAndTanY.w, 1e-6f);
+    GpuNkpCamera g{};
+    row(g.posFov, {}, 2.0f * std::atan(c.upAndTanHalfY.w));
+    row(g.forwardAspect, xyz(c.forwardAndFar), c.rightAndTanHalfX.w / std::max(c.upAndTanHalfY.w, 1e-6f));
+    row(g.rightNear, xyz(c.rightAndTanHalfX), c.originAndNear.w);
+    row(g.upFar, xyz(c.upAndTanHalfY), c.forwardAndFar.w);
+    // CyNKP reads uv = clip / w * 0.5 + 0.5 with v down.
+    row(g.prevRow0, prevRight * (1.0f / tanX), -scene::dot(prevRight, prevPos) / tanX);
+    row(g.prevRow1, prevUp * (-1.0f / tanY), scene::dot(prevUp, prevPos) / tanY);
+    row(g.prevRow2, prevFwd, -scene::dot(prevFwd, prevPos));
+    row(g.prevRow3, prevFwd, -scene::dot(prevFwd, prevPos));
+    return g;
+}
+
+// GbufferView::previousDepth of Cy3DGNE: depth of a still point in the previous view.
+cy3dgne::Float4 previousDepth(const scene::GpuCamera& c) {
+    const scene::Vec3f prevFwd{c.prevForwardAndTanX.x, c.prevForwardAndTanX.y, c.prevForwardAndTanX.z};
+    const auto along = [&](const scene::Vec4f& v) { return scene::dot({v.x, v.y, v.z}, prevFwd); };
+    const f32 right = along(c.rightAndTanHalfX) * c.rightAndTanHalfX.w;
+    const f32 up = along(c.upAndTanHalfY) * c.upAndTanHalfY.w;
+    return {2.0f * right, -2.0f * up, along(c.forwardAndFar) - right + up, -along(c.prevCameraDelta)};
+}
+
+std::filesystem::path resolveModelPath(const std::filesystem::path& file) {
+    std::error_code ec;
+    if (file.is_absolute()) return file;
+    const std::filesystem::path local = std::filesystem::path("models") / file;
+    if (std::filesystem::exists(local, ec)) return local;
+#ifdef RAYXEL_MODELS_DIR
+    const std::filesystem::path configured = std::filesystem::path(RAYXEL_MODELS_DIR) / file;
+    if (std::filesystem::exists(configured, ec)) return configured;
+#endif
+    return local;
+}
 
 cynnl::vk::BufferSlice toSlice(rhi::Device& device, rhi::BufferHandle h,
                                u64 offset = 0ull, u64 size = 0ull) {
@@ -149,9 +210,14 @@ struct NeuralHub::Impl {
     NdlSettings ndlCfg{};
     bool ndlMoving = false;
     const void* ndlScene = nullptr;
-    u64 ndlContent = 0;
+    u64 ndlWorld = 0;
+    NdlStart ndlStart = NdlStart::Cold;
+    std::string ndlWeights;            // NdlSettings::weights of the current session
+    std::filesystem::path ndlSnapshot; // file it started from, empty for a cold start
+    cyndl::Bounds ndlBounds{};         // of the baked grids
+    bool ndlHybrid = false;
     u64 ndlUpdates = 0;
-    u64 ndlFrames = 0;
+    u64 ndlFrames = 0, ndlTraced = 0;
     NdlModel ndlModel = NdlModel::Balanced;
     u32 ndlCapacity = 0;
 
@@ -163,6 +229,11 @@ struct NeuralHub::Impl {
     cynkp::vk::VkNkpSession nkp{};
     cy3dgne::vk::VkEnhancerSession enhancer3d{};
     cynfi::vk::VkNfiSession nfi{};
+
+    // CyNM: one inference-only network per material, and the table the surface kernel reads.
+    std::vector<cynm::VkNeuralMaterial> materials;
+    std::vector<scene::NeuralMaterialDesc> materialKey;
+    rhi::BufferHandle materialTableBuf{};
 
     u32 postWidth = 0u;
     u32 postHeight = 0u;
@@ -177,6 +248,8 @@ struct NeuralHub::Impl {
     bool g3dHasNeuralModel = false;
     bool nfiReady = false;
     bool nfiHasPrevFrame = false;
+    u64 nfiFrameId = 0ull; // names the content of postPrevHdrBuf
+    rhi::BufferHandle nkpCameraBuf{};
 
     // Post-process flat exchange buffers (sized to postWidth * postHeight)
     rhi::BufferHandle postHdrBuf{};
@@ -282,6 +355,10 @@ struct NeuralHub::Impl {
         kill(trainHistoryBuf);
         kill(trainHistoryCountBuf);
         kill(bssrdfDeviceDataBuf);
+        kill(nkpCameraBuf);
+        kill(materialTableBuf);
+        materials.clear();
+        materialKey.clear();
     }
 
     Status createGpuBuffer(u64 sizeBytes, const char* name, rhi::BufferHandle& out) {
@@ -378,11 +455,10 @@ struct NeuralHub::Impl {
         info.config.bootstrapMinTrainSteps = 2u;
         info.config.enableReflectanceFactorization = true;
         info.config.maxTrainRadiance = 100.0f;
+        info.modes = cynrc::vk::kNrcModeQueries; // no inline kernels, no raster GI buffers
         info.maxQueries = 1'048'576u;
         info.maxTrainRecords = kMaxTrainPaths;
         info.maxTrainVertices = kMaxTrainPaths * 8u;
-        info.maxRasterWidth = 64u;
-        info.maxRasterHeight = 64u;
         info.deviceAddressBuffers = true;
 
         auto res = cynrc::vk::VkNrcSession::create(vkCtx, info);
@@ -436,6 +512,7 @@ struct NeuralHub::Impl {
         info.config.worldMin = {boundsMin.x, boundsMin.y, boundsMin.z};
         info.config.worldMax = {boundsMax.x, boundsMax.y, boundsMax.z};
         info.config.minVisibility = kNvcMinVisibility;
+        info.config.maxTrackedLights = kNvcClusterCount;
         info.config.seed = seed;
         info.maxQueryBatchSize = NeuralHub::bounceBatchSize;
         info.maxTrainBatchSize = kMaxNvcTrainSamples;
@@ -497,17 +574,25 @@ struct NeuralHub::Impl {
 
     Status ensureBssrdf() {
         if (bssrdfReady) return Status::ok();
-        const std::filesystem::path cachePath = "rayxel_bssrdf_universal.cybssrdf";
+        // Models baked before the energy fix of December 2026 are too dark. They have no unit.
+        const auto usable = [](const cybssrdf::BssrdfModel& m) { return m.metadata().unitsPerMeter > 0.0f; };
+        const auto shipped = resolveModelPath("cybssrdf_universal.cybssrdf");
+        std::error_code ec;
+        const auto cache = std::filesystem::temp_directory_path(ec) / "rayxel_cybssrdf_universal_v2.cybssrdf";
         cybssrdf::BssrdfModel model{};
         bool loaded = false;
-        if (std::filesystem::exists(cachePath)) {
-            auto loadRes = cybssrdf::loadModelFromFile(cachePath);
-            if (loadRes.ok()) {
-                model = std::move(loadRes.value());
-                loaded = true;
+        for (const auto& path : {shipped, cache}) {
+            if (loaded || !std::filesystem::exists(path, ec)) continue;
+            auto res = cybssrdf::loadModelFromFile(path);
+            if (!res.ok() || !usable(res.value())) {
+                detail::log(LogLevel::Warning, "CyBSSRDF model refused: %s", pathText(path).c_str());
+                continue;
             }
+            model = std::move(res.value());
+            loaded = true;
         }
         if (!loaded) {
+            detail::log(LogLevel::Warning, "CyBSSRDF model missing, baking a small one on the CPU: %s", pathText(shipped).c_str());
             cybssrdf::BakeConfig bcfg{};
             bcfg.backend = cybssrdf::BakeBackend::Cpu;
             bcfg.preset = cybssrdf::ModelPreset::Balanced;
@@ -517,12 +602,9 @@ struct NeuralHub::Impl {
             bcfg.walksPerSample = 8u;
             bcfg.seed = seed;
             auto bakeRes = cybssrdf::bakeCpu(bcfg);
-            if (!bakeRes.ok()) {
-                return Status::error(StatusCode::InternalError,
-                                     "CyBSSRDF bakeCpu failed: " + bakeRes.status().message);
-            }
+            if (!bakeRes.ok()) return toRayXelStatus(bakeRes.status(), "CyBSSRDF bakeCpu");
             model = std::move(bakeRes.value().model);
-            (void)cybssrdf::saveModelToFile(model, cachePath);
+            (void)cybssrdf::saveModelToFile(model, cache);
         }
 
         cybssrdf::vk::VkBssrdfSessionCreateInfo info{};
@@ -537,37 +619,12 @@ struct NeuralHub::Impl {
         }
         bssrdf = std::move(sessRes.value());
 
-        // Upload trained weights via non-blocking StagingRange on RayXel's Graphics queue
-        const u64 stBytes = bssrdf.uploadStagingBytes();
-        if (stBytes > 0ull) {
-            rhi::BufferDesc sd{};
-            sd.size = stBytes;
-            sd.usage = rhi::BufferUsage::TransferSrc;
-            sd.memory = rhi::MemoryUsage::CpuToGpu;
-            sd.registerBindless = false;
-            sd.debugName = "RayXel.BSSRDF.Staging";
-            auto sbRes = device->createBuffer(sd);
-            if (!sbRes) return sbRes.status();
-            const rhi::BufferHandle sb = sbRes.value();
-            auto mapRes = device->mapBuffer(sb);
-            if (!mapRes) { device->destroyBuffer(sb); return mapRes.status(); }
-            auto vb = interop::vulkanBuffer(*device, sb);
-            if (!vb) { device->unmapBuffer(sb); device->destroyBuffer(sb); return vb.status(); }
-            cynnl::vk::StagingRange range{};
-            range.buffer = cynnl::vk::BufferSlice{
-                vb.value().buffer, vb.value().offset, stBytes, vb.value().deviceAddress};
-            range.mapped = mapRes.value();
-            cybssrdf::Status upSt{};
-            Status runSt = interop::runOnQueue(*device, rhi::QueueType::Graphics, [&](VkCommandBuffer cmd) {
-                upSt = bssrdf.recordUploadWeights(cmd, model, range);
-            });
-            device->unmapBuffer(sb);
-            device->destroyBuffer(sb);
-            if (!runSt) return runSt;
-            if (!upSt.ok()) {
-                return Status::error(StatusCode::InternalError,
-                                     "CyBSSRDF recordUploadWeights failed: " + upSt.message);
-            }
+        if (Status st = runStagingUpload(bssrdf.uploadStagingBytes(), "RayXel.BSSRDF.Staging",
+                                         [&](VkCommandBuffer cmd, const cynnl::vk::StagingRange& r) {
+                                             return toRayXelStatus(bssrdf.recordUploadWeights(cmd, model, r),
+                                                                   "CyBSSRDF recordUploadWeights");
+                                         }); !st) {
+            return st;
         }
 
         // Pack 256-byte BssrdfDeviceData BDA block for WavefrontShadeSurface
@@ -579,10 +636,11 @@ struct NeuralHub::Impl {
         GpuBssrdfDeviceData bd{};
         bd.desc = bssrdf.inlineDescBuffer().desc();
         bd.net = addrRes.value();
-        bd.piMin = model.metadata().decode.piMin;
-        bd.sigmaMin = model.metadata().decode.sigmaMin;
-        bd.deltaMax = model.metadata().decode.deltaMax;
-        bd.energyCap = model.metadata().decode.energyCap;
+        const auto& decode = bssrdf.decodeConstants();
+        bd.piMin = decode.piMin;
+        bd.sigmaMin = decode.sigmaMin;
+        bd.deltaMax = decode.deltaMax;
+        bd.energyCap = decode.energyCap;
         bd.flags = 1u;
 
         if (!bssrdfDeviceDataBuf.valid()) {
@@ -595,14 +653,51 @@ struct NeuralHub::Impl {
         return Status::ok();
     }
 
-    std::filesystem::path resolveModelPath(const char* filename) const {
-        std::filesystem::path local = std::filesystem::path("models") / filename;
-        if (std::filesystem::exists(local)) return local;
-#ifdef RAYXEL_MODELS_DIR
-        std::filesystem::path configured = std::filesystem::path(RAYXEL_MODELS_DIR) / filename;
-        if (std::filesystem::exists(configured)) return configured;
-#endif
-        return local;
+    Status ensureMaterials(std::span<const scene::NeuralMaterialDesc> wanted) {
+        if (materialTableBuf.valid() && std::ranges::equal(wanted, materialKey)) return Status::ok();
+        (void)device->waitIdle();
+        if (materialTableBuf.valid()) { device->destroyBuffer(materialTableBuf); materialTableBuf = {}; }
+        materials.clear();
+        materialKey.clear();
+        std::vector<GpuNeuralMaterial> table;
+        for (const auto& d : wanted) {
+            const auto path = resolveModelPath(d.asset);
+            auto asset = cynm::load(path);
+            if (!asset.ok()) return toRayXelStatus(asset.status(), ("CyNM " + pathText(path)).c_str());
+            if (const u32 w = asset.value().network.config().mlp.hiddenWidth; w != 16u && w != 32u && w != 64u)
+                return Status::error(StatusCode::UnsupportedFeature,
+                                     "CyNM " + pathText(path) + ": hidden width must be 16, 32 or 64");
+            cynm::VkNeuralMaterialDesc desc{};
+            desc.maxSamples = 1024u; // evaluated inline, the batch buffers stay minimal
+            desc.deviceAddresses = true;
+            auto created = cynm::VkNeuralMaterial::create(vkCtx, asset.value(), desc);
+            if (!created.ok()) return toRayXelStatus(created.status(), "VkNeuralMaterial::create");
+            auto mat = std::move(created.value());
+            if (Status st = runStagingUpload(mat.uploadStagingBytes(), "RayXel.CyNM.Staging",
+                                             [&](VkCommandBuffer cmd, const cynnl::vk::StagingRange& r) {
+                                                 return toRayXelStatus(mat.recordUpload(cmd, asset.value(), r),
+                                                                       "CyNM recordUpload");
+                                             }); !st) return st;
+            auto record = mat.inlineMaterial();
+            if (!record.ok()) return toRayXelStatus(record.status(), "CyNM inlineMaterial");
+            const auto& g = asset.value().samplingGuide;
+            GpuNeuralMaterial gm{};
+            gm.net = record.value();
+            gm.sampling[0] = g.diffuseWeight;
+            gm.sampling[1] = g.specRoughness;
+            gm.sampling[2] = g.coatWeight;
+            gm.sampling[3] = g.coatRoughness;
+            gm.tiling = d.tiling;
+            table.push_back(gm);
+            materials.push_back(std::move(mat));
+        }
+        const u64 bytes = table.size() * sizeof(GpuNeuralMaterial);
+        if (Status st = createGpuBuffer(bytes, "RayXel.CyNM.Table", materialTableBuf); !st) return st;
+        if (bytes) {
+            if (Status st = device->uploadBuffer(materialTableBuf, table.data(), bytes); !st) return st;
+        }
+        materialKey.assign(wanted.begin(), wanted.end());
+        return Status::ok();
     }
 
     Status ensurePostBuffers(u32 w, u32 h) {
@@ -763,6 +858,7 @@ struct NeuralHub::Impl {
         }
         nfiReady = true;
         nfiHasPrevFrame = false;
+        nfiFrameId += 2ull; // a new session has recorded no pyramid
         return Status::ok();
     }
 
@@ -771,7 +867,7 @@ struct NeuralHub::Impl {
         ndl.reset();
         quality.reset();
         ndlScene = nullptr;
-        ndlUpdates = ndlFrames = 0;
+        ndlUpdates = ndlFrames = ndlTraced = 0;
         ndlCapacity = 0;
         nrc = cynrc::vk::VkNrcSession{};
         npg = cynpg::vk::VkNpgSession{};
@@ -865,6 +961,8 @@ NeuralHubInfo NeuralHub::info() const {
     out.ndlReady = bool(impl_->ndl || impl_->quality);
     out.ndlUpdates = impl_->ndlUpdates;
     out.ndlFrames = impl_->ndlFrames;
+    out.ndlTraced = impl_->ndlTraced;
+    out.ndlPretrained = impl_->quality && !impl_->ndlSnapshot.empty();
     const auto& caps = impl_->vkCtx.capabilities();
     out.inferBackend = cynnl::executionBackendName(caps.bestInferBackend);
     out.trainBackend = cynnl::executionBackendName(caps.bestTrainBackend);
@@ -882,26 +980,74 @@ NeuralHubInfo NeuralHub::info() const {
     return out;
 }
 
-Status NeuralHub::ensurePixelCapacity(u32 numPixels) {
+Status NeuralHub::ensurePixelCapacity(u32 numPixels, const NeuralSettings& settings) {
     if (!isInitialized()) {
         return Status::error(StatusCode::GraphInvalidState, "NeuralHub not initialized");
     }
-    if (numPixels == 0u || numPixels <= impl_->pixelCapacity) {
-        return Status::ok();
+    if (numPixels == 0u) return Status::ok();
+    if (numPixels > impl_->pixelCapacity) {
+        (void)impl_->device->waitIdle();
+        impl_->destroyPixelBuffers();
+        impl_->pixelCapacity = numPixels;
     }
-    (void)impl_->device->waitIdle();
-    impl_->destroyPixelBuffers();
 
-    const u64 n = static_cast<u64>(numPixels);
-    if (Status st = impl_->createGpuBuffer(n * 16ull, "RayXel.NRC.Accum", impl_->nrcAccumBuf); !st) return st;
-    if (Status st = impl_->createGpuBuffer(n * 16ull, "RayXel.NCC.Accum", impl_->nccAccumBuf); !st) return st;
-    if (Status st = impl_->createGpuBuffer(n * 32ull, "RayXel.NPG.Queries", impl_->npgQueriesBuf); !st) return st;
-    if (Status st = impl_->createGpuBuffer(n * kNpgLobeCount * 32ull, "RayXel.NPG.Lobes", impl_->npgLobesBuf); !st) return st;
-    if (Status st = impl_->createGpuBuffer(n * 32ull, "RayXel.NVC.Queries", impl_->nvcQueriesBuf); !st) return st;
-    if (Status st = impl_->createGpuBuffer(n * kNvcClusterCount * sizeof(f32), "RayXel.NVC.VisOut", impl_->nvcVisOutBuf); !st) return st;
-
-    impl_->pixelCapacity = numPixels;
+    // Up to 352 bytes per pixel in total. Only pay for the modules in use.
+    const u64 n = impl_->pixelCapacity;
+    const auto need = [&](bool used, u64 stride, const char* name, rhi::BufferHandle& buffer) {
+        return used && !buffer.valid() ? impl_->createGpuBuffer(n * stride, name, buffer) : Status::ok();
+    };
+    if (Status st = need(settings.enableNrc, 16ull, "RayXel.NRC.Accum", impl_->nrcAccumBuf); !st) return st;
+    if (Status st = need(settings.enableNcc, 16ull, "RayXel.NCC.Accum", impl_->nccAccumBuf); !st) return st;
+    if (Status st = need(settings.enableNpg, 32ull, "RayXel.NPG.Queries", impl_->npgQueriesBuf); !st) return st;
+    if (Status st = need(settings.enableNpg, kNpgLobeCount * 32ull, "RayXel.NPG.Lobes", impl_->npgLobesBuf); !st) return st;
+    if (Status st = need(settings.enableNvc, 32ull, "RayXel.NVC.Queries", impl_->nvcQueriesBuf); !st) return st;
+    if (Status st = need(settings.enableNvc, kNvcClusterCount * sizeof(f32), "RayXel.NVC.VisOut", impl_->nvcVisOutBuf); !st) return st;
     return Status::ok();
+}
+
+Result<u64> NeuralHub::ensureMaterials(std::span<const scene::NeuralMaterialDesc> materials) {
+    if (!isInitialized()) return Result<u64>::error(StatusCode::UnsupportedFeature, "CyNM needs CyNNL Vulkan");
+    if (Status st = impl_->ensureMaterials(materials); !st) return st;
+    return impl_->device->getBufferDeviceAddress(impl_->materialTableBuf);
+}
+
+Status NeuralHub::notifySceneChange(f32 intensity) {
+    if (!isInitialized()) return Status::ok();
+    // The caches keep what they learned and react for a few frames instead of holding the old light.
+    if (impl_->nrcReady) {
+        if (auto st = impl_->nrc.notifySceneChange(std::clamp(intensity, 0.05f, 1.0f)); !st.ok())
+            return toRayXelStatus(st, "CyNRC notifySceneChange");
+    }
+    if (impl_->nvcReady) {
+        for (u32 c = 0; c < kNvcClusterCount; ++c)
+            if (auto st = impl_->nvc.notifyLightChanged(c); !st.ok())
+                return toRayXelStatus(st, "CyNVC notifyLightChanged");
+    }
+    return Status::ok();
+}
+
+Result<scene::MaterialHandle> addNeuralMaterial(scene::Scene& scene, const std::string& asset, f32 tiling,
+                                                scene::MaterialDesc base) {
+    auto loaded = cynm::load(resolveModelPath(asset));
+    if (!loaded.ok()) return toRayXelStatus(loaded.status(), ("CyNM " + asset).c_str());
+    // The analytic fit of the network: every pass that does not evaluate CyNM shades with it.
+    const auto& f = loaded.value().fallback;
+    const f32 rx = std::clamp(f.roughnessX, 0.08f, 1.0f), ry = std::clamp(f.roughnessY, 0.08f, 1.0f);
+    const f32 ratio = std::min(rx, ry) / std::max(rx, ry);
+    base.baseColor = {f.albedo.x, f.albedo.y, f.albedo.z};
+    base.metallic = f.metallic;
+    base.roughness = std::sqrt(rx * ry);
+    base.anisotropy = std::min((1.0f - ratio * ratio) / 0.9f, 0.95f) * (rx >= ry ? 1.0f : -1.0f);
+    base.coatWeight = f.clearcoat;
+    base.coatRoughness = f.clearcoatRoughness;
+    base.fuzzWeight = std::max({f.sheenTint.x, f.sheenTint.y, f.sheenTint.z});
+    if (base.fuzzWeight > 0.0f)
+        base.fuzzColor = scene::Vec3f{f.sheenTint.x, f.sheenTint.y, f.sheenTint.z} * (1.0f / base.fuzzWeight);
+    base.fuzzRoughness = f.sheenRoughness;
+    auto id = scene.addNeuralMaterial({asset, tiling});
+    if (!id) return id.status();
+    base.neuralMaterialId = id.value();
+    return scene.addMaterial(base);
 }
 
 void NeuralHub::resetNdl() noexcept {
@@ -909,10 +1055,10 @@ void NeuralHub::resetNdl() noexcept {
     // Invalidate the learned state only. The next frame uploads initial weights
     // and optimizer state without rebuilding compatible Vulkan pipelines.
     impl_->ndlScene = nullptr;
-    impl_->ndlUpdates = impl_->ndlFrames = 0;
+    impl_->ndlUpdates = impl_->ndlFrames = impl_->ndlTraced = 0;
 }
 
-Status NeuralHub::ensureNdl(const void* scene, u64 content, u32 width, u32 height, u32 scale,
+Status NeuralHub::ensureNdl(const void* scene, u64 world, u32 width, u32 height, u32 scale,
                             const NdlSettings& cfg) {
     if (!isInitialized()) return Status::error(StatusCode::UnsupportedFeature, "CyNDL needs CyNNL Vulkan");
     try {
@@ -920,7 +1066,7 @@ Status NeuralHub::ensureNdl(const void* scene, u64 content, u32 width, u32 heigh
         auto& i = *impl_;
         const auto model = cfg.model;
         const bool sameModel = !cfg.profile && i.ndl && i.ndlModel == model;
-        const bool sameScene = sameModel && i.ndlScene == scene && i.ndlContent == content;
+        const bool sameScene = sameModel && i.ndlScene == scene && i.ndlWorld == world;
         if (sameScene && count <= i.ndlCapacity) return Status::ok();
         // Keep enough capacity for the three inference scales in a typical live window.
         cyndl::VkOptions options{};
@@ -946,16 +1092,45 @@ Status NeuralHub::ensureNdl(const void* scene, u64 content, u32 width, u32 heigh
             q.seed = cfg.seed;
             const auto pixels = cyndl::Extent{width, height}.count();
             i.ndlCfg = cfg;
-            const bool keepWeights = i.quality && i.quality->config() == q &&
-                                     i.ndlScene == scene && i.ndlContent == content;
+            const NdlStart start = cfg.pretrained() ? cfg.start : NdlStart::Cold;
+            const bool sameStart = i.ndlStart == start && i.ndlWeights == cfg.weights;
+            if (!sameStart || !i.quality) {
+                i.ndlSnapshot.clear();
+                i.ndlHybrid = false;
+                if (start == NdlStart::Trained && !cfg.weights.empty()) {
+                    i.ndlSnapshot = resolveModelPath(cfg.weights);
+                    i.ndlHybrid = std::filesystem::is_regular_file(i.ndlSnapshot);
+                    if (i.ndlHybrid) i.ndlBounds = cyndl::QualityModel::snapshotBounds(i.ndlSnapshot);
+                }
+                if (start != NdlStart::Cold && !i.ndlHybrid) {
+                    i.ndlSnapshot = resolveModelPath("cyndl/decoder.cyndl");
+                    if (!std::filesystem::is_regular_file(i.ndlSnapshot)) {
+                        detail::log(LogLevel::Warning, "models/cyndl/decoder.cyndl is missing: CyNDL starts cold");
+                        i.ndlSnapshot.clear();
+                    }
+                }
+            }
+            // Baked grids cover the part of the scene they were trained on. The MLP stays fixed and
+            // only the grids adapt. These must match loadHybrid(), or every frame would start again.
+            if (i.ndlHybrid) {
+                q.base.bounds = i.ndlBounds;
+                q.emaWarmup = false;
+                q.mlpRate = cyndl::QualityModel::hybridMlpRate;
+                q.gridRate = cyndl::QualityModel::hybridGridRate;
+                q.rawGradient = false;
+            }
+            const bool keepWeights = i.quality && sameStart && i.quality->config() == q &&
+                                     i.ndlScene == scene && i.ndlWorld == world;
             if (keepWeights && pixels <= i.ndlCapacity) return Status::ok();
-            cyndl::QualityModel initial(q);
+            auto initial = keepWeights || i.ndlSnapshot.empty() ? cyndl::QualityModel(q)
+                         : i.ndlHybrid ? cyndl::QualityModel::loadHybrid(i.ndlSnapshot, q)
+                                       : cyndl::QualityModel::loadDecoder(i.ndlSnapshot, q);
             if (keepWeights) {
                 for (u32 k = 0; k < q.count(); ++k) {
                     if (auto st = i.downloadNdl(i.quality->network(k), initial.network(k)); !st) return st;
                 }
             }
-            auto next = std::make_unique<cyndl::VkQualitySession>(i.vkCtx, q, pixels, NdlSettings::maxPoints);
+            auto next = std::make_unique<cyndl::VkQualitySession>(i.vkCtx, initial.config(), pixels, NdlSettings::maxPoints);
             next->beginFrame();
             for (u32 k = 0; k < q.count(); ++k) {
                 auto st = i.runStagingUpload(next->network(k).uploadStagingBytes(), "RayXel.CyNDL.Quality",
@@ -969,9 +1144,11 @@ Status NeuralHub::ensureNdl(const void* scene, u64 content, u32 width, u32 heigh
             i.quality = std::move(next);
             i.ndlCapacity = pixels;
             i.ndlScene = scene;
-            i.ndlContent = content;
+            i.ndlWorld = world;
             i.ndlModel = model;
-            if (!keepWeights) i.ndlUpdates = i.ndlFrames = 0;
+            i.ndlStart = start;
+            i.ndlWeights = cfg.weights;
+            if (!keepWeights) i.ndlUpdates = i.ndlFrames = i.ndlTraced = 0;
             return Status::ok();
         }
         options.maxTrainBatchSize = NdlSettings::maxPoints;
@@ -1001,9 +1178,9 @@ Status NeuralHub::ensureNdl(const void* scene, u64 content, u32 width, u32 heigh
         i.quality.reset();
         i.ndlCapacity = options.maxInferBatchSize;
         i.ndlScene = scene;
-        i.ndlContent = content;
+        i.ndlWorld = world;
         i.ndlModel = model;
-        if (!sameScene) i.ndlUpdates = i.ndlFrames = 0;
+        if (!sameScene) i.ndlUpdates = i.ndlFrames = i.ndlTraced = 0;
         return Status::ok();
     } catch (const std::exception& e) {
         return Status::error(StatusCode::InternalError, std::string("CyNDL initialization: ") + e.what());
@@ -1023,7 +1200,7 @@ Status NeuralHub::selectNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u3
         // The indices are dead by the time the lighting pass writes the lobes.
         if (points) i.quality->recordSelect(interop::vulkanCommandBuffer(cmd), {width, height},
             toSlice(*i.device, buffers.gbuffer), toSlice(*i.device, buffers.lobes), points,
-            static_cast<u32>(i.ndlFrames), i.ndlCfg.mixed);
+            static_cast<u32>(i.ndlTraced), i.ndlCfg.mixed);
         interop::invalidateCommandListState(cmd);
         return Status::ok();
     } catch (const std::exception& e) {
@@ -1033,7 +1210,8 @@ Status NeuralHub::selectNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u3
 }
 
 Status NeuralHub::recordNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u32 width, u32 height,
-                            u32 scale, u32 trainingSamples, u32 steps, float pixelSpread) {
+                            u32 scale, u32 tracedSamples, u32 trainingPoints, u32 steps, float pixelSpread,
+                            float lightingChange) {
     if (!isInitialized() || (!impl_->ndl && !impl_->quality))
         return Status::error(StatusCode::GraphInvalidState, "CyNDL is not initialized");
     auto& dev = *impl_->device;
@@ -1042,7 +1220,8 @@ Status NeuralHub::recordNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u3
         if (impl_->quality) {
             cyndl::QualityFrame frame{{width, height}, toSlice(dev, buffers.gbuffer),
                 toSlice(dev, buffers.samples), toSlice(dev, buffers.hdr), toSlice(dev, buffers.lobes),
-                static_cast<cyndl::Resolution>(scale), trainingSamples, steps, impl_->ndlCfg.temporal, impl_->ndlMoving};
+                static_cast<cyndl::Resolution>(scale), trainingPoints, steps, impl_->ndlCfg.temporal, impl_->ndlMoving};
+            frame.lightingChange = lightingChange;
             if (impl_->quality->config().guided) {
                 frame.directDiffuse = toSlice(dev, buffers.direct);
                 if (impl_->ndlCfg.grid) frame.indirectGuide = toSlice(dev, buffers.guide);
@@ -1058,10 +1237,12 @@ Status NeuralHub::recordNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u3
                     frame.reflections = toSlice(dev, buffers.reflections);
                     frame.reconstructed = toSlice(dev, buffers.reconstructed);
                 }
+                if (impl_->ndlCfg.corrected()) frame.correction = tracedSamples;
             }
             impl_->quality->recordLighting(vkCmd, frame);
             interop::invalidateCommandListState(cmd);
-            if (trainingSamples) {
+            if (tracedSamples) ++impl_->ndlTraced;
+            if (trainingPoints) {
                 impl_->ndlUpdates += steps;
                 ++impl_->ndlFrames;
             }
@@ -1069,9 +1250,9 @@ Status NeuralHub::recordNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u3
         }
         auto& session = *impl_->ndl;
         session.beginFrame(0);
-        session.setWeightsFrozen(!trainingSamples);
-        if (trainingSamples)
-            session.recordTrain(vkCmd, toSlice(dev, buffers.samples), trainingSamples, steps);
+        session.setWeightsFrozen(!trainingPoints);
+        if (trainingPoints)
+            session.recordTrain(vkCmd, toSlice(dev, buffers.samples), trainingPoints, steps);
         cyndl::VkRender r{};
         r.size = {width, height};
         r.gbuffer = toSlice(dev, buffers.gbuffer);
@@ -1080,9 +1261,10 @@ Status NeuralHub::recordNdl(rhi::CommandList& cmd, const NdlBuffers& buffers, u3
         r.resolution = static_cast<cyndl::Resolution>(scale);
         session.recordRenderLighting(vkCmd, r);
         interop::invalidateCommandListState(cmd);
-        if (trainingSamples) {
+        if (trainingPoints) {
             impl_->ndlUpdates += steps;
             ++impl_->ndlFrames;
+            ++impl_->ndlTraced;
         }
         return Status::ok();
     } catch (const std::exception& e) {
@@ -1157,11 +1339,12 @@ bool NeuralHub::hasInterpolatedFrame() const noexcept {
 }
 
 Status NeuralHub::recordPostProcess(rhi::CommandList& cmd, u32 width, u32 height,
-                                    const NeuralSettings& settings, bool resetHistory, f32 jitterX, f32 jitterY) {
+                                    const NeuralSettings& settings, const PostProcessView& view) {
     impl_->interpolated = false;
     if (!isInitialized() || !hasAnyPostProcess(settings) || !impl_->postHdrBuf.valid()) {
         return Status::ok();
     }
+    const bool resetHistory = view.resetHistory;
     auto& dev = *impl_->device;
     VkCommandBuffer vkCmd = interop::vulkanCommandBuffer(cmd);
     const u64 numPixels = static_cast<u64>(width) * height;
@@ -1192,8 +1375,26 @@ Status NeuralHub::recordPostProcess(rhi::CommandList& cmd, u32 width, u32 height
         fb.emissiveOut = toSlice(dev, impl_->postEmissiveBuf, 0ull, hdrBytes);
         fb.colorHdrOut = toSlice(dev, impl_->postHdrOutBuf, 0ull, hdrBytes);
 
+        // The camera lets the history test compare depths from the previous viewpoint and
+        // follow what a glossy surface reflects instead of the surface itself.
+        if (!impl_->nkpCameraBuf.valid()) {
+            rhi::BufferDesc d{};
+            d.size = sizeof(GpuNkpCamera);
+            d.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst | rhi::BufferUsage::ShaderDeviceAddress;
+            d.memory = rhi::MemoryUsage::CpuToGpu;
+            d.registerBindless = false;
+            d.debugName = "RayXel.NKP.Camera";
+            auto r = dev.createBuffer(d);
+            if (!r) return r.status();
+            impl_->nkpCameraBuf = r.value();
+        }
+        const GpuNkpCamera camera = packNkpCamera(view.camera);
+        if (Status st = dev.uploadBuffer(impl_->nkpCameraBuf, &camera, sizeof(camera)); !st) return st;
+        fb.cameraParamsBuf = toSlice(dev, impl_->nkpCameraBuf, 0ull, sizeof(camera));
+
         cynkp::vk::VkFrameUniforms u{};
-        u.jitterPixels = {jitterX, jitterY};
+        u.jitterPixels = {view.jitterX, view.jitterY};
+        u.hasCameraMatrices = true;
         u.resetHistory = resetHistory;
         u.hasAlbedoOut = true;
         auto st = impl_->nkp.recordFrame(vkCmd, fb, u);
@@ -1217,6 +1418,8 @@ Status NeuralHub::recordPostProcess(rhi::CommandList& cmd, u32 width, u32 height
         gv.motionVectors = toSlice(dev, impl_->guideMotionBuf, 0ull, numPixels * 8ull);
         gv.materialClassId = toSlice(dev, impl_->postMatClassBuf, 0ull, numPixels * 4ull);
         gv.depthToMeters = 1.0f;
+        gv.exposureScale = std::clamp(view.exposure, 1e-4f, 1e4f);
+        gv.previousDepth = previousDepth(view.camera);
 
         cy3dgne::EnhanceParams ep{};
         ep.backend = (settings.g3dUseNeuralModel && impl_->g3dHasNeuralModel)
@@ -1246,6 +1449,8 @@ Status NeuralHub::recordPostProcess(rhi::CommandList& cmd, u32 width, u32 height
             fi.depth0 = toSlice(dev, impl_->postPrevDepthNormBuf, 0ull, numPixels * 4ull);
             fi.depth1 = toSlice(dev, impl_->postDepthNormBuf, 0ull, numPixels * 4ull);
             fi.mv1To0 = toSlice(dev, impl_->postMotionPxBuf, 0ull, numPixels * 8ull);
+            fi.frameId0 = impl_->nfiFrameId; // the pyramid of the last frame is reused
+            fi.frameId1 = impl_->nfiFrameId + 1ull;
 
             cynfi::FrameGenerateRequest req{};
             req.mode = cynfi::GenerationMode::Interpolation;
@@ -1266,6 +1471,7 @@ Status NeuralHub::recordPostProcess(rhi::CommandList& cmd, u32 width, u32 height
         cmd.copyBuffer(impl_->postDepthNormBuf, impl_->postPrevDepthNormBuf, numPixels * 4ull);
         computeBarrier();
         impl_->nfiHasPrevFrame = true;
+        ++impl_->nfiFrameId;
     } else {
         impl_->nfiHasPrevFrame = false;
     }
