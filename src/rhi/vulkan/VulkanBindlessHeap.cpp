@@ -55,11 +55,14 @@ u32 clampCount(u32 requested, u32 setLimit, u32 stageLimit) {
 
 } // namespace
 
-Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig& requestedConfig,
+Status VulkanBindlessHeap::initialize(const VolkDeviceTable& fn, const VolkInstanceTable& instanceFn,
+                                      VkDevice device, const BindlessHeapConfig& requestedConfig,
                                       const BindlessHeapLimits& limits,
                                       const BindlessHeapFeatures& features,
                                       const VkAllocationCallbacks* allocationCallbacks) {
     shutdown();
+    fn_ = &fn;
+    instanceFn_ = &instanceFn;
     device_ = device;
     allocCallbacks_ = allocationCallbacks;
     hasAccelerationStructures_ = features.hasAccelerationStructures;
@@ -193,12 +196,12 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     layoutInfo.bindingCount = static_cast<u32>(bindings.size());
     layoutInfo.pBindings = bindings.data();
 
-    VkResult res = vkCreateDescriptorSetLayout(device_, &layoutInfo, allocCallbacks_, &setLayout_);
+    VkResult res = fn_->vkCreateDescriptorSetLayout(device_, &layoutInfo, allocCallbacks_, &setLayout_);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkCreateDescriptorSetLayout(BindlessHeap)");
     }
-    setVkObjectName(device_, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+    setVkObjectName(*instanceFn_, device_, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
                     reinterpret_cast<u64>(setLayout_), "RayXel.BindlessSetLayout");
 
     VkPushConstantRange pushRange{};
@@ -212,13 +215,13 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     pipelineLayoutInfo.pushConstantRangeCount = 1u;
     pipelineLayoutInfo.pPushConstantRanges = &pushRange;
 
-    res = vkCreatePipelineLayout(device_, &pipelineLayoutInfo, allocCallbacks_, &pipelineLayout_);
+    res = fn_->vkCreatePipelineLayout(device_, &pipelineLayoutInfo, allocCallbacks_, &pipelineLayout_);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkCreatePipelineLayout(BindlessHeap)");
     }
-    setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+    setVkObjectName(*instanceFn_, device_, VK_OBJECT_TYPE_PIPELINE_LAYOUT,
                     reinterpret_cast<u64>(pipelineLayout_), "RayXel.GlobalPipelineLayout");
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -229,7 +232,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     poolInfo.poolSizeCount = static_cast<u32>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
 
-    res = vkCreateDescriptorPool(device_, &poolInfo, allocCallbacks_, &descriptorPool_);
+    res = fn_->vkCreateDescriptorPool(device_, &poolInfo, allocCallbacks_, &descriptorPool_);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -241,13 +244,13 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     allocInfo.descriptorSetCount = 1u;
     allocInfo.pSetLayouts = &setLayout_;
 
-    res = vkAllocateDescriptorSets(device_, &allocInfo, &descriptorSet_);
+    res = fn_->vkAllocateDescriptorSets(device_, &allocInfo, &descriptorSet_);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkAllocateDescriptorSets(BindlessHeap)");
     }
-    setVkObjectName(device_, VK_OBJECT_TYPE_DESCRIPTOR_SET,
+    setVkObjectName(*instanceFn_, device_, VK_OBJECT_TYPE_DESCRIPTOR_SET,
                     reinterpret_cast<u64>(descriptorSet_), "RayXel.BindlessDescriptorSet");
 
     return Status::ok();
@@ -258,16 +261,16 @@ void VulkanBindlessHeap::shutdown() {
         return;
     }
     if (descriptorPool_ != VK_NULL_HANDLE) {
-        vkDestroyDescriptorPool(device_, descriptorPool_, allocCallbacks_);
+        fn_->vkDestroyDescriptorPool(device_, descriptorPool_, allocCallbacks_);
         descriptorPool_ = VK_NULL_HANDLE;
         descriptorSet_ = VK_NULL_HANDLE;
     }
     if (pipelineLayout_ != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(device_, pipelineLayout_, allocCallbacks_);
+        fn_->vkDestroyPipelineLayout(device_, pipelineLayout_, allocCallbacks_);
         pipelineLayout_ = VK_NULL_HANDLE;
     }
     if (setLayout_ != VK_NULL_HANDLE) {
-        vkDestroyDescriptorSetLayout(device_, setLayout_, allocCallbacks_);
+        fn_->vkDestroyDescriptorSetLayout(device_, setLayout_, allocCallbacks_);
         setLayout_ = VK_NULL_HANDLE;
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -328,7 +331,7 @@ void VulkanBindlessHeap::writeStorageBufferLocked(u32 index, VkBuffer buffer, Vk
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     write.pBufferInfo = &bufInfo;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    fn_->vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
 }
 
 void VulkanBindlessHeap::writeImageLocked(u32 binding, VkDescriptorType type, u32 index,
@@ -345,7 +348,7 @@ void VulkanBindlessHeap::writeImageLocked(u32 binding, VkDescriptorType type, u3
     write.descriptorCount = 1u;
     write.descriptorType = type;
     write.pImageInfo = &imgInfo;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    fn_->vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
 }
 
 void VulkanBindlessHeap::writeSamplerLocked(u32 index, VkSampler sampler) {
@@ -361,7 +364,7 @@ void VulkanBindlessHeap::writeSamplerLocked(u32 index, VkSampler sampler) {
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     write.pImageInfo = &imgInfo;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    fn_->vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
 }
 
 void VulkanBindlessHeap::writeAccelerationStructureLocked(u32 index,
@@ -378,7 +381,7 @@ void VulkanBindlessHeap::writeAccelerationStructureLocked(u32 index,
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    fn_->vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
 }
 
 void VulkanBindlessHeap::writeFallbackLocked(BindlessSlotKind kind, u32 index) {

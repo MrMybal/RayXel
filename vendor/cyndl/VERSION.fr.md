@@ -20,6 +20,7 @@ Ces changements gardent le numéro de version, le format des poids et celui des 
 - Une session Quality occupe 172 octets par pixel en Half au lieu de 328, hors réseaux, et 240 en Full. Soit 341 Mio au lieu de 649 en 1080p, et la passe de résolution prend 1,0 ms au lieu de 2,0 sur une RTX 3090. L’historique est en demi-flottants, et les tampons d’inférence suivent le nombre de prédictions : le premier `recordLighting` les alloue et ils peuvent grandir ensuite. `deviceBytes` les suit.
 - Une surface ou un échantillon non fini ne coûte plus qu’une image à la session Quality. Il pouvait laisser une tache durable dans l’historique. `hdr` et `radiance` le montrent encore dans cette image, pas `reconstructed`.
 - `save` signale un instantané qui n’a pas pu remplacer le fichier de ce nom. Elle revenait comme si elle avait réussi, avec l’ancien fichier toujours en place.
+- L’appareil doit avoir `scalarBlockLayout` activé : les programmes utilisent la disposition scalaire. `Headless` le demande maintenant, et a besoin du CyNNL qui a `HeadlessHostOptions::scalarBlockLayout`.
 
 ## Limites
 

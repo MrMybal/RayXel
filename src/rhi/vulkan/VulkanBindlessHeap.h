@@ -52,7 +52,9 @@ public:
     VulkanBindlessHeap() = default;
     ~VulkanBindlessHeap() override;
 
-    [[nodiscard]] Status initialize(VkDevice device, const BindlessHeapConfig& requestedConfig,
+    // The tables must outlive the heap.
+    [[nodiscard]] Status initialize(const VolkDeviceTable& fn, const VolkInstanceTable& instanceFn,
+                                    VkDevice device, const BindlessHeapConfig& requestedConfig,
                                     const BindlessHeapLimits& limits,
                                     const BindlessHeapFeatures& features,
                                     const VkAllocationCallbacks* allocationCallbacks = nullptr);
@@ -126,6 +128,8 @@ private:
     void writeAccelerationStructureLocked(u32 index, VkAccelerationStructureKHR as);
     void writeFallbackLocked(BindlessSlotKind kind, u32 index);
 
+    const VolkDeviceTable* fn_ = nullptr;
+    const VolkInstanceTable* instanceFn_ = nullptr;
     VkDevice device_ = VK_NULL_HANDLE;
     const VkAllocationCallbacks* allocCallbacks_ = nullptr;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;

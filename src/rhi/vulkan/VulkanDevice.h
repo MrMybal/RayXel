@@ -286,6 +286,14 @@ public:
     [[nodiscard]] VkDevice vkDevice() const noexcept {
         return device_;
     }
+    // Functions of this device and of its instance. The global pointers of volk belong to the last
+    // device of the process: with two contexts, one would call the driver of the other.
+    [[nodiscard]] const VolkDeviceTable& fn() const noexcept {
+        return fn_;
+    }
+    [[nodiscard]] const VolkInstanceTable& instanceFn() const noexcept {
+        return instanceFn_;
+    }
     // DeviceDesc::hostAllocation as Vulkan callbacks; nullptr without them.
     [[nodiscard]] const VkAllocationCallbacks* allocationCallbacks() const noexcept {
         return vkAllocationCallbacks_;
@@ -423,6 +431,8 @@ private:
         u64 timelineValue = 0ull;
     };
 
+    VolkInstanceTable instanceFn_{};
+    VolkDeviceTable fn_{};
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT debugMessenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;

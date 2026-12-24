@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// The device must have the scalarBlockLayout feature enabled: the programs use the scalar layout.
 #pragma once
 #include "scene.hpp"
 #include <cynnl/vk/inline_eval.hpp>

@@ -40,7 +40,7 @@ void VulkanSwapchain::shutdown() {
     destroySwapchainResources();
     destroySyncObjects();
     if (surface_ != VK_NULL_HANDLE) {
-        vkDestroySurfaceKHR(device_.vkInstance(), surface_, device_.allocationCallbacks());
+        device_.instanceFn().vkDestroySurfaceKHR(device_.vkInstance(), surface_, device_.allocationCallbacks());
         surface_ = VK_NULL_HANDLE;
     }
 }
@@ -64,7 +64,7 @@ Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
 
 #if defined(_WIN32)
     if (window.platform == NativeWindowPlatform::Win32) {
-        if (vkCreateWin32SurfaceKHR == nullptr) {
+        if (device_.instanceFn().vkCreateWin32SurfaceKHR == nullptr) {
             return Status::error(StatusCode::UnsupportedFeature,
                                  "VK_KHR_win32_surface extension was not enabled (device created "
                                  "in headless mode?)");
@@ -75,7 +75,7 @@ Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
                              ? static_cast<HINSTANCE>(window.connection)
                              : GetModuleHandleW(nullptr);
         const VkResult res =
-            vkCreateWin32SurfaceKHR(device_.vkInstance(), &info, device_.allocationCallbacks(), &surface_);
+            device_.instanceFn().vkCreateWin32SurfaceKHR(device_.vkInstance(), &info, device_.allocationCallbacks(), &surface_);
         if (res != VK_SUCCESS) {
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateWin32SurfaceKHR");
         }
@@ -85,14 +85,14 @@ Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
 
 #if defined(__ANDROID__)
     if (window.platform == NativeWindowPlatform::Android) {
-        if (vkCreateAndroidSurfaceKHR == nullptr) {
+        if (device_.instanceFn().vkCreateAndroidSurfaceKHR == nullptr) {
             return Status::error(StatusCode::UnsupportedFeature,
                                  "VK_KHR_android_surface extension not enabled");
         }
         VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
         info.window = static_cast<ANativeWindow*>(window.handle);
         const VkResult res =
-            vkCreateAndroidSurfaceKHR(device_.vkInstance(), &info, device_.allocationCallbacks(), &surface_);
+            device_.instanceFn().vkCreateAndroidSurfaceKHR(device_.vkInstance(), &info, device_.allocationCallbacks(), &surface_);
         if (res != VK_SUCCESS) {
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                                  "vkCreateAndroidSurfaceKHR");
@@ -109,12 +109,12 @@ void VulkanSwapchain::destroySyncObjects() {
     const VkDevice dev = device_.vkDevice();
     for (VkSemaphore sem : acquireSemaphores_) {
         if (sem != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) {
-            vkDestroySemaphore(dev, sem, device_.allocationCallbacks());
+            device_.fn().vkDestroySemaphore(dev, sem, device_.allocationCallbacks());
         }
     }
     for (VkSemaphore sem : renderFinishedSemaphores_) {
         if (sem != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) {
-            vkDestroySemaphore(dev, sem, device_.allocationCallbacks());
+            device_.fn().vkDestroySemaphore(dev, sem, device_.allocationCallbacks());
         }
     }
     acquireSemaphores_.clear();
@@ -132,7 +132,7 @@ Status VulkanSwapchain::createSyncObjects(u32 imageCount) {
     acquireSemaphoreWaitValues_.assign(acquireCount, 0ull);
     renderFinishedSemaphores_.assign(imageCount, VK_NULL_HANDLE);
     for (auto& sem : acquireSemaphores_) {
-        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, device_.allocationCallbacks(), &sem);
+        const VkResult res = device_.fn().vkCreateSemaphore(device_.vkDevice(), &semInfo, device_.allocationCallbacks(), &sem);
         if (res != VK_SUCCESS) {
             sem = VK_NULL_HANDLE;
             destroySyncObjects();
@@ -141,7 +141,7 @@ Status VulkanSwapchain::createSyncObjects(u32 imageCount) {
         }
     }
     for (auto& sem : renderFinishedSemaphores_) {
-        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, device_.allocationCallbacks(), &sem);
+        const VkResult res = device_.fn().vkCreateSemaphore(device_.vkDevice(), &semInfo, device_.allocationCallbacks(), &sem);
         if (res != VK_SUCCESS) {
             sem = VK_NULL_HANDLE;
             destroySyncObjects();
@@ -159,7 +159,7 @@ void VulkanSwapchain::destroySwapchainResources() {
     }
     imageTextures_.clear();
     if (swapchain_ != VK_NULL_HANDLE) {
-        vkDestroySwapchainKHR(device_.vkDevice(), swapchain_, device_.allocationCallbacks());
+        device_.fn().vkDestroySwapchainKHR(device_.vkDevice(), swapchain_, device_.allocationCallbacks());
         swapchain_ = VK_NULL_HANDLE;
     }
 }
@@ -167,7 +167,7 @@ void VulkanSwapchain::destroySwapchainResources() {
 Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     const VkPhysicalDevice pd = device_.vkPhysicalDevice();
     VkBool32 supported = VK_FALSE;
-    VkResult res = vkGetPhysicalDeviceSurfaceSupportKHR(
+    VkResult res = device_.instanceFn().vkGetPhysicalDeviceSurfaceSupportKHR(
         pd, device_.queueFamilyIndex(QueueType::Graphics), surface_, &supported);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -179,21 +179,21 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     }
 
     VkSurfaceCapabilitiesKHR caps{};
-    res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface_, &caps);
+    res = device_.instanceFn().vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface_, &caps);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     }
 
     u32 formatCount = 0u;
-    res = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, nullptr);
+    res = device_.instanceFn().vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, nullptr);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkGetPhysicalDeviceSurfaceFormatsKHR(count)");
     }
     std::vector<VkSurfaceFormatKHR> formats(formatCount);
     if (formatCount > 0u) {
-        res = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, formats.data());
+        res = device_.instanceFn().vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, formats.data());
         if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                                  "vkGetPhysicalDeviceSurfaceFormatsKHR");
@@ -248,14 +248,14 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     }
 
     u32 presentModeCount = 0u;
-    res = vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount, nullptr);
+    res = device_.instanceFn().vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount, nullptr);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkGetPhysicalDeviceSurfacePresentModesKHR(count)");
     }
     std::vector<VkPresentModeKHR> presentModes(presentModeCount);
     if (presentModeCount > 0u) {
-        res = vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount,
+        res = device_.instanceFn().vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount,
                                                         presentModes.data());
         if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -365,7 +365,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
 
     const bool wasRecreated = (swapchain_ != VK_NULL_HANDLE);
     VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
-    res = vkCreateSwapchainKHR(device_.vkDevice(), &createInfo, device_.allocationCallbacks(), &newSwapchain);
+    res = device_.fn().vkCreateSwapchainKHR(device_.vkDevice(), &createInfo, device_.allocationCallbacks(), &newSwapchain);
     if (res != VK_SUCCESS) {
         if (res == VK_ERROR_DEVICE_LOST) {
             device_.notifyDeviceLost("vkCreateSwapchainKHR");
@@ -389,13 +389,13 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     }
 
     u32 actualImageCount = 0u;
-    res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, nullptr);
+    res = device_.fn().vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, nullptr);
     if (res != VK_SUCCESS) {
         destroySwapchainResources();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkGetSwapchainImagesKHR");
     }
     std::vector<VkImage> images(actualImageCount);
-    res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, images.data());
+    res = device_.fn().vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, images.data());
     if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
         destroySwapchainResources();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkGetSwapchainImagesKHR");
@@ -423,7 +423,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         viewInfo.subresourceRange.layerCount = 1u;
 
         VkImageView view = VK_NULL_HANDLE;
-        res = vkCreateImageView(device_.vkDevice(), &viewInfo, device_.allocationCallbacks(), &view);
+        res = device_.fn().vkCreateImageView(device_.vkDevice(), &viewInfo, device_.allocationCallbacks(), &view);
         if (res != VK_SUCCESS) {
             destroySwapchainResources();
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -451,7 +451,7 @@ bool VulkanSwapchain::suboptimalNeedsRecreation() {
     }
     suboptimalReportsSinceQuery_ = 0u;
     VkSurfaceCapabilitiesKHR caps{};
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device_.vkPhysicalDevice(), surface_, &caps) !=
+    if (device_.instanceFn().vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device_.vkPhysicalDevice(), surface_, &caps) !=
         VK_SUCCESS) {
         return true;
     }
@@ -504,7 +504,7 @@ Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
     const VkSemaphore acquireSem = acquireSemaphores_[slot];
 
     u32 imageIndex = 0u;
-    const VkResult res = vkAcquireNextImageKHR(device_.vkDevice(), swapchain_, timeoutNs,
+    const VkResult res = device_.fn().vkAcquireNextImageKHR(device_.vkDevice(), swapchain_, timeoutNs,
                                                acquireSem, VK_NULL_HANDLE, &imageIndex);
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
         needsResize_ = true;
@@ -571,7 +571,7 @@ Status VulkanSwapchain::waitForPresent(u64 presentId, u64 timeoutNs) {
     if (swapchain_ == VK_NULL_HANDLE) {
         return Status::error(StatusCode::SwapchainOutOfDate, "Swapchain is not initialized");
     }
-    const VkResult res = vkWaitForPresentKHR(device_.vkDevice(), swapchain_, presentId, timeoutNs);
+    const VkResult res = device_.fn().vkWaitForPresentKHR(device_.vkDevice(), swapchain_, presentId, timeoutNs);
     if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
         lastCompletedPresentId_ = std::max(lastCompletedPresentId_, presentId);
         if (res == VK_SUBOPTIMAL_KHR && suboptimalNeedsRecreation()) {

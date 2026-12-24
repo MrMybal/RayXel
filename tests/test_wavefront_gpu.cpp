@@ -6,6 +6,7 @@
 #include <tinyexr.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <map>
 #include <cmath>
@@ -175,6 +176,57 @@ bool checkBvhReuse(rayxel::rhi::Device& device, const std::string& shaderDir) {
 
 // A white BSDF with a green texture must produce green lighting, not just a
 // green denoising guide. This reproduces the error on textured glTF / USD hits.
+// Two contexts open at once, with and without validation. Each must keep working while the other
+// lives and after it is gone, and leave nothing behind.
+bool checkTwoContexts(const std::string& shaderDir) {
+    using namespace rayxel;
+    std::atomic<int> errors{0};
+    auto open = [&](bool validation, neural::NeuralDeviceRequest& request) {
+        rhi::DeviceDesc desc{};
+        desc.hostDeviceRequest = request.callback();
+        desc.applicationName = "RayXel two contexts";
+        desc.enableValidation = validation;
+        desc.headless = true;
+        desc.validationCallback = [&errors](rhi::ValidationSeverity severity, std::string_view message) {
+            if (severity != rhi::ValidationSeverity::Error) return;
+            ++errors;
+            std::fprintf(stderr, "[Contexts] %.*s\n", static_cast<int>(message.size()), message.data());
+        };
+        return rhi::createVulkanDevice(desc);
+    };
+    auto draws = [&](rhi::Device& device) {
+        scene::Scene world(device);
+        render::RenderSession session(device);
+        render::RenderSettings settings{};
+        settings.width = settings.height = 32;
+        std::vector<f32> image;
+        if (!scene::populateCornellBoxScene(world) || !session.initialize(shaderDir) ||
+            !session.renderStep(world, settings) ||
+            !session.readAovRgba32f(render::AovType::Combined, image)) return false;
+        double sum = 0;
+        for (f32 value : image) sum += value;
+        return std::isfinite(sum) && sum > 32 * 32;
+    };
+    for (auto [first, second] : {std::pair{true, false}, {false, true}, {false, false}}) {
+        std::printf("[Contexts] validation %d, then %d\n", first, second);
+        std::fflush(stdout);
+        neural::NeuralDeviceRequest requests[2];
+        auto a = open(first, requests[0]);
+        auto b = open(second, requests[1]);
+        if (!a || !b) return false;
+        auto one = a.takeValue(), two = b.takeValue();
+        if (!draws(*one) || !draws(*two) || !draws(*one)) return false;
+        if (first) {
+            neural::NeuralHub hubs[2];
+            if (!hubs[0].initialize(*one, requests[0]) || !hubs[1].initialize(*two, requests[1])) return false;
+        }
+        two.reset();
+        if (!draws(*one)) return false;
+        one.reset();
+    }
+    return errors == 0;
+}
+
 bool checkTexturedRestir(rayxel::rhi::Device& device, const std::string& shaderDir) {
     using namespace rayxel;
     using app::rxs::take;
@@ -642,6 +694,8 @@ int main(int argc, char** argv) {
         if (auto st = hub.initialize(*gpu, request, {-2.2f, -.2f, -2.2f}, {2.2f, 4.2f, 2.2f}); !st) return checkFail(st.message.c_str());
         return checkIntegrators(*gpu, hub, argv[1]) ? 0 : checkFail("Integrators disagree");
     }
+    if (argc == 3 && std::string_view(argv[2]) == "--contexts")
+        return checkTwoContexts(argv[1]) ? 0 : checkFail("Two contexts");
     if (argc > 1) {
         shaderDir = argv[1];
     } else {
@@ -873,6 +927,7 @@ int main(int argc, char** argv) {
         rxDestroyScene(scene);
         rxDestroyContext(ctx);
         if (valErr != 0ull) return checkFail("C API triggered Vulkan validation errors");
+        if (!checkTwoContexts(shaderDir)) return checkFail("Two contexts");
         std::printf("[Test] Pure C ABI smoke test PASSED (128x128 @ 4 spp, 0 validation errors)\n");
     }
 

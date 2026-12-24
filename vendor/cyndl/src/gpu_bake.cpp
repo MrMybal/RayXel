@@ -21,6 +21,7 @@ struct Mapping {
 Headless::Headless(std::string device) {
     vk::HeadlessHostOptions options;
     options.deviceNameFilter = std::move(device);
+    options.scalarBlockLayout = true; // the programs use the scalar layout
     host_ = take(vk::HeadlessHost::create(options));
     auto external = host_->externalContext();
     if (!vk::hasEmbeddedSpirv()) {

@@ -15,6 +15,7 @@ Cette première publication des sources regroupe le moteur Vulkan, la visionneus
 - Menu de la visionneuse réorganisé, avec les passes, le rendu des tons, l’exposition et les rebonds. Changer l’affichage ne relance plus une image terminée.
 - EXR compressés sans perte. Le manifeste Cryptomatte contient les identifiants réellement écrits.
 - L’interface C renvoie une erreur pour les paramètres invalides et propose `RX_TONEMAP_FILMIC`.
+- Un programme peut ouvrir plusieurs contextes RayXel à la fois. Avant, il plantait si un seul des deux activait la validation Vulkan.
 - Blender exporte la bonne géométrie pour les collections instanciées et n’éclaircit plus les textures sRGB.
 
 ## Plugins d’éditeur 0.3.0

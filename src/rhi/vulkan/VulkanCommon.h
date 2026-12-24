@@ -668,9 +668,9 @@ private:
     return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 }
 
-inline void setVkObjectName(VkDevice device, VkObjectType objectType, u64 objectHandle,
-                            std::string_view name) noexcept {
-    if (name.empty() || vkSetDebugUtilsObjectNameEXT == nullptr || device == VK_NULL_HANDLE ||
+inline void setVkObjectName(const VolkInstanceTable& fn, VkDevice device, VkObjectType objectType,
+                            u64 objectHandle, std::string_view name) noexcept {
+    if (name.empty() || fn.vkSetDebugUtilsObjectNameEXT == nullptr || device == VK_NULL_HANDLE ||
         objectHandle == 0ull) {
         return;
     }
@@ -679,7 +679,7 @@ inline void setVkObjectName(VkDevice device, VkObjectType objectType, u64 object
     info.objectType = objectType;
     info.objectHandle = objectHandle;
     info.pObjectName = terminated.c_str();
-    vkSetDebugUtilsObjectNameEXT(device, &info);
+    fn.vkSetDebugUtilsObjectNameEXT(device, &info);
 }
 
 } // namespace rayxel::rhi::vk

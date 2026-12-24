@@ -15,6 +15,7 @@ This initial source publication includes the Vulkan renderer, the interactive vi
 - Reorganized viewer menu with passes, tone mapping, exposure and bounces. Changing the display no longer restarts a finished image.
 - Lossless EXR compression. The Cryptomatte manifest contains the identifiers that are written in the image.
 - The C interface reports invalid parameters and provides `RX_TONEMAP_FILMIC`.
+- A program can open several RayXel contexts at once. Before, it crashed if only one of the two enabled Vulkan validation.
 - Blender exports the right geometry for instanced collections and no longer brightens sRGB textures.
 
 ## Editor plugins 0.3.0
