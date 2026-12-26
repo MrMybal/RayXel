@@ -211,6 +211,7 @@ rayxel_apply_warnings(RayXelRenderGraph)
 add_library(RayXelCore STATIC
     src/scene/Camera.cpp
     src/scene/Scene.cpp
+    src/scene/SkySampling.cpp
     src/scene/BuiltinScenes.cpp
     src/io/ExrWriter.cpp
     src/neural/NeuralHub.cpp
@@ -281,7 +282,7 @@ set(RAYXEL_SLANG_INCLUDE_DIRS
 )
 
 set(_rayxel_spv_outputs)
-macro(rayxel_add_shader rel_src entry stage rel_out)
+macro(rayxel_add_shader rel_src entry stage rel_out) # then macros to define
     set(_out_path "${RAYXEL_SHADER_OUT_DIR}/${rel_out}")
     rayxel_compile_slang_shader(
         SOURCE "${RAYXEL_SHADER_SRC_DIR}/${rel_src}"
@@ -289,6 +290,7 @@ macro(rayxel_add_shader rel_src entry stage rel_out)
         STAGE "${stage}"
         OUTPUT "${_out_path}"
         INCLUDE_DIRS ${RAYXEL_SLANG_INCLUDE_DIRS}
+        DEFINES ${ARGN}
     )
     list(APPEND _rayxel_spv_outputs "${_out_path}")
 endmacro()
@@ -306,7 +308,20 @@ rayxel_add_shader("rayxel/wavefront/WavefrontControl.slang"   "csPrepShadow"    
 rayxel_add_shader("rayxel/wavefront/WavefrontIntersect.slang" "csWavefrontIntersect"         "compute"  "wavefront/WavefrontIntersect.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontShade.slang"     "csWavefrontShadeBackground"   "compute"  "wavefront/WavefrontShadeBackground.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontShade.slang"     "csWavefrontShadeSurface"      "compute"  "wavefront/WavefrontShadeSurface.cs.spv")
+rayxel_add_shader("rayxel/wavefront/WavefrontShadePlain.slang" "csWavefrontShadeSurface"     "compute"  "wavefront/WavefrontShadeSurfacePlain.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontShadeNeural.slang" "csWavefrontShadeSurface"    "compute"  "wavefront/WavefrontShadeSurfaceNeural.cs.spv")
+rayxel_add_shader("rayxel/wavefront/WavefrontShadeNeuralPlain.slang" "csWavefrontShadeSurface" "compute" "wavefront/WavefrontShadeSurfaceNeuralPlain.cs.spv")
+# The same kernels for scenes whose HDRI has bright parts to aim at.
+foreach(_variant "" "Plain" "Neural" "NeuralPlain")
+    rayxel_add_shader("rayxel/wavefront/WavefrontShade${_variant}.slang" "csWavefrontShadeSurface" "compute"
+                      "wavefront/WavefrontShadeSurface${_variant}Sky.cs.spv" RAYXEL_SKY_SAMPLING)
+endforeach()
+rayxel_add_shader("rayxel/realtime/RestirDiGi.slang"  "csRestirGiInitial"         "compute" "realtime/RestirGiInitialSky.cs.spv"         RAYXEL_SKY_SAMPLING)
+rayxel_add_shader("rayxel/realtime/RestirDiGi.slang"  "csRestirGiReuse"           "compute" "realtime/RestirGiReuseSky.cs.spv"           RAYXEL_SKY_SAMPLING)
+rayxel_add_shader("rayxel/realtime/RestirPt.slang"    "csRestirPtInitialTemporal" "compute" "realtime/RestirPtInitialTemporalSky.cs.spv" RAYXEL_SKY_SAMPLING)
+rayxel_add_shader("rayxel/realtime/RestirPt.slang"    "csRestirPtSpatialResample" "compute" "realtime/RestirPtSpatialResampleSky.cs.spv" RAYXEL_SKY_SAMPLING)
+rayxel_add_shader("rayxel/realtime/RestirPtSun.slang" "csRestirPtInitialTemporal" "compute" "realtime/RestirPtSunTemporalSky.cs.spv"     RAYXEL_SKY_SAMPLING)
+rayxel_add_shader("rayxel/realtime/RestirPtSun.slang" "csRestirPtSpatialResample" "compute" "realtime/RestirPtSunSpatialSky.cs.spv"      RAYXEL_SKY_SAMPLING)
 rayxel_add_shader("rayxel/wavefront/WavefrontShadow.slang"    "csWavefrontShadow"            "compute"  "wavefront/WavefrontShadow.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontNeural.slang"    "csWavefrontPrepNeuralQueries" "compute"  "wavefront/WavefrontPrepNeuralQueries.cs.spv")
 rayxel_add_shader("rayxel/wavefront/WavefrontNeural.slang"    "csWavefrontFinalizeTraining"     "compute"  "wavefront/WavefrontFinalizeTraining.cs.spv")
@@ -379,4 +394,8 @@ if(RAYXEL_BUILD_TESTS)
     add_test(NAME RayXel.WavefrontGpuAndCApi
              COMMAND rayxel_gpu_tests "${RAYXEL_SHADER_OUT_DIR}")
     set_tests_properties(RayXel.WavefrontGpuAndCApi PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(_part RANGE 6) # the suite above only runs part 1
+        add_test(NAME RayXel.Hdri${_part} COMMAND rayxel_gpu_tests "${RAYXEL_SHADER_OUT_DIR}" --sky ${_part})
+        set_tests_properties(RayXel.Hdri${_part} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
 endif()

@@ -14,11 +14,7 @@ void csRestirPrimaryGbuffer(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *p.camera;
 
     // R2 subpixel jitter per frame
-    const float g = 1.32471795724474602596;
-    float2 shift = float2(
-        float(pcgHash(pixelIdx) >> 8u) * (1.0 / 16777216.0),
-        float(pcgHash(pixelIdx ^ 0x68BC21EBu) >> 8u) * (1.0 / 16777216.0));
-    float2 jitter = frac(shift + float2(1.0 / g, 1.0 / (g * g)) * float(p.frameIndex + 1u));
+    float2 jitter = r2Jitter(p.frameIndex, pixelIdx);
     if (p.upscale != 0u) jitter = 0.5 + p.jitter;
     float2 uv = (float2(pix) + jitter) / float2(float(p.width), float(p.height));
     float4 albedo, normalDepth;
@@ -302,6 +298,56 @@ void csRestirDiReuse(uint3 tid : SV_DispatchThreadID) {
 // =============================================================================
 // Pass 3: ReSTIR GI Initial 1-Bounce Indirect Sample Generation
 // =============================================================================
+// A sample of reflected light aimed at the bright parts of an HDRI, with its share of the initial weight.
+struct AimedSky {
+    float3 dir;
+    float3 radiance;
+    float target, weight;
+};
+
+AimedSky aimAtSky(RestirParams* p, GpuPrimarySurface surf, OpenPbrSlab slab, float3 V, float3 N, float3 T, float3 B,
+                  bool frontFace, inout RngState rng) {
+    AimedSky a = {};
+    LightSample ls = sampleSky(*p.environment, surf.posAndDepth.xyz, rng.nextFloat2(), rng.nextFloat2(), 1e5);
+    float NdotL = dot(N, ls.wi);
+    if (!ls.valid || NdotL <= 1e-5) return a;
+    BsdfEval ev = slab.evalWithSide(V, ls.wi, N, T, B, frontFace);
+    a.dir = ls.wi;
+    a.radiance = ls.radiance * ls.pdf;
+    a.target = luma3(ev.f * NdotL * a.radiance);
+    if (a.target <= 1e-8) return a;
+    bool crossed;
+    if (skyVisibility(p, surf.posAndDepth.xyz, surf.geomNormalAndFlags.xyz, ls.wi, crossed) <= 0.0) return a;
+    // Balance heuristic with the BSDF sample, which stops at the sheets: only this one sees the sky behind them.
+    a.weight = a.target / (ls.pdf + (crossed ? 0.0 : ev.pdf));
+    return a;
+}
+
+// Keeps one of the two samples of an HDRI, or the BSDF sample as it is for any other scene.
+void storeInitialGi(RestirParams* p, uint pixelIdx, GpuPrimarySurface surf, GpuMaterial mat, GpuReservoirGi r,
+                    float bsdfPdf, AimedSky aimed, float u) {
+    if (kSkySampling) {
+        float target = 0.0, weight = 0.0;
+        if ((r.flags & 1u) != 0u) {
+            float3 wi, diffuse;
+            float dist;
+            target = luma3(evalGiSampleSplit(surf, mat, r, wi, dist, diffuse));
+            bool sky = dot(r.sampleNormal, r.sampleNormal) < 1e-6;
+            weight = target / (bsdfPdf + (sky ? skyPdf(*p.environment, wi, surf.posAndDepth.xyz) : 0.0));
+        }
+        float sum = weight + aimed.weight;
+        if (u * sum < aimed.weight) {
+            r.samplePos = aimed.dir;
+            r.sampleNormal = float3(0.0); // sky marker
+            r.sampleRad = aimed.radiance;
+            r.flags |= 1u;
+            target = aimed.target;
+        }
+        r.W = sum > 0.0 ? sum / target : 0.0;
+    }
+    p.curGi[pixelIdx] = r;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csRestirGiInitial(uint3 tid : SV_DispatchThreadID) {
@@ -337,8 +383,14 @@ void csRestirGiInitial(uint3 tid : SV_DispatchThreadID) {
 
     OpenPbrSlab slab = makePrimarySlab(surf, mat);
     BsdfSample bs = slab.sampleWithSide(V, N, T, B, rng.nextFloat2(), rng.nextFloat(), frontFace);
+    AimedSky aimed = {};
+    float pick = 0.0;
+    if (kSkySampling) {
+        aimed = aimAtSky(p, surf, slab, V, N, T, B, frontFace, rng);
+        pick = rng.nextFloat();
+    }
     if (bs.pdf <= 1e-7 || !all(isfinite(bs.weight))) {
-        p.curGi[pixelIdx] = r;
+        storeInitialGi(p, pixelIdx, surf, mat, r, bs.pdf, aimed, pick);
         return;
     }
 
@@ -374,7 +426,7 @@ void csRestirGiInitial(uint3 tid : SV_DispatchThreadID) {
                 break;
             }
             if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
-                acc += throughput * evalEnvironment(*p.environment, rd, b < straight);
+                acc += throughput * evalEnvironment(*p.environment, rd, b < straight, ro);
                 break;
             }
             uint instIdx = q.CommittedInstanceID();
@@ -410,7 +462,7 @@ void csRestirGiInitial(uint3 tid : SV_DispatchThreadID) {
         }
         r.directDelta = acc;
         r.flags = 2u; // delta
-        p.curGi[pixelIdx] = r;
+        storeInitialGi(p, pixelIdx, surf, mat, r, bs.pdf, aimed, pick);
         return;
     }
 
@@ -429,17 +481,17 @@ void csRestirGiInitial(uint3 tid : SV_DispatchThreadID) {
     AreaLightHit alh = intersectAreaLights(p.lights, p.areaLightCount, ro, rd, tHit, true);
     if (alh.hit) {
         // Already sampled via ReSTIR DI; skip to prevent double counting
-        p.curGi[pixelIdx] = r;
+        storeInitialGi(p, pixelIdx, surf, mat, r, bs.pdf, aimed, pick);
         return;
     }
 
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
         r.samplePos = rd;
         r.sampleNormal = float3(0.0); // sky marker
-        r.sampleRad = evalEnvironment(*p.environment, rd);
+        r.sampleRad = evalEnvironment(*p.environment, rd, false, ro);
         r.W = 1.0 / max(bs.pdf, 1e-6);
         r.flags = 1u;
-        p.curGi[pixelIdx] = r;
+        storeInitialGi(p, pixelIdx, surf, mat, r, bs.pdf, aimed, pick);
         return;
     }
 
@@ -469,7 +521,7 @@ void csRestirGiInitial(uint3 tid : SV_DispatchThreadID) {
     r.sampleRad = Lo;
     r.W = 1.0 / max(bs.pdf, 1e-6);
     r.flags = 1u;
-    p.curGi[pixelIdx] = r;
+    storeInitialGi(p, pixelIdx, surf, mat, r, bs.pdf, aimed, pick);
 }
 
 // =============================================================================
@@ -669,7 +721,9 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
         }
         comb.W = comb.weightSum * source / max(total * selPHat, 1e-20);
         comb.M = min(comb.M, kGiMCap);
-        float vis = segmentTransmission(p, offsetRayOrigin(surf.posAndDepth.xyz, surf.geomNormalAndFlags.xyz, 1.0), selWi, selDist);
+        bool crossed;
+        float vis = kSkySampling && sky ? skyVisibility(p, surf.posAndDepth.xyz, surf.geomNormalAndFlags.xyz, selWi, crossed)
+                        : segmentTransmission(p, offsetRayOrigin(surf.posAndDepth.xyz, surf.geomNormalAndFlags.xyz, 1.0), selWi, selDist);
         if (vis > 0.0) {
             indDiff = selDiffuse * (comb.W * vis);
             indSpec = max(selTotal - selDiffuse, float3(0.0)) * (comb.W * vis);

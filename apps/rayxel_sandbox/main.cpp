@@ -1808,10 +1808,17 @@ int main(int argc, char** argv) {
         if (!presentTest && (state.paused || IsIconic(hwnd))) {
             state.meter.reset();
             const bool ready = !IsIconic(hwnd) && scene && session.stats().accumulatedSamples && !state.requestReset;
-            if (ready && !(wanted == shown) && session.setDisplay(wanted.aov, wanted.toneMap, wanted.exposure())) {
-                shown = wanted;
-                (void)session.presentToSwapchain(*swapchain, wanted.compare ? wanted.split : 0.0f);
+            // The window can still be resized: fit the finished image to it.
+            const bool refit = ready && (state.resized || swapchain->needsResize());
+            if (refit) {
+                (void)device->waitIdle();
+                (void)swapchain->resize({state.width, state.height});
+                state.resized = false;
             }
+            if (ready && (refit || !(wanted == shown)) &&
+                session.setDisplay(wanted.aov, wanted.toneMap, wanted.exposure()) &&
+                session.presentToSwapchain(*swapchain, wanted.compare ? wanted.split : 0.0f))
+                shown = wanted;
             if (state.paused) SetWindowTextW(hwnd, L"RayXel | Pause : Espace pour reprendre");
             WaitMessage();
             continue;

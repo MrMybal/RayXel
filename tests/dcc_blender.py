@@ -62,4 +62,57 @@ im = bpy.data.images.load(s.render.filepath, check_existing=False)
 center = np.array(im.pixels[:]).reshape(180,320,4)[70:110,140:180,:3].mean(axis=(0,1))
 print('Image texture test', center, flush=True)
 assert center[1] > center[0] * 1.6
+
+
+def look(name):
+    s.render.filepath = str(root/f'build/blender-dcc-{name}.png')
+    assert bpy.ops.render.render(write_still=True) == {'FINISHED'}
+    im = bpy.data.images.load(s.render.filepath, check_existing=False)
+    return np.array(im.pixels[:]).reshape(180,320,4)[:,:,:3]
+
+
+# The unit scale changes the size of the scene in metres, not the look of its lamps.
+s.rayxel.samples = 32
+metres = look('unit')
+s.unit_settings.scale_length = .05
+scaled = look('unit-scaled')
+s.unit_settings.scale_length = 1
+print('Unit scale', metres.mean(), scaled.mean(), flush=True)
+assert abs(scaled.mean()/metres.mean()-1) < .02
+# Glass takes the base color of the material.
+shader = mat.node_tree.nodes.get('Principled BSDF')
+mat.node_tree.links.remove(shader.inputs['Base Color'].links[0])
+shader.inputs['Transmission Weight'].default_value = 1
+shader.inputs['Roughness'].default_value = .05
+shader.inputs['Base Color'].default_value = (.9,.05,.05,1)
+glass = look('glass')[70:110,140:180].mean(axis=(0,1))
+print('Colored glass', glass, flush=True)
+assert glass[0] > glass[1]*1.5
+# The sun of an HDRI, 45 degrees above +X, throws the shadow of the cube on the side that Cycles gives it.
+cube.data.materials.clear()
+bpy.data.objects['Light'].hide_render = True
+s.camera.location = (0,0,12)
+s.camera.rotation_euler = (0,0,0)
+picture = np.full((64,128,4), .05, dtype=np.float32)
+picture[47:50,63:66] = 200
+hdri = bpy.data.images.new('Sun', width=128, height=64, float_buffer=True)
+hdri.pixels.foreach_set(picture.ravel())
+if not s.world.node_tree:
+    s.world.use_nodes = True
+tree = s.world.node_tree
+sky, mapping, coord = (tree.nodes.new('ShaderNode'+name) for name in ('TexEnvironment', 'Mapping', 'TexCoord'))
+sky.image = hdri
+tree.links.new(sky.outputs['Color'], next(n for n in tree.nodes if n.type == 'BACKGROUND').inputs['Color'])
+tree.links.new(coord.outputs['Generated'], mapping.inputs['Vector'])
+mapping.inputs['Rotation'].default_value = (0,0,np.pi/2)
+for kind, side in ((None, 'left'), ('POINT', 'top'), ('TEXTURE', 'bottom')):
+    if kind:
+        mapping.vector_type = kind
+        tree.links.new(mapping.outputs['Vector'], sky.inputs['Vector'])
+    image = look(f'hdri-{side}').mean(axis=2)
+    floor = {name: float(image[90+y-6:90+y+6, 160+x-6:160+x+6].mean())
+             for name, x, y in (('left',-68,0), ('right',68,0), ('bottom',0,-68), ('top',0,68))}
+    print('HDRI shadow', side, floor, flush=True)
+    dark = floor.pop(side)
+    assert dark < .5*min(floor.values()) and max(floor.values()) < 1.2*min(floor.values())
 print("RayXel Blender smoke passed", flush=True)

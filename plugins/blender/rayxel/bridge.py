@@ -21,6 +21,7 @@ class View:
     process = region = directory = None
     frame = 0
     elapsed = 0.0
+    message = ''
     last_camera = None
     pending = False
 
@@ -52,8 +53,9 @@ class View:
 
     def poll(self):
         state = struct.unpack_from('<i', self.region)[0]
+        self.message = self.region[128:496].split(b'\0')[0].decode('utf8', errors='replace')
         if state == -1:
-            raise RuntimeError(self.region[128:496].split(b'\0')[0].decode('utf8', errors='replace'))
+            raise RuntimeError(self.message)
         if self.process.poll() is not None:
             raise RuntimeError(f"RayXel worker stopped (code {self.process.returncode})")
         if state != 2:

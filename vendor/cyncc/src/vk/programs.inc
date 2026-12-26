@@ -17,4 +17,3 @@ CYNCC_PROGRAM(cyncc_raster_scatter, "raster_caustics_scatter.slang", "mainScatte
 CYNCC_PROGRAM(cyncc_raster_upsample, "raster_caustics_upsample.slang", "mainRasterCausticsUpsample", "spirv_1_6", "", "")
 CYNCC_PROGRAM(cyncc_inline_eval, "inline_eval.slang", "mainInlineEval", "spirv_1_6", "", "")
 CYNCC_PROGRAM(cyncc_inline_eval_bda, "inline_eval.slang", "mainInlineEval", "spirv_1_6", "", "CYNCC_INLINE_BDA=1")
-CYNCC_PROGRAM(cyncc_inline_eval_coopvec, "inline_eval.slang", "mainInlineEval", "spirv_1_6", "spvCooperativeVectorNV", "CYNCC_COOPVEC=1 CYNCC_INLINE_BDA=1")

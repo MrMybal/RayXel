@@ -194,6 +194,9 @@ private:
                                              std::string_view debugName,
                                              rhi::ShaderHandle& outShader,
                                              rhi::PipelineHandle& outPipeline);
+    [[nodiscard]] Status ensurePipelines(bool wavefront, bool transport, bool sky, bool restir, bool restirDiGi, bool post);
+    [[nodiscard]] Status ensureSurfacePipeline(bool materials, bool transport, bool sky);
+    [[nodiscard]] Status ensureShadowQueue(bool both);
     [[nodiscard]] Status ensurePresentPipeline(rhi::Format swapchainFormat);
     [[nodiscard]] Status presentTexture(rhi::Swapchain& swapchain, rhi::TextureHandle source, f32 rawSplit = 0.0f);
     [[nodiscard]] Status ensureResolutionResources(u32 width, u32 height, bool upscale, bool restir, bool wavefront, u32 ndlPaths, bool quality, bool guided);
@@ -234,7 +237,8 @@ private:
 
     // Shaders & Pipelines
     rhi::ShaderHandle shGen_{}, shPrepIsect_{}, shPrepShade_{}, shPrepShadow_{};
-    rhi::ShaderHandle shIsect_{}, shShadeBg_{}, shShadeSurf_{}, shShadeNeural_{}, shShadow_{};
+    rhi::ShaderHandle shIsect_{}, shShadeBg_{}, shShadow_{};
+    rhi::ShaderHandle shShadeSurf_[2][2][2]{};  // [CyNM materials][neural transport][HDRI sampling]
     rhi::ShaderHandle shPrepNeural_{}, shFinalizeTrain_{}, shTraceCaustics_{};
     neural::NdlBuffers ndlBuffers_{};
     u32 ndlPathCapacity_ = 0u;
@@ -255,19 +259,18 @@ private:
     rhi::PipelineHandle pipeNdlGbuffer_{}, pipeNdlTargets_{}, pipeNdlResolve_{};
     rhi::ShaderHandle shAccum_{}, shPackPostAovs_{}, shResolvePostHdr_{}, shToneMap_{};
     rhi::ShaderHandle shRestirGbuf_{}, shRestirDiInit_{}, shRestirDiReuse_{};
-    rhi::ShaderHandle shRestirGiInit_{}, shRestirGiReuse_{};
-    rhi::ShaderHandle shPtTemporal_{}, shPtSpatial_{};
-    rhi::ShaderHandle shPtSunTemporal_{}, shPtSunSpatial_{};
+    rhi::ShaderHandle shRestirGiInit_[2]{}, shRestirGiReuse_[2]{};   // [HDRI sampling]
+    rhi::ShaderHandle shPtTemporal_[2][2]{}, shPtSpatial_[2][2]{};   // [directional lights only][HDRI sampling]
     rhi::ShaderHandle shPresentVs_{}, shPresentFs_{};
 
     rhi::PipelineHandle pipeGen_{}, pipePrepIsect_{}, pipePrepShade_{}, pipePrepShadow_{};
-    rhi::PipelineHandle pipeIsect_{}, pipeShadeBg_{}, pipeShadeSurf_{}, pipeShadeNeural_{}, pipeShadow_{};
+    rhi::PipelineHandle pipeIsect_{}, pipeShadeBg_{}, pipeShadow_{};
+    rhi::PipelineHandle pipeShadeSurf_[2][2][2]{};
     rhi::PipelineHandle pipePrepNeural_{}, pipeFinalizeTrain_{}, pipeTraceCaustics_{};
     rhi::PipelineHandle pipeAccum_{}, pipePackPostAovs_{}, pipeResolvePostHdr_{}, pipeToneMap_{};
     rhi::PipelineHandle pipeRestirGbuf_{}, pipeRestirDiInit_{}, pipeRestirDiReuse_{};
-    rhi::PipelineHandle pipeRestirGiInit_{}, pipeRestirGiReuse_{};
-    rhi::PipelineHandle pipePtTemporal_{}, pipePtSpatial_{};
-    rhi::PipelineHandle pipePtSunTemporal_{}, pipePtSunSpatial_{};
+    rhi::PipelineHandle pipeRestirGiInit_[2]{}, pipeRestirGiReuse_[2]{};
+    rhi::PipelineHandle pipePtTemporal_[2][2]{}, pipePtSpatial_[2][2]{};
     rhi::PipelineHandle pipePresent_{};
     rhi::Format presentPipelineFormat_ = rhi::Format::Undefined;
     rhi::SamplerHandle linearSampler_{};
@@ -284,6 +287,8 @@ private:
     rhi::BufferHandle missQueueBuf_{};
     rhi::BufferHandle hitQueueBuf_{};
     rhi::BufferHandle shadowQueueBuf_{};
+    u64 queueCapacity_ = 0ull;       // paths in flight
+    u64 shadowQueueCapacity_ = 0ull; // shadow rays per bounce
     rhi::BufferHandle countersBuf_{};
     rhi::BufferHandle paramsBuf_{};
     rhi::BufferHandle neuralParamsBuf_{};

@@ -19,7 +19,8 @@ void csWavefrontIntersect(uint3 tid : SV_DispatchThreadID) {
     }
 
     uint pathIdx = p.activeQueue[queueIdx];
-    WavefrontPathState st = p.pathStates[pathIdx];
+    // The shadow rays of the previous bounce are adding their light to these paths: read the ray only.
+    WavefrontPathState* st = &p.pathStates[pathIdx];
     if ((st.flags & kPathAlive) == 0u) {
         return;
     }

@@ -123,6 +123,8 @@ class RayXelRender(bpy.types.RenderEngine):
     bl_use_gpu_context = False
     _view = _texture = None
     _dirty = True
+    _changed = 0.0
+    _wanted = None
     _failed = False
 
     def __del__(self):
@@ -160,6 +162,8 @@ class RayXelRender(bpy.types.RenderEngine):
                     last_update = time.monotonic()
                 if done:
                     print(f"[RayXel] {w}x{h} | {job.frame} | {job.elapsed:.1f} ms (render)")
+                    if "OIDN:" in job.message:
+                        self.report({'WARNING'}, job.message)
                     self.end_result(result)
                     result = None
                     break
@@ -181,6 +185,7 @@ class RayXelRender(bpy.types.RenderEngine):
                                       bpy.types.World, bpy.types.Collection, bpy.types.Curve)) or (
                 isinstance(change.id, bpy.types.Object) and change.id.type != 'CAMERA'):
                 self._dirty = True
+                self._changed = time.monotonic()
 
     def view_draw(self, context, depsgraph):
         import gpu
@@ -199,23 +204,29 @@ class RayXelRender(bpy.types.RenderEngine):
             opts = bridge.options(s)
             cam = scene.camera(depsgraph.scene_eval, v.view_matrix.inverted(),
                                math.degrees(2*math.atan(1 / v.window_matrix[1][1])))
-            if self._dirty or not self._view or self._view.size != size or self._view.options != opts:
+            if self._wanted != (size, opts):
+                self._wanted = size, opts
+                self._changed = time.monotonic()
+            # An edit exports the scene again: wait for the end of a drag, and show the last image until the new one.
+            stale = self._dirty or not self._view or self._view.size != size or self._view.options != opts
+            if stale and (not self._view or time.monotonic() - self._changed > .3):
                 if self._view:
                     self._view.close()
-                self._texture = None
                 self._view = bridge.View(depsgraph, size, opts)
-                self._dirty = False
+                self._dirty = stale = False
                 self._view.request(cam)
+            if stale:
+                self.tag_redraw()
             job = self._view
-            if not job.pending and cam != job.last_camera:
+            if not stale and not job.pending and cam != job.last_camera:
                 job.request(cam)
             if job.pending:
                 pixels = job.poll()
                 if pixels is not None:
                     buf = gpu.types.Buffer('FLOAT', pixels.size, pixels.ravel())
-                    self._texture = gpu.types.GPUTexture(size, format='RGBA16F', data=buf)
+                    self._texture = gpu.types.GPUTexture(job.size, format='RGBA16F', data=buf)
                     self.update_stats("RayXel", f"{job.frame}/{opts[1]} | {job.ms:.2f} ms")
-                    if job.frame < opts[1] or cam != job.last_camera:
+                    if not stale and (job.frame < opts[1] or cam != job.last_camera):
                         job.request(cam)
                 self.tag_redraw()
             if self._texture:

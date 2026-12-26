@@ -70,9 +70,26 @@ public:
         }
     }
     void ResetCache() { Bakes.Reset(); }
+    void Forget(UObject* Source) { Bakes.Forget(Source); }
+    // A worker still reading its scene keeps the file open and Close() cannot delete it.
+    static void Purge()
+    {
+        const FString Root=FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()/TEXT("RayXel"));
+        TArray<FString> Old;
+        IFileManager::Get().FindFiles(Old,*(Root/TEXT("RayXel_*")),false,true);
+        for (const auto& Name:Old)
+        {
+            const FString Dir=Root/Name;
+            for (const TCHAR* File:{TEXT("scene.rxs"),TEXT("update.rxd")})
+                if (IFileManager::Get().GetFileAgeSeconds(*(Dir/File))>3600.)
+                    IFileManager::Get().Delete(*(Dir/File),false,true,true);
+            IFileManager::Get().DeleteDirectory(*Dir,false,false); // keeps a folder with a saved EXR
+        }
+    }
     bool Start(UWorld* World, const FOptions& Options, FVector Eye=FVector::ZeroVector)
     {
         Close();
+        Purge();
         Error.Reset();
         const FString Runtime=FPaths::ConvertRelativePathToFull(
             IPluginManager::Get().FindPlugin(TEXT("RayXel"))->GetBaseDir()/TEXT("Resources/Runtime"));

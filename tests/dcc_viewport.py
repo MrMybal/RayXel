@@ -2,10 +2,13 @@
 from pathlib import Path
 import bpy
 import sys
+import tempfile
 import time
 from mathutils import Vector
 
 root = Path(__file__).resolve().parents[1]
+# Quitting saves quit.blend there: keep the session the artist may want to recover.
+bpy.context.preferences.filepaths.temporary_directory = tempfile.mkdtemp(prefix='rayxel-viewport-')
 sys.path.insert(0, str(root/'build/blender-addon'))
 import rayxel
 rayxel.register()

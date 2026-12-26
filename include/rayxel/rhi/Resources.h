@@ -581,12 +581,21 @@ struct BlasBuildStats {
     u64 residentBytes = 0;
 };
 
+struct AsyncBufferUpload {
+    BufferHandle dstBuffer{};
+    u64 dstOffset = 0ull;
+    const void* data = nullptr;
+    u64 sizeBytes = 0ull;
+};
+
 struct BlasDesc {
     std::vector<BlasGeometryInput> geometries;
     bool allowUpdate = false;
     bool preferFastTrace = true;
     std::string debugName;
     bool compact = false;
+    // Copied before the build, in the same submission: vertices, indices and what goes with them.
+    std::vector<AsyncBufferUpload> uploads;
 };
 
 struct ClasClusterInput {

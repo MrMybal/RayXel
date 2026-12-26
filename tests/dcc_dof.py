@@ -23,9 +23,6 @@ s.name = 'RayXel DOF'
 s.render.engine = 'RAYXEL'
 s.unit_settings.system = 'METRIC'
 s.unit_settings.scale_length = .06
-for o in s.objects:
-    if o.type == 'LIGHT':
-        o.data.energy *= s.unit_settings.scale_length ** 2
 
 def focus(name, mat):
     target = next(o for o in s.objects if o.type == 'MESH' and o.active_material and o.active_material.name == mat

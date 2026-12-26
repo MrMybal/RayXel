@@ -32,7 +32,8 @@ struct Textures {
         if (skySampler.valid()) device.destroySampler(skySampler);
     }
     // RXS2 record 9 is a linear lat-long environment. It has its own sampler
-    // and does not change the indices of material maps in the stream.
+    // and does not change the indices of material maps in the stream. Records 22 and 25
+    // add an Unreal sky to it, record 26 the strength and rotation of a Blender World.
     EnvironmentDesc readSky(Reader& reader) {
         const auto w=reader.get<u32>(), h=reader.get<u32>();
         require(w && h && w<=4096 && h<=2048 && w==2*h, "Invalid sky map");
@@ -55,6 +56,7 @@ struct Textures {
         EnvironmentDesc env;
         env.hdriTexIndex=take(device.textureInfo(sky)).bindlessSampledIndex;
         env.hdriSamplerIndex=device.getSamplerBindlessIndex(skySampler);
+        env.hdriSampling=makeSkySampling(rgba16,w,h);
         return env;
     }
     void add(Reader& reader,bool tile=false) {
@@ -207,9 +209,9 @@ inline MaterialDesc readSurface(Reader& r, Textures& textures, bool masked, bool
     m.ior=r.scalar(); m.transmissionWeight=r.scalar(); m.coatWeight=r.scalar();
     m.emissionColor=r.vec(); m.emissionStrength=1; m.coatRoughness=r.scalar();
     m.albedoTexIndex=textures.textureIndex(m,r.get<u32>());
+    if (m.transmissionWeight>0) m.transmissionColor=m.baseColor;
     if (extended) {
         m.alphaMasked=masked;
-        if (m.transmissionWeight>0) m.transmissionColor=m.baseColor;
         m.normalTexIndex=textures.textureIndex(m,r.get<u32>());
         m.ormTexIndex=textures.textureIndex(m,r.get<u32>());
     }
@@ -310,9 +312,12 @@ inline Bounds records(Scene& scene, Textures& textures, Reader& r, LiveScene& li
             scene.setEnvironment(e);
         } else if (op == 5 || op == 23) {
             textures.add(r,op==23);
-        } else if (op == 9 || op == 22 || op == 25) {
+        } else if (op == 9 || op == 22 || op == 25 || op == 26) {
             auto env=textures.readSky(r);
-            if (op!=9) env.hdriLightingScale=r.vec();
+            if (op==26) {
+                env.intensity=r.scalar(); env.rotationRad=r.scalar();
+                require(env.intensity>=0,"Invalid sky strength");
+            } else if (op!=9) env.hdriLightingScale=r.vec();
             if (op==25) {
                 env.capturePosition=r.vec();
                 env.cloudBase=r.scalar(); env.cloudThickness=r.scalar(); env.cloudShadowStrength=r.scalar();

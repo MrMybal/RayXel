@@ -48,6 +48,7 @@ Scene::~Scene() {
     clear();
     if (cameraBuf_.valid()) device_.destroyBuffer(cameraBuf_);
     if (envBuf_.valid()) device_.destroyBuffer(envBuf_);
+    if (skyBuf_.valid()) device_.destroyBuffer(skyBuf_);
     if (meshesBuf_.valid()) device_.destroyBuffer(meshesBuf_);
     if (instancesBuf_.valid()) device_.destroyBuffer(instancesBuf_);
     if (materialsBuf_.valid()) device_.destroyBuffer(materialsBuf_);
@@ -114,11 +115,6 @@ Status Scene::uploadMesh(const MeshDesc& desc, MeshEntry& entry) {
     auto vbRes = device_.createBuffer(vbDesc);
     if (!vbRes) return vbRes.status();
 
-    if (Status st = device_.uploadBuffer(vbRes.value(), desc.vertices.data(), vbDesc.size); !st) {
-        device_.destroyBuffer(vbRes.value());
-        return st;
-    }
-
     rhi::BufferDesc ibDesc{};
     ibDesc.size = static_cast<u64>(desc.indices.size()) * sizeof(u32);
     ibDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst |
@@ -131,16 +127,12 @@ Status Scene::uploadMesh(const MeshDesc& desc, MeshEntry& entry) {
         device_.destroyBuffer(vbRes.value());
         return ibRes.status();
     }
-    if (Status st = device_.uploadBuffer(ibRes.value(), desc.indices.data(), ibDesc.size); !st) {
-        device_.destroyBuffer(vbRes.value());
-        device_.destroyBuffer(ibRes.value());
-        return st;
-    }
 
     rhi::BufferHandle triMatBuf{};
-    if (!desc.triangleMaterials.empty()) {
+    const u64 triMatBytes = static_cast<u64>(desc.triangleMaterials.size()) * sizeof(u32);
+    if (triMatBytes != 0ull) {
         rhi::BufferDesc tmDesc{};
-        tmDesc.size = static_cast<u64>(desc.triangleMaterials.size()) * sizeof(u32);
+        tmDesc.size = triMatBytes;
         tmDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::TransferDst |
                        rhi::BufferUsage::ShaderDeviceAddress;
         tmDesc.memory = rhi::MemoryUsage::GpuOnly;
@@ -152,15 +144,8 @@ Status Scene::uploadMesh(const MeshDesc& desc, MeshEntry& entry) {
             device_.destroyBuffer(ibRes.value());
             return tmRes.status();
         }
-        if (Status st = device_.uploadBuffer(tmRes.value(), desc.triangleMaterials.data(), tmDesc.size); !st) {
-            device_.destroyBuffer(vbRes.value());
-            device_.destroyBuffer(ibRes.value());
-            device_.destroyBuffer(tmRes.value());
-            return st;
-        }
         triMatBuf = tmRes.value();
     }
-
     rhi::BlasGeometryInput geo{};
     geo.vertexBuffer = vbRes.value();
     geo.vertexOffset = 0ull;
@@ -175,14 +160,18 @@ Status Scene::uploadMesh(const MeshDesc& desc, MeshEntry& entry) {
     blasDesc.geometries.push_back(geo);
     blasDesc.preferFastTrace = true;
     blasDesc.debugName = desc.debugName + ".BLAS";
-    // Avoid a second submit for tiny meshes. All Scene meshes are immutable.
-    blasDesc.compact = triCount >= 2048u;
+    blasDesc.uploads = {{vbRes.value(), 0ull, desc.vertices.data(), vbDesc.size},
+                        {ibRes.value(), 0ull, desc.indices.data(), ibDesc.size}};
+    if (triMatBuf.valid()) blasDesc.uploads.push_back({triMatBuf, 0ull, desc.triangleMaterials.data(), triMatBytes});
+    // Avoid a second submit for tiny meshes, and for the ones a host replaces again and again.
+    blasDesc.compact = triCount >= 2048u && !entry.animated;
     rhi::BlasBuildStats sizes{};
     auto blasRes = device_.createBlas(blasDesc, &sizes);
     if (!blasRes) {
-        device_.destroyBuffer(vbRes.value());
-        device_.destroyBuffer(ibRes.value());
-        if (triMatBuf.valid()) device_.destroyBuffer(triMatBuf);
+        // The submission may still run when its wait failed: retire what it uses.
+        device_.retireBuffer(vbRes.value());
+        device_.retireBuffer(ibRes.value());
+        if (triMatBuf.valid()) device_.retireBuffer(triMatBuf);
         return blasRes.status();
     }
 
@@ -213,6 +202,9 @@ Status Scene::uploadMesh(const MeshDesc& desc, MeshEntry& entry) {
     entry.localCenter = bCenter;
     entry.localRadius = std::sqrt(maxR2);
     entry.opaque = desc.opaque;
+    entry.materials = desc.triangleMaterials;
+    std::sort(entry.materials.begin(), entry.materials.end());
+    entry.materials.erase(std::unique(entry.materials.begin(), entry.materials.end()), entry.materials.end());
     return Status::ok();
 }
 
@@ -221,9 +213,11 @@ Status Scene::replaceMesh(MeshHandle handle, const MeshDesc& desc) {
         meshes_[handle.index].generation != handle.generation) {
         return Status::error(StatusCode::InvalidArgument, "Invalid mesh for replacement");
     }
-    MeshEntry replacement{};
-    if (auto st = uploadMesh(desc, replacement); !st) return st;
     auto& old = meshes_[handle.index];
+    MeshEntry replacement{};
+    replacement.animated = old.replaced;
+    replacement.replaced = true;
+    if (auto st = uploadMesh(desc, replacement); !st) return st;
     retireMesh(old);
     replacement.generation = handle.generation;
     old = replacement;
@@ -475,6 +469,19 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
                     envDesc_.cloudShadowStrength,envDesc_.intensity};
                 gpuEnv.horizonAndRot={float(c.x-eye.x),float(c.y-eye.y),float(c.z-eye.z),envDesc_.rotationRad};
             }
+            if (const auto& sky = envDesc_.hdriSampling) {
+                if (sky != skyUploaded_) {
+                    const u64 bytes = sky->cells.size() * sizeof(GpuSkyCell);
+                    skyUploaded_.reset();
+                    if (Status st = ensureStorageBuffer(skyBuf_, skyBufCap_, bytes, "RayXel.Sky", rhi::MemoryUsage::GpuOnly); !st)
+                        return st;
+                    if (Status st = device_.uploadBuffer(skyBuf_, sky->cells.data(), bytes); !st) return st;
+                    skyUploaded_ = sky;
+                }
+                gpuEnv.skyCells = device_.getBufferDeviceAddress(skyBuf_);
+                gpuEnv.skyColumns = sky->columns;
+                gpuEnv.skyRows = sky->rows;
+            }
         }
         if (Status st = device_.uploadBuffer(envBuf_, &gpuEnv, sizeof(gpuEnv)); !st) {
             return st;
@@ -487,6 +494,9 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
         std::vector<GpuMesh> gpuMeshes;
         gpuMeshes.reserve(std::max<std::size_t>(meshes_.size(), 1u));
         for (const auto& m : meshes_) {
+            // The shaders index the material table with these values. The materials may come after the mesh.
+            if (!m.materials.empty() && m.materials.back() >= materials_.size())
+                return Status::error(StatusCode::OutOfBounds, "triangleMaterials refers to a material that does not exist");
             GpuMesh gm{};
             gm.verticesAddr = device_.getBufferDeviceAddress(m.vertexBuf);
             gm.indicesAddr = device_.getBufferDeviceAddress(m.indexBuf);
@@ -624,8 +634,7 @@ Result<GpuSceneBindings> Scene::syncToGpu(u32 renderWidth, u32 renderHeight, boo
             ti.instanceCustomIndex = i;
             ti.mask = entry.desc.visibilityMask;
             const bool opaque = meshes_[entry.desc.mesh.index].opaque;
-            ti.forceNoOpaque = opaque && entry.desc.material.index < materials_.size() &&
-                               testsCandidates(materials_[entry.desc.material.index]);
+            ti.forceNoOpaque = opaque && anyMaterial(entry.desc, testsCandidates);
             ti.forceOpaque = entry.desc.forceOpaque && opaque;
             ti.blas = meshes_[entry.desc.mesh.index].blas;
             tlasDesc.instances.push_back(ti);
@@ -707,15 +716,13 @@ std::vector<Vec4f> Scene::collectSpecularCasterSpheresCamRel(u32 maxCount) const
     for (const auto& inst : instances_) {
         if (out.size() >= maxCount) break;
         if (!inst.desc.mesh.valid() || inst.desc.mesh.index >= meshes_.size()) continue;
-        const u32 matIdx = (inst.desc.material.valid() && inst.desc.material.index < materials_.size())
-                               ? inst.desc.material.index
-                               : 0u;
-        const GpuMaterial& mat = materials_[matIdx];
-        const f32 metallic = mat.baseParams.x;
-        const f32 roughness = mat.baseParams.y;
-        const f32 transW = mat.diffuseAndSubsurface.y;
-        if (mat.surfaceFlags & 8u) continue; // light crosses sheets without bending
-        const bool isSpecularCaster = (transW > 0.3f) || (metallic > 0.8f && roughness < 0.06f);
+        const bool isSpecularCaster = anyMaterial(inst.desc, [](const GpuMaterial& mat) {
+            if (mat.surfaceFlags & 8u) return false; // light crosses sheets without bending
+            const f32 metallic = mat.baseParams.x;
+            const f32 roughness = mat.baseParams.y;
+            const f32 transW = mat.diffuseAndSubsurface.y;
+            return transW > 0.3f || (metallic > 0.8f && roughness < 0.06f);
+        });
         if (!isSpecularCaster) continue;
 
         const MeshEntry& mesh = meshes_[inst.desc.mesh.index];

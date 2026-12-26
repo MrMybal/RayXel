@@ -52,6 +52,15 @@ bool isFinite3(const T* v) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
+bool isInvertible(const float* m) noexcept {
+    for (int i = 0; i < 16; ++i)
+        if (!std::isfinite(m[i])) return false;
+    const auto at = [m](int i) { return static_cast<double>(m[i]); };
+    const double det = at(0) * (at(5) * at(10) - at(6) * at(9)) - at(4) * (at(1) * at(10) - at(2) * at(9)) +
+                       at(8) * (at(1) * at(6) - at(2) * at(5));
+    return std::isfinite(det) && det != 0.0;
+}
+
 } // namespace
 
 // No C++ exception may cross the C boundary: the caller could not catch it.
@@ -112,6 +121,15 @@ uint64_t rxContextGetValidationErrorCount(RxContext ctx) {
     return ctx->device->validationErrorCount();
 }
 
+RxStatus rxContextSetSceneBounds(RxContext ctx, const float boundsMin[3], const float boundsMax[3]) try {
+    if (!ctx || !boundsMin || !boundsMax || !isFinite3(boundsMin) || !isFinite3(boundsMax) ||
+        !(boundsMin[0] < boundsMax[0]) || !(boundsMin[1] < boundsMax[1]) || !(boundsMin[2] < boundsMax[2]))
+        return RX_ERR_INVALID_ARG;
+    if (!ctx->neuralHub) return RX_OK;
+    return mapStatus(ctx->neuralHub->setSceneBounds({boundsMin[0], boundsMin[1], boundsMin[2]},
+                                                    {boundsMax[0], boundsMax[1], boundsMax[2]}));
+} RX_GUARDED
+
 RxStatus rxCreateScene(RxContext ctx, RxScene* outScene) try {
     if (!ctx || !ctx->device || !outScene) return RX_ERR_INVALID_ARG;
     auto* s = new RxScene_T();
@@ -134,6 +152,8 @@ RxStatus rxSceneAddMesh(RxScene scene, const RxVertex* vertices, uint32_t vertex
                         const uint32_t* indices, uint32_t indexCount,
                         const char* debugName, RxHandle* outMesh) try {
     if (!scene || !scene->scene || !vertices || !indices || !outMesh) return RX_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < vertexCount; ++i)
+        if (!isFinite3(&vertices[i].px) || !isFinite3(&vertices[i].nx)) return RX_ERR_INVALID_ARG;
     rayxel::scene::MeshDesc md{};
     md.debugName = debugName ? debugName : "Mesh";
     md.vertices.resize(vertexCount);
@@ -178,7 +198,8 @@ RxStatus rxSceneAddInstance(RxScene scene, RxHandle mesh, RxHandle material,
                             const float* colMajorMat4, uint32_t objectId,
                             RxHandle* outInstance) try {
     if (!scene || !scene->scene || mesh >= scene->meshes.size() ||
-        (material != RX_INVALID_HANDLE && material >= scene->materials.size())) return RX_ERR_INVALID_ARG;
+        (material != RX_INVALID_HANDLE && material >= scene->materials.size()) ||
+        (colMajorMat4 && !isInvertible(colMajorMat4))) return RX_ERR_INVALID_ARG;
     rayxel::scene::InstanceDesc id{};
     id.mesh = scene->meshes[mesh];
     if (material != RX_INVALID_HANDLE) id.material = scene->materials[material];
@@ -196,7 +217,10 @@ RxStatus rxSceneAddInstance(RxScene scene, RxHandle mesh, RxHandle material,
 } RX_GUARDED
 
 RxStatus rxSceneAddLight(RxScene scene, const RxLightDesc* desc, RxHandle* outLight) try {
-    if (!scene || !scene->scene || !desc || static_cast<unsigned>(desc->type) > RX_LIGHT_SPOT)
+    if (!scene || !scene->scene || !desc || static_cast<unsigned>(desc->type) > RX_LIGHT_SPOT ||
+        !isFinite3(desc->position) || !isFinite3(desc->direction) || !isFinite3(desc->tangent) ||
+        !isFinite3(desc->color) || !std::isfinite(desc->intensity) || !std::isfinite(desc->radius) ||
+        !std::isfinite(desc->width) || !std::isfinite(desc->height))
         return RX_ERR_INVALID_ARG;
     rayxel::scene::LightDesc ld{};
     ld.type = static_cast<rayxel::scene::LightType>(desc->type);
@@ -232,7 +256,8 @@ RxStatus rxSceneSetDof(RxScene scene, RxDofMode mode, float apertureRadius, floa
 
 RxStatus rxSceneSetCamera(RxScene scene, const RxCameraDesc* desc) try {
     if (!scene || !scene->scene || !desc || !isFinite3(desc->position) || !isFinite3(desc->target) ||
-        !isFinite3(desc->up) || !(desc->verticalFovDeg > 0.0f && desc->verticalFovDeg < 180.0f))
+        !isFinite3(desc->up) || !(desc->verticalFovDeg > 0.0f && desc->verticalFovDeg < 180.0f) ||
+        !std::isfinite(desc->apertureRadius) || desc->apertureRadius < 0.0f)
         return RX_ERR_INVALID_ARG;
     rayxel::scene::CameraDesc cd{};
     cd.dofMode = scene->scene->camera().dofMode; // chosen by rxSceneSetDof
@@ -269,7 +294,7 @@ void rxDestroySession(RxSession session) {
 
 static RxStatus renderStep(RxSession session, RxScene scene, const RxRenderSettings* settings,
                            uint32_t ndlScale, RxRenderStats* outStats) {
-    if (!session || !session->session || !scene || !scene->scene || !settings ||
+    if (!session || !session->session || !scene || !scene->scene || session->ctx != scene->ctx || !settings ||
         static_cast<unsigned>(settings->toneMap) > RX_TONEMAP_FILMIC ||
         static_cast<unsigned>(settings->displayAov) > RX_AOV_RAW_COMBINED) return RX_ERR_INVALID_ARG;
     rayxel::render::RenderSettings rs{};

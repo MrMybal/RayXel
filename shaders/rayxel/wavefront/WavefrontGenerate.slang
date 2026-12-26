@@ -9,16 +9,6 @@ import rayxel.wavefront.WavefrontCommon;
 [[vk::push_constant]]
 ConstantBuffer<WavefrontPushConstants> pc;
 
-float2 r2Jitter(uint sampleIdx, uint pixelHash) {
-    const float g = 1.32471795724474602596;
-    const float a1 = 1.0 / g;
-    const float a2 = 1.0 / (g * g);
-    float2 shift = float2(
-        float(pcgHash(pixelHash) >> 8u) * (1.0 / 16777216.0),
-        float(pcgHash(pixelHash ^ 0x68BC21EBu) >> 8u) * (1.0 / 16777216.0));
-    return frac(shift + float2(a1, a2) * float(sampleIdx + 1u));
-}
-
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csWavefrontGenerate(uint3 tid : SV_DispatchThreadID) {

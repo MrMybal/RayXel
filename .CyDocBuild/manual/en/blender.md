@@ -25,3 +25,5 @@ In **Edit → Preferences → Extensions**, use **Install from Disk** in the top
 4. Press **F12** for the active camera. In **Render Result**, choose **Image → Save As**. Use **Esc** to interrupt rendering.
 
 The extension reads evaluated meshes, instances, per-face materials and simple shader inputs. For a missing texture, connect the image directly to Base Color. Complex node networks can produce a different result.
+
+To light the scene with an HDRI, connect an equirectangular **Environment Texture** directly to the **Background** color of the World. Its strength is used, and a **Mapping** node can turn it around the vertical axis. Images wider than 4096 pixels are reduced to that width. Any other World setup, such as a procedural sky or a mirror ball, lights the scene with a plain color.

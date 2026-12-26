@@ -80,6 +80,8 @@ void csWavefrontTraceCausticPhotons(uint3 tid : SV_DispatchThreadID) {
            + l.tangentAndWidth.xyz * ((uPos.x - 0.5) * w)
            + l.bitangentAndHeight.xyz * ((uPos.y - 0.5) * h);
         float3 ln = normalize(l.dirAndRadius.xyz);
+        // A two-sided light also emits from its back.
+        if (l.extra.z > 0.5 && dot(ln, casterCenter - ro) < 0.0) ln = -ln;
         ro += ln * 2e-3;
 
         float3 toCaster = casterCenter - ro;

@@ -25,3 +25,5 @@ Dans **Édition → Préférences → Extensions**, utilisez **Installer depuis 
 4. Appuyez sur **F12** pour rendre la caméra active. Dans **Render Result**, choisissez **Image → Enregistrer sous**. Utilisez **Échap** pour interrompre le calcul.
 
 L’extension lit les maillages évalués, les instances, les matériaux par face et les entrées simples des shaders. Si une texture manque, reliez son image directement à Base Color. Les graphes de nœuds complexes peuvent produire un résultat différent.
+
+Pour éclairer la scène avec une HDRI, reliez une **Texture d’environnement** équirectangulaire directement à la couleur du nœud **Arrière-plan** du monde. Son intensité est reprise et un nœud **Mapping** peut la tourner autour de l’axe vertical. Les images de plus de 4096 pixels de large sont réduites à cette largeur. Toute autre configuration du monde, comme un ciel procédural ou une projection en boule miroir, éclaire la scène avec une couleur unie.

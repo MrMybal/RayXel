@@ -35,6 +35,11 @@ struct FBakeCache
     TMap<TWeakObjectPtr<UObject>,TSharedPtr<FBakedSurface>> Items;
     int64 Used=0;
     void Reset() { Items.Reset(); Used=0; }
+    void Forget(UObject* Key)
+    {
+        TSharedPtr<FBakedSurface> Data;
+        if (Items.RemoveAndCopyValue(Key,Data) && Data) Used-=Data->Bytes();
+    }
     void Remember(UObject* Key,const TSharedPtr<FBakedSurface>& Data)
     {
         if (Data && Used+Data->Bytes()<=256ll*1024*1024)

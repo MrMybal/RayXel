@@ -8,6 +8,7 @@
 #include "rayxel/scene/Lights.h"
 #include "rayxel/scene/Material.h"
 
+#include <algorithm>
 #include <span>
 #include <string>
 #include <vector>
@@ -182,11 +183,22 @@ private:
         Vec3f localCenter{0.0f, 0.0f, 0.0f};
         f32 localRadius = 0.0f;
         bool opaque = true;
+        bool replaced = false; // replaceMesh() was used once...
+        bool animated = false; // ... and again: a skin or a ribbon, not worth compacting
+        std::vector<u32> materials; // the distinct triangleMaterials, in increasing order
         u32 generation = 1u;
     };
 
     [[nodiscard]] Status uploadMesh(const MeshDesc& desc, MeshEntry& entry);
     void retireMesh(const MeshEntry& mesh);
+    // True when one of the materials seen on this instance matches. Triangle materials replace its own.
+    template <class Match>
+    [[nodiscard]] bool anyMaterial(const InstanceDesc& instance, Match&& match) const {
+        const auto& own = meshes_[instance.mesh.index].materials;
+        if (own.empty()) return instance.material.index < materials_.size() && match(materials_[instance.material.index]);
+        return std::any_of(own.begin(), own.end(),
+                           [&](u32 index) { return index < materials_.size() && match(materials_[index]); });
+    }
 
     struct InstanceEntry {
         InstanceDesc desc{};
@@ -223,6 +235,9 @@ private:
 
     rhi::BufferHandle cameraBuf_{};
     rhi::BufferHandle envBuf_{};
+    rhi::BufferHandle skyBuf_{};
+    u64 skyBufCap_ = 0ull;
+    std::shared_ptr<const SkySampling> skyUploaded_; // what skyBuf_ holds
     rhi::BufferHandle meshesBuf_{};
     u64 meshesBufCap_ = 0ull;
     rhi::BufferHandle instancesBuf_{};

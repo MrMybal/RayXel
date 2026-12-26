@@ -109,7 +109,7 @@ public struct WavefrontShadowRay {
     public float3 radiance;        // throughput * localDirect (added to path.radiance)
     public uint trainSlot;         // kInvalidTrainSlot if not a training path
     public float3 localDirect;     // un-multiplied direct radiance at vertex (for CyNRC/CyNPG training)
-    public uint meta;              // bits 0..7 = bounce, bits 8..15 = lightClusterId, bit 16 = recordNvc
+    public uint meta;              // bits 0..7 = bounce, bits 8..15 = lightClusterId, bit 16 = recordNvc, 17 = NDL transmitted, 18 = no shadow, 19 = sky, 20 = the same path has a second ray
     public float3 worldPos;        // world-space shading position (for CyNVC training)
     public float pad0;
     public float3 diffuseRadiance; // diffuse share of radiance (for AOV split & CyNKP demodulation)
@@ -205,7 +205,7 @@ public struct WavefrontCounters {
     public uint nextRayCount;
     public uint missCount;
     public uint shadowRayCount;
-    public uint pad0;
+    public uint shadowDispatchCount; // rays of the shadow pass in flight
     public uint pad1;
     public uint pad2;
     public IndirectDispatchCmd intersectCmd;
@@ -276,7 +276,7 @@ public struct WavefrontParams {
     public RxLensSample* lensSamples;
     public uint lensSpp, lensSlot;
     public uint64_t neuralMaterials; // RxNeuralMaterial*, read by WavefrontShadeNeural only
-    public uint64_t reserved;
+    public WavefrontShadowRay* skyShadowQueue; // second rays, same slots as shadowQueue (bit 20 of its meta)
 };
 
 // Host-side test volume for RayXel's two built-in scenes, in metres.

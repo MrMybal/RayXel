@@ -58,6 +58,13 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
+def drop_program(text, name):
+    kept = [line for line in text.splitlines(True) if f"_PROGRAM({name}," not in line]
+    if len(kept) != text.count("\n") - 1:
+        raise ValueError(f"expected once: {name}")
+    return "".join(kept)
+
+
 def patch_cyskalyr(text):
     text = replace_once(text, "find_package(CySokl 0.4.0 CONFIG REQUIRED)\n",
                         "if(NOT TARGET CySokl::CySokl) # Provided by RayXel.\n"
@@ -70,6 +77,10 @@ PATCHES = {
     "cynrc/cmake/ImportCyNNL.cmake": lambda t: guard_import(t, "CYNRC"),
     "cyncc/cmake/ImportCyNNL.cmake": lambda t: guard_import(t, "CYNCC"),
     "cyskalyr/CMakeLists.txt": patch_cyskalyr,
+    # Optional kernels of an inline path that RayXel does not call. slangc needs up to
+    # 20 minutes for each, more than all the other shaders together.
+    "cynrc/src/vk/programs.inc": lambda t: drop_program(t, "cynrc_inline_eval_coopvec"),
+    "cyncc/src/vk/programs.inc": lambda t: drop_program(t, "cyncc_inline_eval_coopvec"),
     # clang-cl warns about /MP, which only the Visual Studio generator needs.
     "cynkp/CMakeLists.txt": lambda t: replace_once(
         t, "PRIVATE /W4 /permissive- /Zc:__cplusplus /MP)", "PRIVATE /W4 /permissive- /Zc:__cplusplus)"),

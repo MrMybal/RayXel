@@ -75,7 +75,14 @@ public static const uint kLightPoint = 1u;
 public static const uint kLightAreaRect = 2u;
 public static const uint kLightSpot = 3u;
 
-// Matches rayxel::scene::GpuEnvironment (64 bytes)
+// Matches rayxel::scene::GpuSkyCell (12 bytes)
+public struct GpuSkyCell {
+    public float pdf;  // per steradian, the same for every direction of the cell
+    public float keep; // alias table: probability to keep this cell once drawn
+    public uint alias;
+};
+
+// Matches rayxel::scene::GpuEnvironment (80 bytes)
 public struct GpuEnvironment {
     public float4 zenithAndIntensity;
     public float4 horizonAndRot;
@@ -84,6 +91,9 @@ public struct GpuEnvironment {
     public uint hdriSamplerIndex;
     public uint flags;
     public uint pad0;
+    public GpuSkyCell* skyCells; // [skyColumns * skyRows], nullptr when the HDRI is not sampled
+    public uint skyColumns;
+    public uint skyRows;
 };
 
 float2 skyUV(float3 d, float rot) {
@@ -111,14 +121,45 @@ public float cloudTransmission(GpuEnvironment env,float3 pos,float3 wi) {
     return lerp(1.0,exp(-tau*0.25*span/(height*wi.y)),env.zenithAndIntensity.z);
 }
 
+// Height of the clouds above the point that saw a captured sky, when they are near enough for the
+// picture to shift with the position p relative to that point. Zero otherwise.
+float skyLayer(GpuEnvironment env, float3 p) {
+    if ((env.flags&1u)==0u) return 0.0;
+    float mid=env.zenithAndIntensity.x+0.5*env.zenithAndIntensity.y;
+    return mid>max(p.y,0.0) ? mid : 0.0;
+}
+
+// Direction in the picture of what the unit direction d meets, and steradians of the picture per steradian of d.
+float3 skyLookup(GpuEnvironment env, float3 d, float3 pos, out float density) {
+    density=1.0;
+    if ((env.flags&1u)==0u || d.y<=0.01) return d;
+    float3 p=pos-env.horizonAndRot.xyz;
+    float mid=skyLayer(env,p);
+    if (mid<=0.0) return d;
+    float t=(mid-p.y)/d.y;
+    float3 q=p+d*t;
+    float inv=rsqrt(dot(q,q));
+    density=t*t*mid*inv*inv*inv/d.y;
+    return q*inv;
+}
+
+// Density per steradian with which sampleSky() draws the unit direction d from pos. Zero without a table.
+public float skyPdf(GpuEnvironment env, float3 d, float3 pos) {
+    if (env.skyCells==nullptr) return 0.0;
+    float density;
+    float3 s=skyLookup(env,d,pos,density);
+    // Below this height sampleSky() reads the picture without the shift.
+    if (s.y<=0.01 && any(s!=d)) return 0.0;
+    uint2 cell=min(uint2(skyUV(s,env.horizonAndRot.w)*float2(env.skyColumns,env.skyRows)),
+                   uint2(env.skyColumns,env.skyRows)-1u);
+    return env.skyCells[cell.y*env.skyColumns+cell.x].pdf*density;
+}
+
 public float3 evalEnvironment(GpuEnvironment env, float3 dir, bool cameraRay = false, float3 pos=float3(0.0)) {
     float3 d = normalize(dir);
     if (env.hdriTexIndex != 0xFFFFFFFFu && env.hdriSamplerIndex != 0xFFFFFFFFu) {
-        if ((env.flags&1u)!=0u && d.y>0.01) {
-            float3 p=pos-env.horizonAndRot.xyz;
-            float mid=env.zenithAndIntensity.x+0.5*env.zenithAndIntensity.y;
-            if (mid>max(p.y,0.0)) d=normalize(p+d*((mid-p.y)/d.y));
-        }
+        float density;
+        d=skyLookup(env,d,pos,density);
         return sampleBindless2D(env.hdriTexIndex,env.hdriSamplerIndex,skyUV(d,env.horizonAndRot.w)).rgb *
                env.zenithAndIntensity.w * (cameraRay ? float3(1.0) : env.groundAndPad.rgb);
     }
@@ -136,6 +177,44 @@ public struct LightSample {
     public float pdf;        // solid-angle PDF
     public bool valid;
 };
+
+// One direction towards the parts of an HDRI that stand out. The caller traces it up to dist.
+public LightSample sampleSky(GpuEnvironment env, float3 pos, float2 pick, float2 u, float dist) {
+    LightSample s;
+    s.wi=float3(0.0,1.0,0.0);
+    s.dist=dist;
+    s.radiance=float3(0.0);
+    s.pdf=0.0;
+    s.valid=false;
+    uint count=env.skyColumns*env.skyRows;
+    uint index=min(uint(pick.x*float(count)),count-1u);
+    GpuSkyCell cell=env.skyCells[index];
+    if (pick.y>=cell.keep) {
+        index=cell.alias;
+        cell=env.skyCells[index];
+    }
+    if (cell.pdf<=0.0) return s;
+    float row=float(index/env.skyColumns), rows=float(env.skyRows);
+    float y=lerp(cos(kPi*row/rows),cos(kPi*(row+1.0)/rows),u.y);
+    float phi=((float(index%env.skyColumns)+u.x)/float(env.skyColumns)-0.5)*kTwoPi-env.horizonAndRot.w;
+    float3 d=float3(float2(cos(phi),sin(phi))*sqrt(max(0.0,1.0-y*y)),y).xzy;
+    float density=1.0;
+    s.wi=d;
+    if ((env.flags&1u)!=0u && d.y>0.01) {
+        float3 p=pos-env.horizonAndRot.xyz;
+        float mid=skyLayer(env,p);
+        if (mid>0.0) {
+            s.wi=normalize(d*(mid/d.y)-p);
+            if (s.wi.y<=0.01) return s; // seen from here, that part of the clouds is read without the shift
+            skyLookup(env,s.wi,pos,density);
+        }
+    }
+    s.pdf=cell.pdf*density;
+    s.radiance=sampleBindless2D(env.hdriTexIndex,env.hdriSamplerIndex,skyUV(d,env.horizonAndRot.w)).rgb*
+               env.groundAndPad.rgb*(env.zenithAndIntensity.w/s.pdf);
+    s.valid=true;
+    return s;
+}
 
 // The wavefront integrator samples finite point lights as luminous spheres.
 // A sphere at distance d covers a cone with sin(thetaMax) = r/d. Use the

@@ -26,4 +26,3 @@ CYNRC_PROGRAM(cynrc_blend_ema, "blend_ema.slang", "mainBlendEma", "spirv_1_5", "
 CYNRC_PROGRAM(cynrc_raster_gi_query, "raster_gi_query.slang", "mainRasterGiQuery", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_raster_gi_upsample, "raster_gi_upsample.slang", "mainRasterGiUpsample", "spirv_1_5", "", "")
 CYNRC_PROGRAM(cynrc_inline_eval, "inline_eval.slang", "mainInlineEval", "spirv_1_5", "", "")
-CYNRC_PROGRAM(cynrc_inline_eval_coopvec, "inline_eval.slang", "mainInlineEval", "spirv_1_6", "spvCooperativeVectorNV", "CYNRC_COOPVEC=1")

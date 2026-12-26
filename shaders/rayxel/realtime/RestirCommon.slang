@@ -100,6 +100,12 @@ struct RestirPushConstants {
 ConstantBuffer<RestirPushConstants> pc;
 #endif
 
+// Scenes whose HDRI has bright parts run kernels compiled to aim at them: the others pay nothing for it.
+#ifdef RAYXEL_SKY_SAMPLING
+static const bool kSkySampling = true;
+#else
+static const bool kSkySampling = false;
+#endif
 static const float kDiMCap = 20.0;
 static const float kGiMCap = 20.0;
 static const float kMaxJacobian = 10.0;
@@ -108,7 +114,9 @@ float luma3(float3 c) {
     return dot(max(c, float3(0.0)), float3(0.2126, 0.7152, 0.0722));
 }
 
-float segmentTransmission(RestirParams* p, float3 origin, float3 dir, float maxDist) {
+// crossed tells whether the light went through a sheet, where a ray that bounces would have stopped.
+float segmentTransmission(RestirParams* p, float3 origin, float3 dir, float maxDist, uint mask, out bool crossed) {
+    crossed = false;
     RaytracingAccelerationStructure tlas =
         gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
     RayDesc ray;
@@ -117,17 +125,24 @@ float segmentTransmission(RestirParams* p, float3 origin, float3 dir, float maxD
     ray.TMin = 1e-4;
     ray.TMax = maxDist;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, 0x7Fu, tlasRay(ray, p.camera.originAndNear.xyz));
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, mask, tlasRay(ray, p.camera.originAndNear.xyz));
     float visibility = 1.0;
     while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            shadowCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (shadowCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
                             q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(),
-                            q.CandidateTriangleFrontFace(), visibility)) {
+                            q.CandidateTriangleFrontFace(), visibility))
             q.CommitNonOpaqueTriangleHit();
-        }
+        else if (kSkySampling && acceptCandidate(p.instances, p.meshes, p.materials, q.CandidateInstanceID(),
+                                                 q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+            crossed = true;
     }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : visibility;
+}
+
+float segmentTransmission(RestirParams* p, float3 origin, float3 dir, float maxDist) {
+    bool crossed;
+    return segmentTransmission(p, origin, dir, maxDist, 0x7Fu, crossed);
 }
 
 bool surfacesCompatible(GpuPrimarySurface a, GpuPrimarySurface b) {
@@ -196,6 +211,15 @@ float3 mediumTransmission(OpenPbrSlab s, bool frontFace, float dist) {
 }
 
 // One light sampled at a vertex without G-buffer, on both sides of a rough dielectric.
+// Share of a bright part of the sky that reaches a surface. The rays that find the sky by chance stop at
+// every object and at the lamps, so this one does too.
+float skyVisibility(RestirParams* p, float3 pos, float3 ng, float3 wi, out bool crossed) {
+    float far = p.camera.forwardAndFar.w;
+    crossed = false;
+    if (intersectAreaLights(p.lights, p.areaLightCount, pos, wi, far, true).hit) return 0.0;
+    return segmentTransmission(p, offsetRayOrigin(pos, ng, dot(wi, ng) >= 0.0 ? 1.0 : -1.0), wi, far, 0xFFu, crossed);
+}
+
 float3 secondaryDirect(RestirParams* p, OpenPbrSlab s, float3 pos, float3 ng, float3 n, float3 t, float3 b,
                        float3 wo, bool frontFace, inout RngState rng) {
     if (p.lightCount == 0u) return float3(0.0);

@@ -71,14 +71,36 @@ void storePath(WavefrontParams* p, uint index, WavefrontPathState st, uint entry
     }
 }
 
+// The cached and guided transport keeps many values alive across the whole kernel, also when it is off.
+// Images that do not use it run a kernel compiled without it. A macro, because slangc only removes the
+// code behind a null pointer that it sees as a constant.
+#ifdef RAYXEL_PLAIN_TRANSPORT
+#define NEURAL_TRANSPORT(params) nullptr
+#else
+#define NEURAL_TRANSPORT(params) params.neural
+#endif
+
+// Finite lights are found by light sampling and by the BSDF, or by light sampling alone.
+bool twoWayLights(WavefrontParams* p) {
+    return p.ptReplay == 0ull || (p.flags & 4u) != 0u;
+}
+
 // MIS weight of an emitter met by the BSDF sample of the last scattering vertex.
 float emitterWeight(WavefrontParams* p, WavefrontPathState st, AreaLightHit light) {
     // CyNCC already holds light -> specular surfaces -> last diffuse vertex.
-    if (p.neural != nullptr && (p.neural.flags & kNeuralNcc) != 0u && (st.flags & kPathCausticChain) != 0u) return 0.0;
+    WavefrontNeuralParams* np = NEURAL_TRANSPORT(p);
+    if (np != nullptr && (np.flags & kNeuralNcc) != 0u && (st.flags & kPathCausticChain) != 0u) return 0.0;
     if ((st.flags & kPathPrevDelta) != 0u) return 1.0;
     // Light sampling ignores the occluders of a light without shadows, so it takes all of it.
-    if (st.prevBsdfPdf <= 0.0 || !light.shadows) return 0.0;
+    if (!twoWayLights(p) || st.prevBsdfPdf <= 0.0 || !light.shadows) return 0.0;
     return powerHeuristic(st.prevBsdfPdf, light.pdfSolidAngle / float(max(p.lightCount, 1u)));
+}
+
+// Same for a sky met by the BSDF sample: light sampling aims at the parts of an HDRI that stand out.
+float skyWeight(WavefrontParams* p, WavefrontPathState st, uint depth) {
+    if (depth == 0u || (st.flags & kPathPrevDelta) != 0u || st.prevBsdfPdf <= 0.0) return 1.0;
+    float pdf = skyPdf(*p.environment, st.rayDir, st.rayOrigin);
+    return pdf > 0.0 ? powerHeuristic(st.prevBsdfPdf, pdf) : 1.0;
 }
 
 // The radiance found after the last recorded vertex of a training path belongs to that vertex.
@@ -98,7 +120,7 @@ void csWavefrontShadeBackground(uint3 tid : SV_DispatchThreadID) {
     uint pathIdx = p.missQueue[idx];
     WavefrontPathState st = p.pathStates[pathIdx];
     uint entryBounce = st.bounce;
-    WavefrontNeuralParams* np = p.neural;
+    WavefrontNeuralParams* np = NEURAL_TRANSPORT(p);
     uint depth = pathDepth(st);
 
     AreaLightHit alh = intersectAreaLights(p.lights, p.areaLightCount, st.rayOrigin, st.rayDir, p.camera.forwardAndFar.w, true, depth > 1u, depth == 0u);
@@ -120,7 +142,7 @@ void csWavefrontShadeBackground(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float3 envRad = evalEnvironment(*p.environment, st.rayDir, depth == 0u, st.rayOrigin);
+    float3 envRad = evalEnvironment(*p.environment, st.rayDir, depth == 0u, st.rayOrigin) * skyWeight(p, st, depth);
     float3 envContrib = st.throughput * envRad;
     if (st.bounce == 1u) st.primaryHitDist = p.camera.forwardAndFar.w;
     addEmitter(st, envContrib);
@@ -168,12 +190,19 @@ float3 sampleFoldedGuide(CynpgMixture m, float3 N, inout uint rngState, out floa
     return wi;
 }
 
-// Cheap unoccluded luminance estimate for CyNVC WRS/RIS light candidate weighting
-float estimateLightUnoccludedWeight(GpuLight l, float3 p, float3 N) {
+// Direct light comes from the lamps, then from the table of an HDRI in the kernels compiled for it.
+#ifdef RAYXEL_SKY_SAMPLING
+static const uint kDirectSources = 2u;
+#else
+static const uint kDirectSources = 1u;
+#endif
+
+// Cheap unoccluded luminance estimate to choose a light. Zero only where the light sends nothing.
+float estimateLightUnoccludedWeight(GpuLight l, float3 p, float3 N, bool indirect) {
     uint type = asuint(l.posAndType.w);
     float3 col = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
-    float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
-    if (lum <= 1e-6) return 0.0;
+    float lum = dot(col, float3(0.2126, 0.7152, 0.0722)) * lightFalloff(l, p, indirect);
+    if (!(lum > 0.0)) return 0.0;
     if (type == kLightDirectional) {
         // Never zero: the angular radius, a normal map or a rough transmission can still reach it.
         float cosTheta = max(dot(N, normalize(-l.dirAndRadius.xyz)), 0.05);
@@ -187,10 +216,12 @@ float estimateLightUnoccludedWeight(GpuLight l, float3 p, float3 N) {
         float3 ln = normalize(l.dirAndRadius.xyz);
         float cosL = dot(ln, -wi);
         if (l.extra.z > 0.5) cosL = abs(cosL);
-        if (cosL <= 1e-5) return 0.0;
+        if (cosL <= 0.0) return 0.0;
         float area = max(l.tangentAndWidth.w * l.bitangentAndHeight.w, 1e-4);
-        return lum * area * cosL * cosTheta / dist2;
+        // Seen from close by, the centre says little about the rest of the rectangle.
+        return lum * area * max(cosL, 0.05) * cosTheta / max(dist2, 0.25 * area);
     }
+    if (type == kLightSpot) lum *= smoothstep(l.extra.y, l.extra.x, dot(normalize(l.dirAndRadius.xyz), -wi));
     return lum * cosTheta / dist2;
 }
 
@@ -207,7 +238,7 @@ void csWavefrontShadeSurface(uint3 tid : SV_DispatchThreadID) {
     uint pathIdx = hit.pathIndex;
     WavefrontPathState st = p.pathStates[pathIdx];
     uint entryBounce = st.bounce;
-    WavefrontNeuralParams* np = p.neural;
+    WavefrontNeuralParams* np = NEURAL_TRANSPORT(p);
     uint depth = pathDepth(st);
 
     AreaLightHit alh = intersectAreaLights(p.lights, p.areaLightCount, st.rayOrigin, st.rayDir, hit.tHit, true, depth > 1u, depth == 0u);
@@ -638,103 +669,127 @@ void csWavefrontShadeSurface(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    bool twoWay = p.ptReplay == 0ull || (p.flags & 4u) != 0u;
-    // Next Event Estimation (Uniform or CyNVC-Guided Unbiased WRS/RIS + MIS)
+    bool twoWay = twoWayLights(p);
+    // Next Event Estimation (unbiased RIS over the lights, guided by CyNVC when it is on, + MIS).
+    // An HDRI that has bright parts then gets a sample and a shadow ray of its own.
     // -------------------------------------------------------------------------
-    if (p.lightCount > 0u && !cachedCaustic) {
-        uint chosenLight = 0u;
-        float lightSelectionWeight = float(p.lightCount); // 1 / P(pick light)
-        // The MIS heuristics use this fixed density on both sides, also when CyNVC picks the light:
-        // the RIS weight corrects the choice and the MIS weights still sum to one.
-        float lightPickPdf = 1.0 / float(p.lightCount);
+    uint shadowSlot = 0u, firstMeta = 0u;
+    bool shadowed = false;
+    for (uint source = 0u; source < kDirectSources; ++source) {
+        LightSample ls = {};
+        float selectionWeight = 1.0; // 1 / P(pick light)
+        float misPdf = 0.0;          // of this sample, for a direction the BSDF continuation can also draw
+        uint rayMeta = trainVertIdx & 0xFFu;
+        if (source == 0u) {
+            if (p.lightCount == 0u || cachedCaustic) continue;
+            uint chosenLight = 0u;
+            selectionWeight = float(p.lightCount);
+            // The MIS heuristics use this fixed density on both sides: the RIS weight corrects the choice
+            // and the MIS weights still sum to one.
+            float lightPickPdf = 1.0 / float(p.lightCount);
 
-        bool useNvc = (np != nullptr) && ((np.flags & kNeuralNvc) != 0u) &&
-                      (np.nvcVisOut != nullptr) && (p.lightCount > 1u);
-        if (useNvc) {
-            uint clusterCount = max(np.nvcClusterCount, 1u);
-            uint visBase = idx * clusterCount;
-            uint candCount = min(p.lightCount, 8u);
-            CynvcReservoir r = cynvcEmptyReservoir();
-            float propPdf = 1.0 / float(p.lightCount);
-            for (uint c = 0u; c < candCount; ++c) {
-                uint lIdx = (candCount == p.lightCount)
-                    ? c
-                    : min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
-                float unocc = estimateLightUnoccludedWeight(p.lights[lIdx], posCamRel, N);
-                float predVis = np.nvcVisOut[visBase + (lIdx % clusterCount)];
-                float pGuided = cynvcGuidedTargetPdf(unocc, predVis, np.nvcMinVisibility);
-                cynvcWeightedReservoirUpdate(r, lIdx, pGuided, propPdf, rng.nextFloat());
-            }
-            if (r.weightSum > 0.0 && r.selectedTargetPdf > 0.0) {
-                chosenLight = r.lightIndex;
-                // Unbiased RIS weight: W = weightSum / (M * p_target(chosen))
-                lightSelectionWeight = r.weightSum / max(float(r.candidateCount) * r.selectedTargetPdf, 1e-8);
-            } else {
-                chosenLight = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
-            }
-        } else {
-            chosenLight = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
-        }
-
-        GpuLight light = p.lights[chosenLight];
-        // sampleLight divides by 1/lightCount internally; rescale to our actual lightSelectionWeight
-        LightSample ls = sampleLight(light, posCamRel, rng.nextFloat2(), 1u, true, depth > 0u);
-        if (ls.valid && asuint(light.posAndType.w)==kLightDirectional)
-            ls.radiance*=cloudTransmission(*p.environment,posCamRel,ls.wi);
-        if (ls.valid) {
-            float NdotL = dot(N, ls.wi);
-            bool transmit = (NdotL < 0.0);
-            if (NdotL > 1e-5 || (transmit && transW > 1e-4)) {
-                BsdfEval ev = EVAL_BSDF(ls.wi);
-                if (any(ev.f > float3(0.0))) {
-                    uint lType = asuint(light.posAndType.w);
-                    float misWeight = 1.0;
-                    // Only apply MIS when a BSDF continuation can actually reach the emitter.
-                    if (twoWay && (lType == kLightAreaRect || isSphereLight(light)) && castsShadow(light) &&
-                        depth + 1u < p.maxBounces && ev.pdf > 1e-7) {
-                        float continuationPdf = ev.pdf;
-                        if (useNpg) {
-                            float guided = transmit ? 0.0 : foldedGuidePdf(mix, N, ls.wi);
-                            continuationPdf = lerp(ev.pdf, guided, alpha);
-                        }
-                        misWeight = powerHeuristic(ls.pdf * lightPickPdf, continuationPdf);
-                    }
-                    float3 localDirect = ev.f * abs(NdotL) * (ls.radiance * lightSelectionWeight) * misWeight;
-                    float3 localDiffDirect = ev.fDiffuse * abs(NdotL) * (ls.radiance * lightSelectionWeight) * misWeight;
-                    float3 contrib = st.throughput * localDirect;
-                    float3 diffContrib = (st.bounce == 0u)
-                        ? (st.throughput * localDiffDirect)
-                        : contrib * st.aovExtra.xyz;
-                    if (all(isfinite(contrib)) && max(contrib.x, max(contrib.y, contrib.z)) > 1e-7) {
-                        uint clusterId = (np != nullptr && np.nvcClusterCount > 0u)
-                            ? (chosenLight % np.nvcClusterCount)
-                            : 0u;
-                        bool recordNvc = (np != nullptr) && ((np.flags & kNeuralNvcTrain) != 0u);
-                        WavefrontShadowRay sr;
-                        sr.origin = offsetRayOrigin(posCamRel, geomN, transmit ? -1.0 : 1.0);
-                        sr.tMax = ls.dist;
-                        sr.dir = ls.wi;
-                        sr.pathIndex = pathIdx;
-                        sr.radiance = contrib;
-                        sr.trainSlot = recordTrainVert ? st.trainSlot : kInvalidTrainSlot;
-                        sr.localDirect = localDirect;
-                        sr.meta = (trainVertIdx & 0xFFu) | ((clusterId & 0xFFu) << 8u) | (recordNvc ? (1u << 16u) : 0u);
-                        // Snapshot the lobe at the originating vertex. The BSDF sample below
-                        // can advance the path before shadow visibility is evaluated.
-                        if ((p.flags & kNdlQuality) != 0u &&
-                            (st.bounce == 0u ? transmit : (st.flags & kNdlTransmitted) != 0u))
-                            sr.meta |= 1u << 17u;
-                        if (!castsShadow(light)) sr.meta |= 1u << 18u;
-                        sr.worldPos = posWorld;
-                        sr.pad0 = 0.0;
-                        sr.diffuseRadiance = clamp(diffContrib, float3(0.0), contrib);
-                        sr.pad1 = 0.0;
-                        uint sSlot;
-                        InterlockedAdd(p.counters.shadowRayCount, 1u, sSlot);
-                        p.shadowQueue[sSlot] = sr;
-                    }
+            bool useNvc = (np != nullptr) && ((np.flags & kNeuralNvc) != 0u) &&
+                          (np.nvcVisOut != nullptr);
+            if (p.lightCount > 1u) {
+                uint clusterCount = useNvc ? max(np.nvcClusterCount, 1u) : 1u;
+                uint visBase = idx * clusterCount;
+                uint candCount = min(p.lightCount, 8u);
+                CynvcReservoir r = cynvcEmptyReservoir();
+                float propPdf = 1.0 / float(p.lightCount);
+                for (uint c = 0u; c < candCount; ++c) {
+                    uint lIdx = (candCount == p.lightCount)
+                        ? c
+                        : min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
+                    float pGuided = estimateLightUnoccludedWeight(p.lights[lIdx], posCamRel, N, depth > 0u);
+                    if (useNvc)
+                        pGuided = cynvcGuidedTargetPdf(pGuided, np.nvcVisOut[visBase + (lIdx % clusterCount)], np.nvcMinVisibility);
+                    cynvcWeightedReservoirUpdate(r, lIdx, pGuided, propPdf, rng.nextFloat());
+                }
+                if (r.weightSum > 0.0 && r.selectedTargetPdf > 0.0) {
+                    chosenLight = r.lightIndex;
+                    // Unbiased RIS weight: W = weightSum / (M * p_target(chosen))
+                    selectionWeight = r.weightSum / max(float(r.candidateCount) * r.selectedTargetPdf, 1e-8);
+                } else {
+                    chosenLight = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
                 }
             }
+
+            GpuLight light = p.lights[chosenLight];
+            // sampleLight divides by 1/lightCount internally; rescale to our actual selectionWeight
+            ls = sampleLight(light, posCamRel, rng.nextFloat2(), 1u, true, depth > 0u);
+            uint lType = asuint(light.posAndType.w);
+            if (ls.valid && lType == kLightDirectional)
+                ls.radiance *= cloudTransmission(*p.environment, posCamRel, ls.wi);
+            // Only apply MIS when a BSDF continuation can actually reach the emitter.
+            if (twoWay && (lType == kLightAreaRect || isSphereLight(light)) && castsShadow(light) &&
+                depth + 1u < p.maxBounces)
+                misPdf = ls.pdf * lightPickPdf;
+            uint clusterId = (np != nullptr && np.nvcClusterCount > 0u) ? (chosenLight % np.nvcClusterCount) : 0u;
+            bool recordNvc = (np != nullptr) && ((np.flags & kNeuralNvcTrain) != 0u);
+            rayMeta |= ((clusterId & 0xFFu) << 8u) | (recordNvc ? (1u << 16u) : 0u);
+            if (!castsShadow(light)) rayMeta |= 1u << 18u;
+        }
+#ifdef RAYXEL_SKY_SAMPLING
+        else {
+            // The sky lights the vertices that a continuation can leave towards it, with or without this sample.
+            if (depth + 1u >= p.maxBounces) continue;
+            ls = sampleSky(*p.environment, posCamRel, rng.nextFloat2(), rng.nextFloat2(), p.camera.forwardAndFar.w);
+            // A lamp in front of the sky hides it from the continuation as well.
+            if (ls.valid && intersectAreaLights(p.lights, p.areaLightCount, posCamRel, ls.wi, ls.dist, true).hit)
+                ls.valid = false;
+            misPdf = ls.pdf;
+            rayMeta |= 1u << 19u;
+        }
+#endif
+        if (!ls.valid) continue;
+        float NdotL = dot(N, ls.wi);
+        bool transmit = (NdotL < 0.0);
+        if (!(NdotL > 1e-5 || (transmit && transW > 1e-4))) continue;
+        BsdfEval ev = EVAL_BSDF(ls.wi);
+        if (!any(ev.f > float3(0.0))) continue;
+        float misWeight = 1.0;
+        if (misPdf > 0.0 && ev.pdf > 1e-7) {
+            float continuationPdf = ev.pdf;
+            if (useNpg) {
+                float guided = transmit ? 0.0 : foldedGuidePdf(mix, N, ls.wi);
+                continuationPdf = lerp(ev.pdf, guided, alpha);
+            }
+            misWeight = powerHeuristic(misPdf, continuationPdf);
+        }
+        float3 localDirect = ev.f * abs(NdotL) * (ls.radiance * selectionWeight) * misWeight;
+        float3 localDiffDirect = ev.fDiffuse * abs(NdotL) * (ls.radiance * selectionWeight) * misWeight;
+        float3 contrib = st.throughput * localDirect;
+        float3 diffContrib = (st.bounce == 0u)
+            ? (st.throughput * localDiffDirect)
+            : contrib * st.aovExtra.xyz;
+        if (!all(isfinite(contrib)) || max(contrib.x, max(contrib.y, contrib.z)) <= 1e-7) continue;
+        WavefrontShadowRay sr;
+        sr.origin = offsetRayOrigin(posCamRel, geomN, transmit ? -1.0 : 1.0);
+        sr.tMax = ls.dist;
+        sr.dir = ls.wi;
+        sr.pathIndex = pathIdx;
+        sr.radiance = contrib;
+        sr.trainSlot = recordTrainVert ? st.trainSlot : kInvalidTrainSlot;
+        sr.localDirect = localDirect;
+        sr.meta = rayMeta;
+        // Snapshot the lobe at the originating vertex. The BSDF sample below
+        // can advance the path before shadow visibility is evaluated.
+        if ((p.flags & kNdlQuality) != 0u &&
+            (st.bounce == 0u ? transmit : (st.flags & kNdlTransmitted) != 0u))
+            sr.meta |= 1u << 17u;
+        sr.worldPos = posWorld;
+        sr.pad0 = 0.0;
+        sr.diffuseRadiance = clamp(diffContrib, float3(0.0), contrib);
+        sr.pad1 = 0.0;
+        if (!shadowed) {
+            InterlockedAdd(p.counters.shadowRayCount, 1u, shadowSlot);
+            p.shadowQueue[shadowSlot] = sr;
+            firstMeta = sr.meta;
+            shadowed = true;
+        } else {
+            // Both rays add to the same path: one thread of the shadow pass must take the two.
+            p.skyShadowQueue[shadowSlot] = sr;
+            p.shadowQueue[shadowSlot].meta = firstMeta | (1u << 20u);
         }
     }
 
@@ -852,7 +907,7 @@ void csWavefrontShadeSurface(uint3 tid : SV_DispatchThreadID) {
         st.rayOrigin = offsetRayOrigin(posCamRel, geomN, bs.isTransmission ? -1.0 : 1.0);
         st.rayDir = nextDir;
         st.rayTMin = 1e-4;
-        st.prevBsdfPdf = twoWay ? bs.pdf : 0.0;
+        st.prevBsdfPdf = bs.pdf;
         if (bs.isDelta) {
             st.flags |= kPathPrevDelta;
         } else {

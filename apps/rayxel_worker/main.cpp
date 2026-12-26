@@ -116,9 +116,11 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
     auto* out=reinterpret_cast<unsigned char*>(&c)+sizeof(c);
     while (!InterlockedCompareExchange(&c.stop,0,0) && WaitForSingleObject(parent,0)==WAIT_TIMEOUT) {
         if (InterlockedCompareExchange(&c.state,0,0)!=1) { idle(); continue; }
-        if (c.save) {
-            check(session.saveMultiLayerExr(job/"RayXel.exr"));
-            c.save=0;
+        if (c.save==1) {
+            // A full disk or a locked file must not cost the converged image: the editor reads save==2 and the message.
+            const auto saved=session.saveMultiLayerExr(job/"RayXel.exr");
+            if (!saved) std::snprintf(c.message,sizeof(c.message),"%s",saved.message.c_str());
+            c.save=saved ? 0u : 2u;
         } else {
             auto start=steady_clock::now();
             // The editor relinquishes the pixel buffer before it publishes state 1.
@@ -147,7 +149,8 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
                     "CyNDOF PT requires Wavefront and 1, 2 or 4 samples per frame");
             settings.dofStrict=c.dof>=3;
             settings.dofTemporal=!(c.dofOptions&8u);
-            settings.resetAccumulation=updated || lastOptics!=c.dofOptions;
+            // An edit restarts the accumulation by itself, and CyNDL Game keeps its history across it.
+            settings.resetAccumulation=lastOptics!=c.dofOptions;
             if (updated || !std::equal(previous.begin(),previous.end(),p) || lastMode!=c.dof || lastOptics!=c.dofOptions ||
                 lastAperture!=c.aperture || lastFocus!=c.focus) {
                 lastMode=c.dof; lastOptics=c.dofOptions; lastAperture=c.aperture; lastFocus=c.focus;
@@ -171,7 +174,9 @@ void runWorker(Control& c, HANDLE parent, const fs::path& job) {
             c.frame=std::min(c.target,c.frame+(ptLens ? 1u : count));
             std::snprintf(c.message,sizeof(c.message),"%s%s%s",device->capabilities().deviceName.c_str(),
                           c.dof>=3?" / ":"",session.stats().dofStatus.c_str());
-            if (!ptLens && mode==0 && (c.flags&1u) && c.frame==c.target) check(session.denoiseOidn(false));
+            if (!ptLens && mode==0 && (c.flags&1u) && c.frame==c.target)
+                if (const auto st=session.denoiseOidn(false); !st) // the raw image stays valid
+                    std::snprintf(c.message,sizeof(c.message),"%s / OIDN: %s",device->capabilities().deviceName.c_str(),st.message.c_str());
             c.samples=session.stats().accumulatedSamples;
             c.ms=duration<float,std::milli>(steady_clock::now()-start).count();
             c.totalMs+=c.ms;

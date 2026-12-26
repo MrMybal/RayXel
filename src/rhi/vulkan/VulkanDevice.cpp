@@ -1412,7 +1412,7 @@ void VulkanDevice::shutdown() {
                 fn_.vkDestroyImageView(device_, mv, allocationCallbacks());
             }
         }
-        if (t.view != VK_NULL_HANDLE) {
+        if (t.view != VK_NULL_HANDLE && t.ownsView) {
             fn_.vkDestroyImageView(device_, t.view, allocationCallbacks());
         }
         if (t.ownsImage && t.image != VK_NULL_HANDLE) {
@@ -3532,7 +3532,54 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     setVkObjectName(instanceFn_, device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
                     reinterpret_cast<u64>(vkAs), desc.debugName);
 
+    u64 uploadBytes = 0ull;
+    for (const auto& u : desc.uploads) {
+        auto info = bufferInfo(u.dstBuffer);
+        if (!info || u.data == nullptr || u.sizeBytes == 0ull || u.dstOffset > info.value().size ||
+            u.sizeBytes > info.value().size - u.dstOffset) {
+            return Status::error(StatusCode::InvalidArgument, "Invalid upload in BlasDesc");
+        }
+        uploadBytes += alignUp(u.sizeBytes, 16ull);
+    }
     {
+        std::unique_lock<std::mutex> stagingLock(uploadStagingMutex_, std::defer_lock);
+        BufferHandle staging{};
+        if (uploadBytes != 0ull) {
+            if (uploadBytes <= kMaxPersistentUploadStagingBytes) {
+                stagingLock.lock();
+                if (Status st = ensureUploadStagingLocked(uploadBytes); !st.isOk()) {
+                    return st;
+                }
+                staging = uploadStagingBuffer_;
+            } else {
+                BufferDesc stagingDesc{};
+                stagingDesc.size = uploadBytes;
+                stagingDesc.usage = BufferUsage::TransferSrc;
+                stagingDesc.memory = MemoryUsage::CpuToGpu;
+                stagingDesc.registerBindless = false;
+                stagingDesc.debugName = desc.debugName + ".Staging";
+                auto stagingRes = createBuffer(stagingDesc);
+                if (!stagingRes) {
+                    return stagingRes.status();
+                }
+                staging = stagingRes.value();
+                tempBuffers.push_back(staging);
+            }
+            const VulkanBuffer* mapped = getBuffer(staging);
+            if (mapped == nullptr || mapped->info.mappedData == nullptr) {
+                return Status::error(StatusCode::InternalError, "Upload staging buffer is not host-mapped");
+            }
+            u64 at = 0ull;
+            for (const auto& u : desc.uploads) {
+                std::memcpy(static_cast<u8*>(mapped->info.mappedData) + at, u.data, static_cast<usize>(u.sizeBytes));
+                at += alignUp(u.sizeBytes, 16ull);
+            }
+            const VkResult flushRes = vmaFlushAllocation(allocator_, mapped->allocation, 0ull, uploadBytes);
+            if (flushRes != VK_SUCCESS) {
+                return vkErrorStatus(StatusCode::InternalError, flushRes, "vmaFlushAllocation(BLAS staging)");
+            }
+        }
+
         std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
         auto scratchRes = ensureAsScratchLocked(sizeInfo.buildScratchSize);
         if (!scratchRes) {
@@ -3546,6 +3593,22 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
             return cmdRes.status();
         }
         auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
+        if (uploadBytes != 0ull) {
+            u64 at = 0ull;
+            for (const auto& u : desc.uploads) {
+                vkCmd->copyBuffer(staging, u.dstBuffer, u.sizeBytes, at, u.dstOffset);
+                at += alignUp(u.sizeBytes, 16ull);
+            }
+            VkMemoryBarrier2 copied{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            copied.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            copied.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            copied.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            copied.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1u;
+            dep.pMemoryBarriers = &copied;
+            fn_.vkCmdPipelineBarrier2(vkCmd->vkCommandBuffer(), &dep);
+        }
         if (!micromapBuilds.empty()) {
             fn_.vkCmdBuildMicromapsEXT(vkCmd->vkCommandBuffer(),
                                    static_cast<u32>(micromapBuilds.size()), micromapBuilds.data());

@@ -11,7 +11,7 @@ sourceRevision: 1
 
 Utilisez les déclarations de `include/rayxel/c_api.h` avec la version correspondante de `rayxel.dll`. Regroupez les bibliothèques et les ressources du moteur. Vérifiez le `RxStatus` de chaque fonction qui en renvoie un.
 
-1. Appelez `rxCreateContext` puis `rxCreateScene`. Pour une première image, utilisez `rxScenePopulateCornellBox`.
+1. Appelez `rxCreateContext` puis `rxCreateScene`. Pour une première image, utilisez `rxScenePopulateCornellBox`. Pour votre propre scène, appelez `rxContextSetSceneBounds` avec sa boîte en mètres avant les modes neuronaux : par défaut, ils ne couvrent qu’une pièce de 3 m.
 2. Réglez la caméra avec `rxSceneSetCamera`. Pour la profondeur de champ, appelez ensuite `rxSceneSetDof`. Le rayon d’ouverture et la distance de mise au point sont exprimés en mètres.
 3. Créez une session avec `rxCreateSession`. Gardez-la entre les étapes pour conserver l’accumulation progressive ou l’historique temporel.
 4. Passez `RxRenderSettings` à `rxSessionRenderStep`. Pour CyNDL, utilisez `rxSessionRenderCyNdlStep` avec ses paramètres propres.

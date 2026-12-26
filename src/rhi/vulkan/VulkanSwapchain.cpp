@@ -367,8 +367,15 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
     res = device_.fn().vkCreateSwapchainKHR(device_.vkDevice(), &createInfo, device_.allocationCallbacks(), &newSwapchain);
     if (res != VK_SUCCESS) {
+        // oldSwapchain is retired even when the creation fails: nothing may acquire from it again.
+        destroySwapchainResources();
+        needsResize_ = true;
+        recreateRequired_ = true;
         if (res == VK_ERROR_DEVICE_LOST) {
             device_.notifyDeviceLost("vkCreateSwapchainKHR");
+        }
+        if (res == VK_ERROR_SURFACE_LOST_KHR) {
+            return surfaceLostStatus("vkCreateSwapchainKHR");
         }
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateSwapchainKHR");
     }

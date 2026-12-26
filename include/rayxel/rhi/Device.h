@@ -244,13 +244,6 @@ struct DeviceDesc {
     HostAllocationCallbacks hostAllocation{};
 };
 
-struct AsyncBufferUpload {
-    BufferHandle dstBuffer{};
-    u64 dstOffset = 0ull;
-    const void* data = nullptr;
-    u64 sizeBytes = 0ull;
-};
-
 struct StagingRingStats {
     u64 capacityBytes = 0ull;
     u64 inFlightBytes = 0ull;

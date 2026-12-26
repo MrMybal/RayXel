@@ -116,7 +116,9 @@
         const auto& LOD=Data->LODResources[0];
         TMap<int32,FMaps> Procedural;
         TMap<int32,int32> Channels;
-        for (int32 I=0;I<LOD.Sections.Num();++I)
+        // A bake per placement also needs its own geometry and textures: not for thousands of instances.
+        const auto* ISM=Cast<UInstancedStaticMeshComponent>(Component);
+        for (int32 I=0;(!ISM || ISM->GetInstanceCount()<=16) && I<LOD.Sections.Num();++I)
         {
             auto* M=Component->GetMaterial(LOD.Sections[I].MaterialIndex);
             if (!NeedsContext(M)) continue;
@@ -135,7 +137,7 @@
         if (!Parts.Num()) return;
         auto& Track=Objects.FindOrAdd(Component);
         Track.Asset=Mesh;
-        Track.Contextual=Channels.Num()!=0;
+        Track.Contextual|=Channels.Num()!=0;
         const uint32 ObjectId = ++Instances;
         const int64 Before=File->Tell();
         for (int32 Section=0; Section<Parts.Num(); ++Section)

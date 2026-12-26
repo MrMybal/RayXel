@@ -51,40 +51,54 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, GpuMaterial primary,
                                    beta, pos, ng, n, wo, t, b)) break;
         }
 #endif
-        RngState lightRng = RngState(ptStreamSeed(seed, v, 1u));
-        if (p.lightCount > 0u) {
-            uint idx = min(uint(lightRng.nextFloat() * p.lightCount), p.lightCount - 1u);
-            GpuLight light = p.lights[idx];
+        // One light, then one direction of the table of an HDRI, if it has one.
+        for (uint source = p.lightCount > 0u ? 0u : 1u; source < (kSkySampling ? 2u : 1u); ++source) {
+            bool lamp = !kSkySampling || source == 0u;
+            RngState lightRng = RngState(ptStreamSeed(seed, v, lamp ? 1u : 4u));
+            GpuLight light = {};
+            LightSample ls;
+            float misPdf = 0.0; // of a direction that a continuation can also sample
+            if (lamp) {
+                uint idx = min(uint(lightRng.nextFloat() * p.lightCount), p.lightCount - 1u);
+                light = p.lights[idx];
 #ifdef RAYXEL_PT_SUN
-            light.posAndType.w = asfloat(kLightDirectional);
+                light.posAndType.w = asfloat(kLightDirectional);
 #endif
-            LightSample ls = sampleLight(light, pos, lightRng.nextFloat2(), p.lightCount, (p.ptFlags & 1u) != 0u, depth > 0u);
-            if (ls.valid && asuint(light.posAndType.w)==kLightDirectional)
-                ls.radiance*=cloudTransmission(*p.environment,pos,ls.wi);
-            if (ls.valid) {
-                BsdfEval ev = slab.evalWithSide(wo, ls.wi, n, t, b, ff);
-                float3 scale = beta * abs(dot(n, ls.wi)) * ls.radiance;
-                // Compete only with directions that a continuation can actually sample.
-                if ((p.ptFlags & 1u) != 0u && depth + 1u < p.maxBounces && ev.pdf > 1e-7 && castsShadow(light) &&
-                    (asuint(light.posAndType.w) == kLightAreaRect || isSphereLight(light))) {
-                    scale *= powerHeuristic(ls.pdf / float(p.lightCount), ev.pdf);
-                }
-                float3 energy = max(ev.f * scale, float3(0.0));
+                ls = sampleLight(light, pos, lightRng.nextFloat2(), p.lightCount, (p.ptFlags & 1u) != 0u, depth > 0u);
+                if (ls.valid && asuint(light.posAndType.w)==kLightDirectional)
+                    ls.radiance*=cloudTransmission(*p.environment,pos,ls.wi);
+                if ((p.ptFlags & 1u) != 0u && castsShadow(light) &&
+                    (asuint(light.posAndType.w) == kLightAreaRect || isSphereLight(light)))
+                    misPdf = ls.pdf / float(p.lightCount);
+            } else {
+                if (depth + 1u >= p.maxBounces) break;
+                ls = sampleSky(*p.environment, pos, lightRng.nextFloat2(), lightRng.nextFloat2(), p.camera.forwardAndFar.w);
+                misPdf = ls.pdf;
+            }
+            if (!ls.valid) continue;
+            BsdfEval ev = slab.evalWithSide(wo, ls.wi, n, t, b, ff);
+            float3 scale = beta * abs(dot(n, ls.wi)) * ls.radiance;
+            // Compete only with directions that a continuation can actually sample.
+            if (misPdf > 0.0 && depth + 1u < p.maxBounces && ev.pdf > 1e-7) scale *= powerHeuristic(misPdf, ev.pdf);
+            float3 energy = max(ev.f * scale, float3(0.0));
+            if (!any(energy > 0.0)) continue;
+            float visibility = 1.0;
+            if (!lamp) {
+                bool crossed;
+                visibility = skyVisibility(p, pos, ng, ls.wi, crossed);
+            } else if (castsShadow(light)) {
                 float side = dot(ng, ls.wi) >= 0.0 ? 1.0 : -1.0;
-                if (any(energy > 0.0)) {
-                    if (castsShadow(light)) {
-                        float visibility = segmentTransmission(p, offsetRayOrigin(pos, ng, side), ls.wi, ls.dist);
-                        energy *= visibility;
-                        scale *= visibility;
-                    }
-                    if (v == 0u) {
-                        r.directD = clamp(ev.fDiffuse * scale, float3(0.0), energy);
-                        r.directS = energy - r.directD;
-                    } else {
-                        r.indirectD += energy * diffuseFraction;
-                        r.indirectS += energy * (1.0 - diffuseFraction);
-                    }
-                }
+                visibility = segmentTransmission(p, offsetRayOrigin(pos, ng, side), ls.wi, ls.dist);
+            }
+            energy *= visibility;
+            scale *= visibility;
+            if (v == 0u) {
+                float3 diffuse = clamp(ev.fDiffuse * scale, float3(0.0), energy);
+                r.directD += diffuse;
+                r.directS += energy - diffuse;
+            } else {
+                r.indirectD += energy * diffuseFraction;
+                r.indirectS += energy * (1.0 - diffuseFraction);
             }
         }
         bool sheet = (slab.mat.surfaceFlags & 8u) != 0u;
@@ -137,7 +151,9 @@ PtReservoir replay(RestirParams* p, GpuPrimarySurface surf, GpuMaterial primary,
             else if ((p.ptFlags & 1u) != 0u && area.shadows)
                 Le = area.radiance * powerHeuristic(lastPdf, area.pdfSolidAngle / float(max(1u, p.lightCount)));
         } else if (!hit) {
-            Le = evalEnvironment(*p.environment, wi, straight == v + 1u);
+            Le = evalEnvironment(*p.environment, wi, straight == v + 1u, ray.Origin);
+            float skyDensity = !kSkySampling || lastDelta ? 0.0 : skyPdf(*p.environment, wi, ray.Origin);
+            if (skyDensity > 0.0) Le *= powerHeuristic(lastPdf, skyDensity);
         } else {
             instId = q.CommittedInstanceID();
             GpuInstance inst = p.instances[instId];

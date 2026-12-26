@@ -166,6 +166,9 @@ RX_API RxStatus rxCreateContext(const RxContextDesc* desc, RxContext* outCtx);
 RX_API void rxDestroyContext(RxContext ctx);
 RX_API const char* rxContextGetDeviceName(RxContext ctx);
 RX_API uint64_t rxContextGetValidationErrorCount(RxContext ctx);
+// World box, in metres, that the lighting networks cover. The default only fits a room of 3 m: set it after
+// loading a larger scene. The networks start again.
+RX_API RxStatus rxContextSetSceneBounds(RxContext ctx, const float boundsMin[3], const float boundsMax[3]);
 
 RX_API RxStatus rxCreateScene(RxContext ctx, RxScene* outScene);
 RX_API void rxDestroyScene(RxScene scene);

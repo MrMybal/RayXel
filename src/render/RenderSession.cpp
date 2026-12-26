@@ -162,7 +162,7 @@ struct alignas(256) GpuWavefrontCounters {
     u32 nextRayCount;
     u32 missCount;
     u32 shadowRayCount;
-    u32 pad0;
+    u32 shadowDispatchCount;
     u32 pad1;
     u32 pad2;
     GpuIndirectDispatchCmd intersectCmd;
@@ -235,7 +235,7 @@ struct GpuWavefrontParams {
     u64 lensSamples;
     u32 lensSpp, lensSlot;
     u64 neuralMaterials; // CyNM table, 0 = OpenPBR everywhere
-    u64 reserved;
+    u64 skyShadowQueue; // second half of the shadow queue, for paths that sample both a light and the HDRI
 };
 static_assert(offsetof(GpuWavefrontParams, ptReplay) == 248);
 static_assert(offsetof(GpuWavefrontParams, ndlCount) == 300);
@@ -427,6 +427,7 @@ Status RenderSession::loadComputePipeline(std::string_view spvPath, std::string_
                                           std::string_view debugName,
                                           rhi::ShaderHandle& outShader,
                                           rhi::PipelineHandle& outPipeline) {
+    if (outPipeline.valid()) return Status::ok();
     auto spvRes = readSpirvFile(std::filesystem::path(shaderDir_) / std::filesystem::path(spvPath));
     if (!spvRes) return spvRes.status();
 
@@ -464,6 +465,71 @@ Status RenderSession::initialize(std::string_view shaderDir) {
     return Status::ok();
 }
 
+// Pipelines of the passes that only some modes run. A mode compiles its own the first time it renders.
+Status RenderSession::ensurePipelines(bool wavefront, bool transport, bool sky, bool restir, bool restirDiGi, bool post) {
+    if (wavefront) {
+        if (Status st = ensureSurfacePipeline(false, transport, sky); !st) return st;
+    }
+    if (transport) {
+        if (Status st = loadComputePipeline("wavefront/WavefrontPrepNeuralQueries.cs.spv", "csWavefrontPrepNeuralQueries",
+                                            "RayXel.WF.PrepNeural", shPrepNeural_, pipePrepNeural_); !st) return st;
+        if (Status st = loadComputePipeline("wavefront/WavefrontFinalizeTraining.cs.spv", "csWavefrontFinalizeTraining",
+                                            "RayXel.WF.FinalizeTrain", shFinalizeTrain_, pipeFinalizeTrain_); !st) return st;
+        if (Status st = loadComputePipeline("wavefront/WavefrontTraceCausticPhotons.cs.spv", "csWavefrontTraceCausticPhotons",
+                                            "RayXel.WF.TraceCaustics", shTraceCaustics_, pipeTraceCaustics_); !st) return st;
+    }
+    if (restir) {
+        if (Status st = loadComputePipeline("realtime/RestirPrimaryGbuffer.cs.spv", "csRestirPrimaryGbuffer",
+                                            "RayXel.ReSTIR.Primary", shRestirGbuf_, pipeRestirGbuf_); !st) return st;
+    }
+    if (restirDiGi) {
+        if (Status st = loadComputePipeline("realtime/RestirDiInitial.cs.spv", "csRestirDiInitial",
+                                            "RayXel.ReSTIR.DiInit", shRestirDiInit_, pipeRestirDiInit_); !st) return st;
+        if (Status st = loadComputePipeline("realtime/RestirDiReuse.cs.spv", "csRestirDiReuse",
+                                            "RayXel.ReSTIR.DiReuse", shRestirDiReuse_, pipeRestirDiReuse_); !st) return st;
+        if (Status st = loadComputePipeline(sky ? "realtime/RestirGiInitialSky.cs.spv" : "realtime/RestirGiInitial.cs.spv",
+                                            "csRestirGiInitial", "RayXel.ReSTIR.GiInit",
+                                            shRestirGiInit_[sky], pipeRestirGiInit_[sky]); !st) return st;
+        if (Status st = loadComputePipeline(sky ? "realtime/RestirGiReuseSky.cs.spv" : "realtime/RestirGiReuse.cs.spv",
+                                            "csRestirGiReuse", "RayXel.ReSTIR.GiReuse",
+                                            shRestirGiReuse_[sky], pipeRestirGiReuse_[sky]); !st) return st;
+    }
+    if (post) {
+        if (Status st = loadComputePipeline("wavefront/WavefrontPackPostAovs.cs.spv", "csWavefrontPackPostAovs",
+                                            "RayXel.Post.PackAovs", shPackPostAovs_, pipePackPostAovs_); !st) return st;
+        if (Status st = loadComputePipeline("wavefront/WavefrontResolvePostHdr.cs.spv", "csWavefrontResolvePostHdr",
+                                            "RayXel.Post.ResolveHdr", shResolvePostHdr_, pipeResolvePostHdr_); !st) return st;
+    }
+    return Status::ok();
+}
+
+Status RenderSession::ensureSurfacePipeline(bool materials, bool transport, bool sky) {
+    const std::string spirv = std::string("wavefront/WavefrontShadeSurface") + (materials ? "Neural" : "") +
+                              (transport ? "" : "Plain") + (sky ? "Sky" : "") + ".cs.spv";
+    return loadComputePipeline(spirv, "csWavefrontShadeSurface", "RayXel.WF.ShadeSurf",
+                               shShadeSurf_[materials][transport][sky], pipeShadeSurf_[materials][transport][sky]);
+}
+
+// Lights and an HDRI are sampled apart, each with its own shadow ray.
+Status RenderSession::ensureShadowQueue(bool both) {
+    const u64 rays = queueCapacity_ * (both ? 2u : 1u);
+    if (rays <= shadowQueueCapacity_) return Status::ok();
+    if (shadowQueueBuf_.valid()) device_.retireBuffer(shadowQueueBuf_);
+    shadowQueueBuf_ = {};
+    shadowQueueCapacity_ = 0ull;
+    rhi::BufferDesc d{};
+    d.size = rays * sizeof(GpuWavefrontShadowRay);
+    d.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress | rhi::BufferUsage::TransferDst;
+    d.memory = rhi::MemoryUsage::GpuOnly;
+    d.registerBindless = false;
+    d.debugName = "RayXel.WF.ShadowQueue";
+    auto r = device_.createBuffer(d);
+    if (!r) return r.status();
+    shadowQueueBuf_ = r.value();
+    shadowQueueCapacity_ = rays;
+    return Status::ok();
+}
+
 Status RenderSession::createResources() {
 
     if (!device_.capabilities().hasRayQuery) {
@@ -483,32 +549,10 @@ Status RenderSession::createResources() {
                                         "RayXel.WF.Intersect", shIsect_, pipeIsect_); !st) return st;
     if (Status st = loadComputePipeline("wavefront/WavefrontShadeBackground.cs.spv", "csWavefrontShadeBackground",
                                         "RayXel.WF.ShadeBg", shShadeBg_, pipeShadeBg_); !st) return st;
-    if (Status st = loadComputePipeline("wavefront/WavefrontShadeSurface.cs.spv", "csWavefrontShadeSurface",
-                                        "RayXel.WF.ShadeSurf", shShadeSurf_, pipeShadeSurf_); !st) return st;
     if (Status st = loadComputePipeline("wavefront/WavefrontShadow.cs.spv", "csWavefrontShadow",
                                         "RayXel.WF.Shadow", shShadow_, pipeShadow_); !st) return st;
-    if (Status st = loadComputePipeline("wavefront/WavefrontPrepNeuralQueries.cs.spv", "csWavefrontPrepNeuralQueries",
-                                        "RayXel.WF.PrepNeural", shPrepNeural_, pipePrepNeural_); !st) return st;
-    if (Status st = loadComputePipeline("wavefront/WavefrontFinalizeTraining.cs.spv", "csWavefrontFinalizeTraining",
-                                        "RayXel.WF.FinalizeTrain", shFinalizeTrain_, pipeFinalizeTrain_); !st) return st;
-    if (Status st = loadComputePipeline("wavefront/WavefrontTraceCausticPhotons.cs.spv", "csWavefrontTraceCausticPhotons",
-                                        "RayXel.WF.TraceCaustics", shTraceCaustics_, pipeTraceCaustics_); !st) return st;
     if (Status st = loadComputePipeline("wavefront/WavefrontAccumulate.cs.spv", "csWavefrontAccumulate",
                                         "RayXel.WF.Accum", shAccum_, pipeAccum_); !st) return st;
-    if (Status st = loadComputePipeline("wavefront/WavefrontPackPostAovs.cs.spv", "csWavefrontPackPostAovs",
-                                        "RayXel.Post.PackAovs", shPackPostAovs_, pipePackPostAovs_); !st) return st;
-    if (Status st = loadComputePipeline("wavefront/WavefrontResolvePostHdr.cs.spv", "csWavefrontResolvePostHdr",
-                                        "RayXel.Post.ResolveHdr", shResolvePostHdr_, pipeResolvePostHdr_); !st) return st;
-    if (Status st = loadComputePipeline("realtime/RestirPrimaryGbuffer.cs.spv", "csRestirPrimaryGbuffer",
-                                        "RayXel.ReSTIR.Primary", shRestirGbuf_, pipeRestirGbuf_); !st) return st;
-    if (Status st = loadComputePipeline("realtime/RestirDiInitial.cs.spv", "csRestirDiInitial",
-                                        "RayXel.ReSTIR.DiInit", shRestirDiInit_, pipeRestirDiInit_); !st) return st;
-    if (Status st = loadComputePipeline("realtime/RestirDiReuse.cs.spv", "csRestirDiReuse",
-                                        "RayXel.ReSTIR.DiReuse", shRestirDiReuse_, pipeRestirDiReuse_); !st) return st;
-    if (Status st = loadComputePipeline("realtime/RestirGiInitial.cs.spv", "csRestirGiInitial",
-                                        "RayXel.ReSTIR.GiInit", shRestirGiInit_, pipeRestirGiInit_); !st) return st;
-    if (Status st = loadComputePipeline("realtime/RestirGiReuse.cs.spv", "csRestirGiReuse",
-                                        "RayXel.ReSTIR.GiReuse", shRestirGiReuse_, pipeRestirGiReuse_); !st) return st;
     if (Status st = loadComputePipeline("postprocess/ToneMapResolve.cs.spv", "csToneMapResolve",
                                         "RayXel.ToneMap", shToneMap_, pipeToneMap_); !st) return st;
 
@@ -609,33 +653,35 @@ void RenderSession::shutdown() {
     };
 
     destroyPipe(pipeGen_); destroyPipe(pipePrepIsect_); destroyPipe(pipePrepShade_); destroyPipe(pipePrepShadow_);
-    destroyPipe(pipeIsect_); destroyPipe(pipeShadeBg_); destroyPipe(pipeShadeSurf_); destroyPipe(pipeShadow_);
-    destroyPipe(pipeShadeNeural_);
+    destroyPipe(pipeIsect_); destroyPipe(pipeShadeBg_); destroyPipe(pipeShadow_);
+    for (auto& kind : pipeShadeSurf_) for (auto& row : kind) for (auto& pipe : row) destroyPipe(pipe);
     destroyPipe(pipePrepNeural_); destroyPipe(pipeFinalizeTrain_); destroyPipe(pipeTraceCaustics_);
     destroyPipe(pipeNdlGbuffer_); destroyPipe(pipeNdlTargets_); destroyPipe(pipeNdlResolve_);
     destroyPipe(pipeNdlProbes_); destroyPipe(pipeNdlGuide_);
     destroyPipe(pipeNdlTrack_);
     destroyPipe(pipeAccum_); destroyPipe(pipePackPostAovs_); destroyPipe(pipeResolvePostHdr_);
     destroyPipe(pipeRestirGbuf_); destroyPipe(pipeRestirDiInit_); destroyPipe(pipeRestirDiReuse_);
-    destroyPipe(pipePtTemporal_); destroyPipe(pipePtSpatial_);
-    destroyPipe(pipePtSunTemporal_); destroyPipe(pipePtSunSpatial_);
-    destroyPipe(pipeRestirGiInit_); destroyPipe(pipeRestirGiReuse_);
+    for (auto& row : pipePtTemporal_) for (auto& pipe : row) destroyPipe(pipe);
+    for (auto& row : pipePtSpatial_) for (auto& pipe : row) destroyPipe(pipe);
+    for (auto& pipe : pipeRestirGiInit_) destroyPipe(pipe);
+    for (auto& pipe : pipeRestirGiReuse_) destroyPipe(pipe);
     destroyPipe(pipeDof_);
     destroyPipe(pipeToneMap_); destroyPipe(pipePresent_);
     presentPipelineFormat_ = rhi::Format::Undefined;
 
     destroySh(shGen_); destroySh(shPrepIsect_); destroySh(shPrepShade_); destroySh(shPrepShadow_);
-    destroySh(shIsect_); destroySh(shShadeBg_); destroySh(shShadeSurf_); destroySh(shShadow_);
-    destroySh(shShadeNeural_);
+    destroySh(shIsect_); destroySh(shShadeBg_); destroySh(shShadow_);
+    for (auto& kind : shShadeSurf_) for (auto& row : kind) for (auto& shader : row) destroySh(shader);
     destroySh(shPrepNeural_); destroySh(shFinalizeTrain_); destroySh(shTraceCaustics_);
     destroySh(shNdlGbuffer_); destroySh(shNdlTargets_); destroySh(shNdlResolve_);
     destroySh(shNdlProbes_); destroySh(shNdlGuide_);
     destroySh(shNdlTrack_);
     destroySh(shAccum_); destroySh(shPackPostAovs_); destroySh(shResolvePostHdr_);
     destroySh(shRestirGbuf_); destroySh(shRestirDiInit_); destroySh(shRestirDiReuse_);
-    destroySh(shPtTemporal_); destroySh(shPtSpatial_);
-    destroySh(shPtSunTemporal_); destroySh(shPtSunSpatial_);
-    destroySh(shRestirGiInit_); destroySh(shRestirGiReuse_);
+    for (auto& row : shPtTemporal_) for (auto& shader : row) destroySh(shader);
+    for (auto& row : shPtSpatial_) for (auto& shader : row) destroySh(shader);
+    for (auto& shader : shRestirGiInit_) destroySh(shader);
+    for (auto& shader : shRestirGiReuse_) destroySh(shader);
     destroySh(shDof_);
     destroySh(shToneMap_); destroySh(shPresentVs_); destroySh(shPresentFs_);
 
@@ -675,6 +721,7 @@ void RenderSession::destroyResolutionResources() {
     killBuf(missQueueBuf_);
     killBuf(hitQueueBuf_);
     killBuf(shadowQueueBuf_);
+    queueCapacity_ = shadowQueueCapacity_ = 0ull;
     for (auto& b : primarySurfBuf_) killBuf(b);
     for (auto& b : restirDiBuf_) killBuf(b);
     for (auto& b : restirGiBuf_) killBuf(b);
@@ -786,7 +833,7 @@ Status RenderSession::ensureResolutionResources(u32 width, u32 height, bool upsc
         if (Status st = makeBuf(queueCapacity * sizeof(u32), "RayXel.WF.QueueB", nextQueueBuf_); !st) return st;
         if (Status st = makeBuf(queueCapacity * sizeof(u32), "RayXel.WF.MissQueue", missQueueBuf_); !st) return st;
         if (Status st = makeBuf(queueCapacity * sizeof(GpuWavefrontHit), "RayXel.WF.HitQueue", hitQueueBuf_); !st) return st;
-        if (Status st = makeBuf(queueCapacity * sizeof(GpuWavefrontShadowRay), "RayXel.WF.ShadowQueue", shadowQueueBuf_); !st) return st;
+        queueCapacity_ = queueCapacity;
     }
 
     auto makeTex = [&](rhi::Format fmt, const char* name, rhi::TextureHandle& out) -> Status {
@@ -913,6 +960,12 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         return Status::error(StatusCode::UnsupportedFeature, "Post-processing requires an initialized NeuralHub");
     if (static_cast<u32>(settings.displayAov) > static_cast<u32>(AovType::RawCombined))
         return Status::error(StatusCode::InvalidArgument, "Invalid AOV");
+    const bool hasHub = neuralHub_ != nullptr && neuralHub_->isInitialized();
+    const bool hasNeural = transport && hasHub;
+    const bool hasPost = hasHub && neuralHub_->hasAnyPostProcess(settings.neural);
+    const bool sky = scene.environment().hdriTexIndex != kInvalidBindlessIndex && scene.environment().hdriSampling;
+    if (Status st = ensurePipelines(!useRestir || batchedPt, hasNeural, sky, useRestir && !batchedPt,
+                                    useRestir && !settings.enableRestirPt, hasPost); !st) return st;
     const bool quality = ndl && settings.ndl.profile != 0;
     const bool guided = ndl && settings.ndl.profile == 3;
     if (guided && settings.ndl.temporal && !pipeNdlTrack_.valid()) {
@@ -930,6 +983,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     if (Status st = ensureResolutionResources(settings.width, settings.height, upscale, useRestir, !useRestir || batchedPt, ndlPaths, quality, guided); !st) {
         return st;
     }
+    if (Status st = ensureShadowQueue(sky && scene.lightCount() > 0u); !st) return st;
 
     const auto& camera = scene.camera();
     const bool requestRT=camera.dofMode==scene::DofMode::NeuralRealtime && camera.apertureRadius>0;
@@ -1005,21 +1059,18 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     if (!bindRes) return bindRes.status();
     const scene::GpuSceneBindings& sb = bindRes.value();
     const bool sun = sb.simpleDirectional;
-    auto& temporalPipe = sun ? pipePtSunTemporal_ : pipePtTemporal_;
-    auto& spatialPipe = sun ? pipePtSunSpatial_ : pipePtSpatial_;
+    auto& temporalPipe = pipePtTemporal_[sun][sky];
+    auto& spatialPipe = pipePtSpatial_[sun][sky];
     if (settings.enableRestirPt && !batchedPt) {
+        const std::string end = sky ? "Sky.cs.spv" : ".cs.spv";
         if (!temporalPipe.valid()) {
-            auto st = loadComputePipeline(sun ? "realtime/RestirPtSunTemporal.cs.spv"
-                                              : "realtime/RestirPtInitialTemporal.cs.spv",
-                "csRestirPtInitialTemporal", "RayXel.ReSTIR.PtTemporal",
-                sun ? shPtSunTemporal_ : shPtTemporal_, temporalPipe);
+            auto st = loadComputePipeline((sun ? "realtime/RestirPtSunTemporal" : "realtime/RestirPtInitialTemporal") + end,
+                "csRestirPtInitialTemporal", "RayXel.ReSTIR.PtTemporal", shPtTemporal_[sun][sky], temporalPipe);
             if (!st) return st;
         }
         if (!spatialPipe.valid()) {
-            auto st = loadComputePipeline(sun ? "realtime/RestirPtSunSpatial.cs.spv"
-                                              : "realtime/RestirPtSpatialResample.cs.spv",
-                "csRestirPtSpatialResample", "RayXel.ReSTIR.PtSpatial",
-                sun ? shPtSunSpatial_ : shPtSpatial_, spatialPipe);
+            auto st = loadComputePipeline((sun ? "realtime/RestirPtSunSpatial" : "realtime/RestirPtSpatialResample") + end,
+                "csRestirPtSpatialResample", "RayXel.ReSTIR.PtSpatial", shPtSpatial_[sun][sky], spatialPipe);
             if (!st) return st;
         }
     }
@@ -1046,7 +1097,6 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                                              settings.ndlScale, settings.ndl); !st) return st;
         ndlFrame = static_cast<u32>(neuralHub_->info().ndlTraced);
     }
-    const bool hasNeural = transport && neuralHub_ && neuralHub_->isInitialized();
     u32 neuralMask = 0u;
     if (hasNeural) {
         if (settings.neural.enableNrc) neuralMask |= (1u << 0u);
@@ -1068,10 +1118,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
     const auto materialNets = scene.neuralMaterials();
     if (!materialNets.empty() && n.enableMaterials && !ndl && !useRestir && neuralHub_ &&
         neuralHub_->isInitialized() && failedMaterials_ != sb.contentVersion) {
-        Status st = Status::ok();
-        if (!pipeShadeNeural_.valid())
-            st = loadComputePipeline("wavefront/WavefrontShadeSurfaceNeural.cs.spv", "csWavefrontShadeSurface",
-                                     "RayXel.WF.ShadeNeural", shShadeNeural_, pipeShadeNeural_);
+        Status st = ensureSurfacePipeline(true, hasNeural, sky);
         if (st) {
             auto table = neuralHub_->ensureMaterials(materialNets);
             if (table) neuralMaterials = table.value();
@@ -1092,8 +1139,6 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                          settings.neural.enableNkp | (settings.neural.enable3dgne << 1u) |
                          (settings.neural.enableNfi << 2u) | (upscale << 3u) |
                          (settings.neural.g3dUseNeuralModel << 4u) | (settings.neural.nkpAnalyticalFallback << 5u);
-    const bool hasPost = (neuralHub_ != nullptr && neuralHub_->isInitialized()) &&
-                         neuralHub_->hasAnyPostProcess(settings.neural);
     if (hasPost) {
         if (Status st = neuralHub_->ensurePostSessionsFor(settings.width, settings.height, settings.neural); !st) {
             return st;
@@ -1357,6 +1402,7 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                 p.sampleIndex = ndlFrame;
             }
             p.neuralMaterials = neuralMaterials;
+            p.skyShadowQueue = shadowAddr + queueCapacity_ * sizeof(GpuWavefrontShadowRay);
             p.frameIndex = ndl ? ndlFrame : stats_.frameIndex;
             p.lensFrame = stats_.frameIndex;
             if(capture){
@@ -1576,8 +1622,8 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
         } else {
             runRestir(pipeRestirDiInit_);
             runRestir(pipeRestirDiReuse_);
-            runRestir(pipeRestirGiInit_);
-            runRestir(pipeRestirGiReuse_);
+            runRestir(pipeRestirGiInit_[sky]);
+            runRestir(pipeRestirGiReuse_[sky]);
         }
     } else if (!ndl || ndlTrain) {
         for (u32 s = 0u; s < pathBatches; ++s) {
@@ -1618,15 +1664,15 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
             else cmd->dispatch(gx8, gy8, 1u);
             addComputeToComputeAndIndirectBarrier(*cmd);
 
+            // Prep Intersect indirect args & reset miss/hit/shadow/next counters
+            cmd->bindComputePipeline(pipePrepIsect_);
+            cmd->pushConstants(pEven);
+            cmd->dispatch(1u, 1u, 1u);
+            addComputeToComputeAndIndirectBarrier(*cmd);
+
             // 2. Wavefront Bounce Loop
             for (u32 bounce = 0u; bounce < pathVertices; ++bounce) {
                 const u64 pCur = ((bounce & 1u) == 0u) ? pEven : pOdd;
-
-                // Prep Intersect indirect args & reset miss/hit/shadow/next counters
-                cmd->bindComputePipeline(pipePrepIsect_);
-                cmd->pushConstants(pCur);
-                cmd->dispatch(1u, 1u, 1u);
-                addComputeToComputeAndIndirectBarrier(*cmd);
 
                 // Intersect active rays -> missQueue + hitQueue
                 cmd->bindComputePipeline(pipeIsect_);
@@ -1664,12 +1710,12 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                 cmd->pushConstants(pCur);
                 cmd->dispatchIndirect(countersBuf_, offsetof(GpuWavefrontCounters, missCmd));
 
-                cmd->bindComputePipeline(neuralMaterials ? pipeShadeNeural_ : pipeShadeSurf_);
+                cmd->bindComputePipeline(pipeShadeSurf_[neuralMaterials != 0ull][hasNeural][sky]);
                 cmd->pushConstants(pCur);
                 cmd->dispatchIndirect(countersBuf_, offsetof(GpuWavefrontCounters, surfaceCmd));
                 addComputeToComputeAndIndirectBarrier(*cmd);
 
-                // Prep Shadow indirect args + advance activeRayCount = nextRayCount
+                // Prep Shadow indirect args, and those of the next Intersect with activeRayCount = nextRayCount
                 cmd->bindComputePipeline(pipePrepShadow_);
                 cmd->pushConstants(pCur);
                 cmd->dispatch(1u, 1u, 1u);
@@ -1679,8 +1725,9 @@ Status RenderSession::renderStep(scene::Scene& scene, const RenderSettings& sett
                 cmd->bindComputePipeline(pipeShadow_);
                 cmd->pushConstants(pCur);
                 cmd->dispatchIndirect(countersBuf_, offsetof(GpuWavefrontCounters, shadowCmd));
-                addComputeToComputeAndIndirectBarrier(*cmd);
+                // No barrier: the next Intersect reads the rays of the paths, and Shadow only writes their light.
             }
+            addComputeToComputeAndIndirectBarrier(*cmd);
 
             // Sparse paths supply CyNDL targets only. They are never accumulated into the display.
             if (ndl) continue;
@@ -2002,16 +2049,16 @@ Status RenderSession::presentTexture(rhi::Swapchain& swapchain, rhi::TextureHand
         ppc.toneMapOp = static_cast<u32>(lastToneMap_);
         ppc.exposure = lastExposure_;
     }
-    auto acqRes = swapchain.acquireNextImage();
-    if (!acqRes) return acqRes.status();
-    const rhi::AcquiredImage acq = acqRes.value();
-
+    // Before the acquire: an image that is acquired and never presented is lost to the swapchain.
     auto tiDisp = device_.textureInfo(source);
     if (!tiDisp) return tiDisp.status();
-
     auto cmdRes = device_.beginCommandList(rhi::QueueType::Graphics);
     if (!cmdRes) return cmdRes.status();
     auto cmd = cmdRes.takeValue();
+
+    auto acqRes = swapchain.acquireNextImage();
+    if (!acqRes) return acqRes.status();
+    const rhi::AcquiredImage acq = acqRes.value();
 
     // Transition source General -> ShaderReadOnly and swapchain Undefined -> ColorAttachment
     {

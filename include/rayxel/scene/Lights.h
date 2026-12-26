@@ -3,6 +3,10 @@
 #include "rayxel/core/Types.h"
 #include "rayxel/scene/Camera.h"
 
+#include <memory>
+#include <span>
+#include <vector>
+
 namespace rayxel::scene {
 
 enum class LightType : u32 {
@@ -45,6 +49,25 @@ struct alignas(16) GpuLight {
 };
 static_assert(sizeof(GpuLight) == 112, "GpuLight must be 112 bytes");
 
+// One cell of the direction table of an HDRI. Matches GpuSkyCell in RayXelScene.slang (12 bytes).
+struct GpuSkyCell {
+    f32 pdf = 0.0f;  // per steradian, the same for every direction of the cell
+    f32 keep = 1.0f; // alias table: probability to keep this cell once drawn, otherwise take the other one
+    u32 alias = 0u;
+};
+static_assert(sizeof(GpuSkyCell) == 12, "GpuSkyCell must be 12 bytes");
+
+// Where the light of an HDRI comes from, as latitude rows from the zenith down.
+struct SkySampling {
+    u32 columns = 0u;
+    u32 rows = 0u;
+    std::vector<GpuSkyCell> cells;
+};
+
+// Reads the lat-long RGBA16F pixels given to the HDRI texture. Null when no part of the sky stands out
+// enough to be aimed at: the image is the same without the table, only noisier.
+[[nodiscard]] std::shared_ptr<const SkySampling> makeSkySampling(std::span<const u8> rgba16f, u32 width, u32 height);
+
 struct EnvironmentDesc {
     Vec3f zenithColor{0.18f, 0.30f, 0.55f};
     Vec3f horizonColor{0.55f, 0.65f, 0.78f};
@@ -56,9 +79,11 @@ struct EnvironmentDesc {
     Vec3f hdriLightingScale{1.f,1.f,1.f}; // independent of the visible sky
     Vec3f capturePosition{}; // HDRI observer in metres
     float cloudBase=0, cloudThickness=0, cloudShadowStrength=0;
+    // From makeSkySampling(), for the same pixels as the texture. Optional: aims paths at the sun of the HDRI.
+    std::shared_ptr<const SkySampling> hdriSampling;
 };
 
-// Matches shaders/rayxel/common/RayXelScene.slang GpuEnvironment (64 bytes).
+// Matches shaders/rayxel/common/RayXelScene.slang GpuEnvironment (80 bytes).
 struct alignas(16) GpuEnvironment {
     Vec4f zenithAndIntensity{0.18f, 0.30f, 0.55f, 1.0f};
     Vec4f horizonAndRot{0.55f, 0.65f, 0.78f, 0.0f};
@@ -67,7 +92,10 @@ struct alignas(16) GpuEnvironment {
     u32 hdriSamplerIndex = kInvalidBindlessIndex;
     u32 flags = 0u;
     u32 pad0 = 0u;
+    u64 skyCells = 0ull; // GpuSkyCell[skyColumns * skyRows], null when the HDRI is not sampled
+    u32 skyColumns = 0u;
+    u32 skyRows = 0u;
 };
-static_assert(sizeof(GpuEnvironment) == 64, "GpuEnvironment must be 64 bytes");
+static_assert(sizeof(GpuEnvironment) == 80, "GpuEnvironment must be 80 bytes");
 
 } // namespace rayxel::scene

@@ -9,17 +9,7 @@ import cynvc_common;
 [[vk::push_constant]]
 ConstantBuffer<WavefrontPushConstants> pc;
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
-    WavefrontParams* p = pc.params;
-    uint idx = wavefrontQueueIndex(tid);
-    if (idx >= p.counters.shadowRayCount) {
-        return;
-    }
-
-    WavefrontShadowRay sr = p.shadowQueue[idx];
-
+void traceShadow(WavefrontParams* p, uint idx, WavefrontShadowRay sr) {
     RayDesc ray;
     ray.Origin = sr.origin;
     ray.Direction = sr.dir;
@@ -29,7 +19,9 @@ void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
     RaytracingAccelerationStructure tlas =
         gAccelerationStructures[NonUniformResourceIndex(p.tlasIndex)];
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, (sr.meta & (1u << 18u)) != 0u ? 0u : 0x7Fu, tlasRay(ray, p.camera.originAndNear.xyz));
+    // Objects without shadows only let the lights through. They hide the sky from every other ray, so also from this one.
+    uint mask = (sr.meta & (1u << 18u)) != 0u ? 0u : (sr.meta & (1u << 19u)) != 0u ? 0xFFu : 0x7Fu;
+    q.TraceRayInline(tlas, RAY_FLAG_NONE, mask, tlasRay(ray, p.camera.originAndNear.xyz));
 
     float visibility = 1.0;
     while (q.Proceed()) {
@@ -87,5 +79,23 @@ void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
                 np.nvcTrainSamples[slot] = s;
             }
         }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csWavefrontShadow(uint3 tid : SV_DispatchThreadID) {
+    WavefrontParams* p = pc.params;
+    uint idx = wavefrontQueueIndex(tid);
+    if (idx >= p.counters.shadowDispatchCount) {
+        return;
+    }
+
+    WavefrontShadowRay sr = p.shadowQueue[idx];
+    [loop]
+    for (;;) {
+        traceShadow(p, idx, sr);
+        if ((sr.meta & (1u << 20u)) == 0u) break;
+        sr = p.skyShadowQueue[idx];
     }
 }

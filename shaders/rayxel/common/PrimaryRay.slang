@@ -86,7 +86,7 @@ float2 sampleConcentricDisk(float2 u) {
 public void focusRay(GpuCamera cam, uint2 pixel, uint frame, inout float3 ro, inout float3 rd) {
     if (cam.dofParams.x <= 0) return;
     RngState rng = RngState(pixel, 0u, 0x4C45u);
-    float2 u = frac(rng.nextFloat2() + float(frame & 65535u) * float2(.754877666, .569840291));
+    float2 u = r2Sequence(uint2(rng.nextUint(), rng.nextUint()), frame);
     float2 lens = sampleConcentricDisk(u) * cam.dofParams.x;
     float3 offset = cam.rightAndTanHalfX.xyz * lens.x + cam.upAndTanHalfY.xyz * lens.y;
     float t = cam.dofParams.y / max(dot(rd, cam.forwardAndFar.xyz), 1e-5);

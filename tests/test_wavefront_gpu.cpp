@@ -15,6 +15,7 @@
 #include <chrono>
 #include <fstream>
 #include <string>
+#include <limits>
 #include <vector>
 #include <cynm/core/container.hpp>
 
@@ -525,6 +526,356 @@ bool checkIntegrators(rayxel::rhi::Device& device, rayxel::neural::NeuralHub& hu
     return good;
 }
 
+// An HDRI with a sun, found by chance or aimed at with its table. Both ways give the same image, whatever is in
+// front of the sky, and the second one with much less noise. Parts 0 to 2: one scene each, 3: caches and guiding,
+// 4 to 6: the ReSTIR modes in the three scenes.
+bool checkSky(rayxel::rhi::Device& device, rayxel::neural::NeuralHub* hub, const std::string& shaderDir, int part = -1) {
+    using namespace rayxel;
+    using app::rxs::take;
+    constexpr u32 W = 160, H = 90, skyW = 512, skyH = 256;
+    const auto toHalf = [](float v) { // positive and in range
+        int e = 0;
+        const float m = std::frexp(v, &e);
+        return v < 6.2e-5f ? u16(v * 16777216.f) : u16(((e + 14) << 10) + int((m * 2 - 1) * 1024));
+    };
+    const auto picture = [&](float sunRadius, float sunRadiance) {
+        const auto sun = scene::normalize({.5f, .8f, .55f});
+        std::vector<u8> stream(12 + skyW * skyH * 8);
+        const u32 head[] = {0x33445852u, skyW, skyH};
+        std::memcpy(stream.data(), head, sizeof(head));
+        for (u32 y = 0; y < skyH; ++y) for (u32 x = 0; x < skyW; ++x) {
+            const float theta = 3.14159265f * (y + .5f) / skyH, phi = 6.2831853f * ((x + .5f) / skyW - .5f);
+            const scene::Vec3f d{std::cos(phi) * std::sin(theta), std::cos(theta), std::sin(phi) * std::sin(theta)};
+            const float inside = scene::dot(d, sun) > std::cos(sunRadius) ? sunRadiance : 0;
+            const float up = std::max(d.y, 0.f);
+            const u16 texel[] = {toHalf(.5f - .3f * up + inside), toHalf(.5f - .2f * up + inside * .9f),
+                                 toHalf(.6f + inside * .7f), toHalf(0.f)};
+            std::memcpy(stream.data() + 12 + (size_t(y) * skyW + x) * 8, texel, 8);
+        }
+        return stream;
+    };
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    if (hub) {
+        session.setNeuralHub(hub);
+        if (!hub->setSceneBounds({-2.2f, -.2f, -2.2f}, {2.2f, 4.2f, 2.2f})) return false;
+    }
+    const auto build = [&](scene::Scene& world, bool lamps) {
+        auto add = [&](const scene::MeshDesc& mesh, const scene::MaterialDesc& mat, scene::Vec3d at) {
+            scene::InstanceDesc item;
+            item.mesh = take(world.addMesh(mesh));
+            item.material = take(world.addMaterial(mat));
+            item.worldTranslationOffset = at;
+            take(world.addInstance(item));
+        };
+        scene::MaterialDesc matte;
+        matte.baseColor = {.7f, .6f, .5f};
+        matte.roughness = .8f;
+        add(scene::makeQuadMesh({0,0,0}, {5,0,0}, {0,0,-5}, {0,1,0}), matte, {});
+        matte.baseColor = {.4f, .6f, .8f};
+        add(scene::makeBoxMesh({.3f,.7f,.3f}), matte, {.1, .7, -.9});
+        scene::MaterialDesc glass;
+        glass.roughness = .15f;
+        glass.transmissionWeight = 1;
+        glass.transmissionColor = glass.baseColor = {1,1,1};
+        add(scene::makeUvSphereMesh(.4f), glass, {-.9, .45, -.3});
+        scene::MaterialDesc metal;
+        metal.metallic = 1;
+        metal.roughness = .3f;
+        add(scene::makeUvSphereMesh(.4f), metal, {.9, .45, -.6});
+        if (lamps) {
+            scene::MaterialDesc sheet;
+            sheet.straightTransmission = true;
+            sheet.specularWeight = 0;
+            sheet.baseColor = {.3f, .3f, .3f};
+            sheet.transmissionWeight = .6f;
+            sheet.transmissionColor = {1,1,1};
+            add(scene::makeQuadMesh({-.6f,1.3f,0}, {1.6f,0,0}, {0,0,-3}, {0,1,0}), sheet, {});
+            scene::LightDesc light;
+            light.type = scene::LightType::AreaRect; // hides the sun from a part of the floor
+            light.position = {1.1, 1.9, .9};
+            light.direction = {0, -1, 0};
+            light.width = light.height = 1.1f;
+            light.intensity = .8f;
+            take(world.addLight(light));
+            light.type = scene::LightType::Point;
+            light.position = {-1.2, 1.7, .4};
+            light.radius = .15f;
+            take(world.addLight(light));
+        }
+        auto cam = world.camera();
+        cam.position = {0, 1.3, 3.4};
+        cam.target = {0, .6, 0};
+        cam.verticalFovDeg = 45;
+        world.setCamera(cam);
+    };
+    const auto mean = [&](scene::Scene& world, render::RenderSettings s, u32 warmUp, u32 frames, bool progressive,
+                          std::vector<double>& image) {
+        s.width = W;
+        s.height = H;
+        image.assign(W * H * 3, 0);
+        std::vector<float> pixels;
+        for (u32 f = 0; f < warmUp + frames; ++f) {
+            s.resetAccumulation = f == 0 || f == warmUp;
+            if (progressive) s.neural.freezeWeights = f >= warmUp && warmUp;
+            if (auto st = session.renderStep(world, s); !st) {
+                std::fprintf(stderr, "%s\n", st.message.c_str());
+                return -1.;
+            }
+            if (f < warmUp || (progressive && f + 1 < warmUp + frames)) continue;
+            if (!session.readAovRgba32f(render::AovType::RawCombined, pixels)) return -1.;
+            for (size_t i = 0; i < image.size(); ++i) image[i] += pixels[i / 3 * 4 + i % 3] / (progressive ? 1 : frames);
+        }
+        double sum = 0;
+        for (double v : image) sum += v;
+        return sum / double(image.size());
+    };
+    // Root mean square distance to the reference, without its brightest hundredth, relative to the mean.
+    const auto noise = [](const std::vector<double>& a, const std::vector<double>& b, double level) {
+        std::vector<double> square(a.size());
+        for (size_t i = 0; i < a.size(); ++i) square[i] = (a[i] - b[i]) * (a[i] - b[i]);
+        std::sort(square.begin(), square.end());
+        double sum = 0;
+        for (size_t i = 0; i < square.size() * 99 / 100; ++i) sum += square[i];
+        return 100 * std::sqrt(sum / double(square.size())) / level;
+    };
+    bool good = true;
+    std::vector<double> chance, aimed, few;
+    const auto report = [&](const char* name, double value, double want, double limit) {
+        double worst = 0; // 10 x 10 pixel blocks
+        int at = 0;
+        for (u32 by = 0; by < H / 10; ++by) for (u32 bx = 0; bx < W / 10; ++bx) {
+            double a = 0, b = 0;
+            for (u32 i = 0; i < 300; ++i) {
+                const size_t j = ((by * 10 + i / 30) * W + bx * 10 + i % 30 / 3) * 3 + i % 3;
+                a += aimed[j];
+                b += chance[j];
+            }
+            if (std::abs(a / b - 1) > std::abs(worst)) worst = a / b - 1, at = int(by * 100 + bx);
+        }
+        const double error = value / want - 1;
+        std::printf("[Test] HDRI %-26s mean %.5f, error %+.2f %% (limit %.1f), worst block %+.1f %% at %d\n", name, value,
+                    100 * error, limit, 100 * worst, at);
+        good &= value > 0 && std::abs(error) * 100 < limit;
+    };
+    const char* names[] = {"sky alone", "sky, lamps and sheet", "sky with near clouds"};
+    for (int kind = 0; kind < 3; ++kind) {
+        if (part >= 0 && kind != (part == 3 ? 1 : part % 4)) continue;
+        app::rxs::Textures resources(device);
+        const auto stream = picture(.09f, 160); // wide enough for the paths that find it by chance to converge
+        app::rxs::Reader reader{std::span<const u8>(stream)};
+        auto sky = resources.readSky(reader);
+        const auto table = sky.hdriSampling;
+        if (!table) return false;
+        sky.rotationRad = .4f;
+        sky.hdriLightingScale = {1, .9f, .8f};
+        if (kind == 2) sky.capturePosition = {2, .5f, 1}, sky.cloudBase = 3, sky.cloudThickness = 2;
+        scene::Scene world(device);
+        build(world, kind == 1);
+        render::RenderSettings plain;
+        plain.maxBounces = 4;
+        plain.samplesPerStep = 16;
+        const auto aim = [&](bool on) {
+            sky.hdriSampling = on ? table : nullptr;
+            world.setEnvironment(sky);
+        };
+        aim(false);
+        const double want = mean(world, plain, 0, 384, true, chance);
+        const auto compare = [&](const char* name, render::RenderSettings s2, u32 warmUp, bool progressive, double level) {
+            aim(false);
+            if (mean(world, s2, warmUp, 1, progressive, few) < 0) return false;
+            const double before = noise(few, chance, level);
+            aim(true);
+            if (mean(world, s2, warmUp, 1, progressive, few) < 0) return false;
+            const double after = noise(few, chance, level);
+            std::printf("[Test] HDRI noise, %s: %.1f %% by chance, %.1f %% aimed\n", name, before, after);
+            return after < .7 * before;
+        };
+        if (part < 3) {
+            good &= compare("16 samples", plain, 0, true, want);
+            report(names[kind], mean(world, plain, 0, 128, true, aimed), want, .6);
+        }
+        aim(true);
+        if (hub && kind == 1 && (part < 0 || part == 3)) {
+            auto neural = plain;
+            neural.neural.trainStride = 4;
+            neural.neural.enableNpg = true;
+            report("CyNPG guiding", mean(world, neural, 32, 96, true, aimed), want, .8);
+            neural.neural.enableNpg = false;
+            neural.neural.enableNrc = true;
+            report("CyNRC cache", mean(world, neural, 160, 96, true, aimed), want, 5);
+            neural.neural.enableNrc = false;
+            neural.neural.enableNcc = true;
+            report("CyNCC caustics", mean(world, neural, 160, 96, true, aimed), want, 5);
+        }
+        if (part >= 0 && part < 4) continue;
+        auto replay = plain;
+        replay.samplesPerStep = 1;
+        replay.enableRestir = replay.enableRestirPt = true;
+        for (bool twoWay : {false, true}) {
+            replay.ptMis = twoWay;
+            report(twoWay ? "ReSTIR PT, two-way lights" : "ReSTIR PT", mean(world, replay, 16, 256, false, aimed), want, 2);
+        }
+        good &= compare("one frame of ReSTIR PT", replay, 16, false, want);
+        plain.maxBounces = replay.maxBounces = 2;
+        replay.enableRestirPt = replay.ptMis = false;
+        aim(false);
+        const double direct = mean(world, plain, 0, 384, true, chance);
+        aim(true);
+        // The bounce of this mode stops at the sheet: behind it, only the bright parts of the sky are found.
+        report("ReSTIR DI + GI", mean(world, replay, 16, 256, false, aimed), direct, kind == 1 ? 8 : 3);
+        good &= compare("one frame of ReSTIR DI + GI", replay, 16, false, direct);
+    }
+    // A sky with little contrast has no table, and neither has one whose pixels are missing.
+    const auto gradient = picture(.7f, .3f), glow = picture(.7f, .8f);
+    good &= !scene::makeSkySampling(std::span<const u8>(gradient).subspan(12), skyW, skyH);
+    good &= !!scene::makeSkySampling(std::span<const u8>(glow).subspan(12), skyW, skyH);
+    good &= !scene::makeSkySampling({}, skyW, skyH);
+    return good;
+}
+
+// Triangle materials replace the one of the instance, also for the rays that test transparency. Half of a
+// quad in front of a lit wall is a clear sheet: the light must reach the wall behind that half.
+bool checkTriangleMaterials(rayxel::rhi::Device& device, const std::string& shaderDir) {
+    using namespace rayxel;
+    using app::rxs::take;
+    scene::Scene world(device);
+    scene::MaterialDesc matte, sheet;
+    matte.baseColor = {.8f, .8f, .8f};
+    sheet.straightTransmission = true;
+    sheet.specularWeight = 0;
+    sheet.transmissionWeight = 1;
+    auto black = matte;
+    black.baseColor = {0, 0, 0};
+    black.specularWeight = 0;
+    const auto wall = take(world.addMaterial(matte)), dark = take(world.addMaterial(black));
+    const auto clear = take(world.addMaterial(sheet));
+    scene::InstanceDesc item;
+    item.mesh = take(world.addMesh(scene::makeQuadMesh({0,0,-1}, {8,0,0}, {0,8,0}, {0,0,1})));
+    item.material = wall;
+    take(world.addInstance(item));
+    auto front = scene::makeQuadMesh({0,0,0}, {8,0,0}, {0,8,0}, {0,0,1});
+    front.triangleMaterials = {dark.index, clear.index};
+    item.mesh = take(world.addMesh(front));
+    item.material = dark;
+    take(world.addInstance(item));
+    scene::LightDesc sun;
+    sun.type = scene::LightType::Directional;
+    sun.direction = {0, 0, -1};
+    sun.color = {1, 1, 1};
+    sun.intensity = 3;
+    sun.radius = 0;
+    take(world.addLight(sun));
+    scene::EnvironmentDesc sky;
+    sky.intensity = 0;
+    world.setEnvironment(sky);
+    auto cam = world.camera();
+    cam.position = {0, 0, 3};
+    cam.target = {0, 0, 0};
+    world.setCamera(cam);
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    render::RenderSettings settings;
+    settings.width = settings.height = 32;
+    settings.maxBounces = 2;
+    settings.samplesPerStep = 4;
+    std::vector<float> pixels;
+    if (!session.renderStep(world, settings) || !session.readAovRgba32f(render::AovType::RawCombined, pixels)) return false;
+    int lit = 0;
+    for (int i = 0; i < 32 * 32; ++i) lit += pixels[i * 4] > .2f;
+    front.triangleMaterials = {dark.index, 99u}; // no such material
+    const bool refused = !world.replaceMesh(item.mesh, front) || !world.syncToGpu(32, 32);
+    std::printf("[Test] Triangle materials: %d of 1024 pixels lit through the sheet, missing material refused=%d\n", lit, refused);
+    return lit > 400 && lit < 624 && refused;
+}
+
+// The light choice draws a few candidates and keeps one by its estimated contribution. The image of
+// many lights must stay the sum of the images of each light alone, where nothing is chosen.
+bool checkLightChoice(rayxel::rhi::Device& device, const std::string& shaderDir) {
+    using namespace rayxel;
+    using app::rxs::take;
+    constexpr u32 W = 64, H = 64, kLights = 24;
+    render::RenderSession session(device);
+    if (!session.initialize(shaderDir)) return false;
+    auto render = [&](u32 first, u32 count, u32 steps, std::vector<double>& image) {
+        scene::Scene world(device);
+        scene::MaterialDesc matte;
+        matte.roughness = .5f;
+        auto add = [&](const scene::MeshDesc& mesh) {
+            scene::InstanceDesc item;
+            item.mesh = take(world.addMesh(mesh));
+            item.material = take(world.addMaterial(matte));
+            take(world.addInstance(item));
+        };
+        add(scene::makeQuadMesh({0,0,0}, {6,0,0}, {0,0,-6}, {0,1,0}));
+        add(scene::makeQuadMesh({0,1.5f,-3}, {6,0,0}, {0,3,0}, {0,0,1}));
+        add(scene::makeQuadMesh({0,.4f,.6f}, {.8f,0,0}, {0,0,-.8f}, {0,1,0}));
+        for (u32 i = first; i < first + count; ++i) {
+            scene::LightDesc l;
+            l.position = {-2.5 + (i % 6), .5 + (i % 4) * .4, -2.4 + (i / 6) * 1.3};
+            l.color = {i % 3 == 0 ? 1.f : .4f, i % 3 == 1 ? 1.f : .4f, i % 3 == 2 ? 1.f : .4f};
+            l.intensity = .05f + (i % 5) * .15f;
+            l.direction = scene::normalize({.3f, i % 2 ? -1.f : 1.f, -.2f});
+            const u32 kind = i % 5;
+            if (kind == 0) l.type = scene::LightType::Point, l.radius = 0;
+            if (kind == 1) l.type = scene::LightType::Point, l.radius = .12f;
+            if (kind == 2) l.type = scene::LightType::Spot, l.radius = 0, l.direction = {0,-1,0}, l.spotInnerCos = .9f, l.spotOuterCos = .6f, l.attenuationRadius = 3;
+            if (kind == 3) l.type = scene::LightType::AreaRect, l.width = .6f, l.height = .3f, l.intensity *= 4, l.twoSided = i % 2;
+            if (kind == 4) l.type = scene::LightType::Directional, l.direction = scene::normalize({-.3f, -1.f, -.5f}), l.intensity *= .1f;
+            l.visibleToCamera = false; // seen directly, a light hides the ones behind it
+            take(world.addLight(l));
+        }
+        scene::EnvironmentDesc sky;
+        sky.intensity = 0;
+        world.setEnvironment(sky);
+        auto cam = world.camera();
+        cam.position = {0, 1.6, 4.5};
+        cam.target = {0, .7, 0};
+        cam.verticalFovDeg = 50;
+        world.setCamera(cam);
+        render::RenderSettings s;
+        s.width = W;
+        s.height = H;
+        s.maxBounces = 1;
+        s.samplesPerStep = 16;
+        for (u32 k = 0; k < steps; ++k) {
+            s.resetAccumulation = k == 0;
+            if (!session.renderStep(world, s)) return false;
+        }
+        std::vector<float> pixels;
+        if (!session.readAovRgba32f(render::AovType::RawCombined, pixels)) return false;
+        image.resize(W * H * 3);
+        for (size_t i = 0; i < image.size(); ++i) image[i] = pixels[i / 3 * 4 + i % 3];
+        return true;
+    };
+    std::vector<double> sum(W * H * 3, 0), one, all, noisy;
+    for (u32 i = 0; i < kLights; ++i) {
+        if (!render(i, 1, 8, one)) return false;
+        for (size_t k = 0; k < sum.size(); ++k) sum[k] += one[k];
+    }
+    if (!render(0, kLights, 128, all) || !render(0, kLights, 1, noisy)) return false;
+    double want = 0, got = 0, square = 0, worst = 0;
+    for (size_t k = 0; k < sum.size(); ++k) {
+        want += sum[k];
+        got += all[k];
+        square += (noisy[k] - all[k]) * (noisy[k] - all[k]);
+    }
+    for (u32 b = 0; b < 64; ++b) { // 8 x 8 pixel blocks
+        double a = 0, c = 0;
+        for (u32 i = 0; i < 192; ++i) {
+            const size_t k = ((b / 8 * 8 + i / 24) * W + b % 8 * 8 + i % 24 / 3) * 3 + i % 3;
+            a += all[k];
+            c += sum[k];
+        }
+        if (c > 0) worst = std::max(worst, std::abs(a / c - 1));
+    }
+    const double error = got / want - 1;
+    std::printf("[Test] Light choice among %u: mean %.5f, error %+.2f %%, worst block %.1f %%, noise at 16 spp %.1f %%\n",
+                kLights, got / double(sum.size()), 100 * error, 100 * worst,
+                100 * std::sqrt(square / double(sum.size())) / (got / double(sum.size())));
+    return std::abs(error) < .01 && worst < .05;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -694,6 +1045,30 @@ int main(int argc, char** argv) {
         if (auto st = hub.initialize(*gpu, request, {-2.2f, -.2f, -2.2f}, {2.2f, 4.2f, 2.2f}); !st) return checkFail(st.message.c_str());
         return checkIntegrators(*gpu, hub, argv[1]) ? 0 : checkFail("Integrators disagree");
     }
+    if (argc == 3 && std::string_view(argv[2]) == "--lights") {
+        rayxel::rhi::DeviceDesc dd{};
+        dd.headless = true;
+        auto device = rayxel::rhi::createVulkanDevice(dd);
+        if (!device) return 77;
+        if (!checkTriangleMaterials(*device.value(), argv[1])) return checkFail("Triangle materials");
+        return checkLightChoice(*device.value(), argv[1]) ? 0 : checkFail("Light choice");
+    }
+    if ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--sky") {
+        rayxel::rhi::DeviceDesc dd{};
+        dd.headless = true;
+        rayxel::neural::NeuralDeviceRequest request{};
+        dd.hostDeviceRequest = request.callback();
+        auto device = rayxel::rhi::createVulkanDevice(dd);
+        if (!device) return 77;
+        auto gpu = device.takeValue();
+        rayxel::neural::NeuralHub hub;
+        if (auto st = hub.initialize(*gpu, request, {-2.2f, -.2f, -2.2f}, {2.2f, 4.2f, 2.2f}); !st) return checkFail(st.message.c_str());
+        if (!checkSky(*gpu, &hub, argv[1], argc == 4 ? std::atoi(argv[3]) : -1)) return checkFail("HDRI sampling");
+        std::printf("[Test] Validation=%s, %llu errors, %llu warnings\n", gpu->validationEnabled() ? "ON" : "OFF",
+                    static_cast<unsigned long long>(gpu->validationErrorCount()),
+                    static_cast<unsigned long long>(gpu->validationWarningCount()));
+        return gpu->validationErrorCount() + gpu->validationWarningCount() == 0 ? 0 : checkFail("Validation");
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--contexts")
         return checkTwoContexts(argv[1]) ? 0 : checkFail("Two contexts");
     if (argc > 1) {
@@ -728,6 +1103,7 @@ int main(int argc, char** argv) {
                     device->capabilities().deviceName.c_str(),
                     device->validationEnabled() ? "ON" : "OFF");
         if (!checkBvhReuse(*device, shaderDir)) return checkFail("TLAS reuse, refit or motion failed");
+        if (!checkTriangleMaterials(*device, shaderDir)) return checkFail("Triangle materials");
         if (!checkTexturedRestir(*device, shaderDir)) return checkFail("ReSTIR ignored the primary albedo texture");
 
         rayxel::scene::Scene scene(*device);
@@ -870,6 +1246,41 @@ int main(int argc, char** argv) {
         uint64_t sum = 0ull;
         for (uint8_t b : rgba) sum += b;
         if (sum == 0ull) return checkFail("C API display image is completely black");
+
+        // Bad input comes back as an error and never reaches the GPU.
+        {
+            RxScene bad = nullptr;
+            RxHandle mesh = 0, item = 0;
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            RxVertex v[3]{};
+            v[1].px = v[2].py = v[0].nz = v[1].nz = v[2].nz = 1;
+            const uint32_t idx[]{0, 1, 2};
+            float m[16]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            RxLightDesc lamp{};
+            lamp.type = RX_LIGHT_POINT;
+            lamp.color[0] = lamp.intensity = 1;
+            lamp.direction[1] = -1;
+            if (rxCreateScene(ctx, &bad) != RX_OK || rxSceneAddMesh(bad, v, 3, idx, 3, "triangle", &mesh) != RX_OK ||
+                rxSceneAddInstance(bad, mesh, RX_INVALID_HANDLE, m, 1, &item) != RX_OK ||
+                rxSceneAddLight(bad, &lamp, &item) != RX_OK) return checkFail("C API small scene");
+            v[1].px = nan;
+            m[5] = 0; // flat
+            lamp.intensity = nan;
+            if (rxSceneAddMesh(bad, v, 3, idx, 3, "nan", &item) != RX_ERR_INVALID_ARG ||
+                rxSceneAddInstance(bad, mesh, RX_INVALID_HANDLE, m, 1, &item) != RX_ERR_INVALID_ARG ||
+                rxSceneAddLight(bad, &lamp, &item) != RX_ERR_INVALID_ARG)
+                return checkFail("C API accepts numbers that are not finite or a flat instance");
+            rxDestroyScene(bad);
+            const float lo[]{-5, -1, -5}, hi[]{5, 4, 5};
+            if (rxContextSetSceneBounds(ctx, lo, hi) != RX_OK || rxContextSetSceneBounds(ctx, hi, lo) != RX_ERR_INVALID_ARG)
+                return checkFail("C API scene bounds");
+            RxContext other = nullptr;
+            if (rxCreateContext(&cdesc, &other) != RX_OK || rxCreateScene(other, &bad) != RX_OK ||
+                rxSessionRenderStep(sess, bad, &rs, &stats) != RX_ERR_INVALID_ARG)
+                return checkFail("C API renders the scene of another context");
+            rxDestroyScene(bad);
+            rxDestroyContext(other);
+        }
 
         auto lensFrame = [&](RxDofMode mode, float radius, float focus, std::vector<float>& combined,
                              std::vector<float>& raw, std::vector<float>& depth) {
@@ -1677,6 +2088,8 @@ int main(int argc, char** argv) {
             if (!session.renderStep(scene, preview) || session.stats().ndlUpdates)
                 return checkFail("Leaving CyNDL");
             if (!checkNeuralMaterial(*device, hub, shaderDir)) return checkFail("CyNM material parity");
+            if (!checkLightChoice(*device, shaderDir)) return checkFail("Light choice");
+            if (!checkSky(*device, &hub, shaderDir, 1)) return checkFail("HDRI sampling");
             if (!checkIntegrators(*device, hub, shaderDir)) return checkFail("Integrators disagree");
             std::puts("[Test] CyNDL Lite/Balanced/Ultra, multi-spp, batch, reset, freeze, camera, scale, AOVs and pipeline switches OK");
             if (device->validationErrorCount() > 0ull || device->validationWarningCount() > 0ull) {

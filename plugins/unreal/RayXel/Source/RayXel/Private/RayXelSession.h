@@ -211,7 +211,10 @@ public:
         const double Now=FPlatformTime::Seconds();
         Edits.Actors.Add(Actor);
         if (Actor->FindComponentByClass<ULandscapeComponent>() && Active.Export.Landscape)
+        {
+            View.Forget(Actor); // its baked layers are out of date
             SyncAt=Now+.45;
+        }
         if (Actor->FindComponentByClass<ULightComponentBase>()) Edits.Lights=true;
         if (Actor->FindComponentByClass<USkyAtmosphereComponent>() ||
             Actor->FindComponentByClass<UVolumetricCloudComponent>() ||
@@ -276,7 +279,14 @@ public:
         if (bPending && State==2)
         {
             bPending=false;
-            if (bSaving) { bSaving=false; Status=FString(TEXT("Saved   /   "))+(View.Job/TEXT("RayXel.exr")); }
+            if (bSaving)
+            {
+                bSaving=false;
+                const bool Failed=View.Control->Save==2;
+                View.Control->Save=0;
+                Status=Failed ? FString(TEXT("Save failed   /   "))+UTF8_TO_TCHAR(View.Control->Message)
+                              : FString(TEXT("Saved   /   "))+(View.Job/TEXT("RayXel.exr"));
+            }
             else Upload(*V);
         }
         if (bSave && State==2)

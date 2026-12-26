@@ -2,6 +2,7 @@
 """Evaluated Blender scene to RayXel's little-endian RXD2 stream."""
 import math
 import struct
+import zlib
 import numpy as np
 from mathutils import Matrix, Vector
 
@@ -91,14 +92,15 @@ def material(mat):
             value(node, 'Coat Roughness', 0.05))
 
 
-def light(stream, data, m):
+def light(stream, data, m, unit):
     kind = {'SUN': 0, 'POINT': 1, 'AREA': 2, 'SPOT': 3}.get(data.type)
     if kind is None or data.energy <= 0:
         return
     sx, sy, sz = m.to_scale()
     width = max(.001, getattr(data, 'size', 1) * sx)
     height = max(.001, data.size_y * sy) if getattr(data, 'shape', '') in {'RECTANGLE', 'ELLIPSE'} else width
-    intensity = data.energy
+    # Blender's distances to a lamp are in scene units and RayXel's in metres. A sun has no distance.
+    intensity = data.energy * (unit * unit if kind else 1)
     inner, outer = .9, .75
     if kind == 0:
         radius = data.angle / 2
@@ -113,6 +115,81 @@ def light(stream, data, m):
             inner = math.cos(data.spot_size * .5 * (1 - data.spot_blend))
     stream.write(struct.pack('<II18f', 3, kind, *m.translation, *(-m.col[2].xyz).normalized(),
                              *m.col[0].xyz.normalized(), *data.color, intensity, radius, width, height, inner, outer))
+
+
+def encoded(image):
+    """Blender gives the pixels of 8-bit images as stored: already encoded, unless they hold linear data."""
+    space = image.colorspace_settings
+    return not (image.is_float or space.is_data or space.name.startswith('Linear'))
+
+
+def environment(background):
+    """Image and rotation about the vertical axis of a World lit by an HDRI, or None for any other World."""
+    links = background.inputs['Color'].links if background and background.type == 'BACKGROUND' else None
+    tex = links[0].from_node if links else None
+    if not tex or tex.type != 'TEX_ENVIRONMENT' or tex.projection != 'EQUIRECTANGULAR' or not tex.image:
+        return None
+    angle, links = 0.0, tex.inputs['Vector'].links
+    if links and links[0].from_node.type == 'MAPPING':
+        node = links[0].from_node
+        move, turn, size = (node.inputs[name] for name in ('Location', 'Rotation', 'Scale'))
+        if move.is_linked or turn.is_linked or size.is_linked or any(move.default_value) or \
+                any(turn.default_value[:2]) or any(v != 1 for v in size.default_value):
+            return None
+        # The Texture type turns the picture. The other types turn the direction that reads it.
+        angle = turn.default_value[2] * (1 if node.vector_type == 'TEXTURE' else -1)
+        links = node.inputs['Vector'].links
+        if not links:
+            return None
+    if links:
+        node, name = links[0].from_node, links[0].from_socket.name
+        if node.type != 'TEX_COORD' or not (name == 'Generated' or name == 'Object' and not node.object):
+            return None
+    return tex.image, angle
+
+
+def half_floats(rgb, srgb):
+    """RGBA16F pixels, twice as wide as high, and the scale that brings them back to their values."""
+    if srgb:
+        rgb = np.where(rgb <= .04045, rgb/12.92, ((rgb+.055)/1.055)**2.4)
+    else:
+        rgb = np.maximum(np.nan_to_num(rgb, copy=False, posinf=65504), 0)
+    height = min(2048, max(rgb.shape[0], (rgb.shape[1]+1)//2))
+    for axis, size in enumerate((height, height*2)):
+        old = rgb.shape[axis]
+        if old != size:  # mean of the pixels that each new one covers
+            first = np.arange(size)*old//size
+            count = np.maximum(1, np.diff(first, append=old))
+            rgb = np.add.reduceat(rgb, first, axis=axis) / count.reshape(-1, *[1]*(2-axis)).astype(np.float32)
+    # Half floats stop at 65504, less than some suns.
+    scale = max(1.0, float(rgb.max())/65504)
+    half = np.ones((height, height*2, 4), dtype='<f2')
+    half[:, :, :3] = rgb/scale
+    return half, scale
+
+
+_last_sky = None
+
+
+def sky(stream, image, strength, angle):
+    """Writes the picture of the World. False if it has no pixels."""
+    global _last_sky
+    w, h = image.size
+    if not w or not h or len(image.pixels) != w*h*4:
+        return False
+    rgba = np.empty(w*h*4, dtype=np.float32)
+    image.pixels.foreach_get(rgba)
+    # Any edit of the viewport exports the scene again: convert a large picture only when it changes.
+    key = w, h, encoded(image), zlib.crc32(rgba)
+    last = _last_sky
+    if not last or last[0] != key:
+        rgb = rgba.reshape(h, w, 4)[::-1, :, :3]  # RayXel starts at the top
+        last = _last_sky = key, *half_floats(rgb, key[2])
+    _, half, scale = last
+    stream.write(struct.pack('<III', 26, half.shape[1], half.shape[0]))
+    stream.write(half)
+    stream.write(struct.pack('<2f', strength*scale, angle))
+    return True
 
 
 def base_map(stream, mat, images):
@@ -135,9 +212,7 @@ def base_map(stream, mat, images):
         rgba = rgba.reshape(h,w,4)
         stride = max(1, math.ceil(max(w,h) / 2048))
         rgb = np.clip(rgba[::stride,::stride],0,1)
-        # Blender gives the pixels of 8-bit images as stored: already encoded, unless they hold linear data.
-        space = image.colorspace_settings
-        if image.is_float or space.is_data or space.name.startswith('Linear'):
+        if not encoded(image):
             rgb[:,:,:3] = np.where(rgb[:,:,:3] <= .0031308, rgb[:,:,:3]*12.92,
                                   1.055*np.power(rgb[:,:,:3],1/2.4)-.055)
         stream.write(struct.pack('<IIII', 5, rgb.shape[1], rgb.shape[0], 1))
@@ -187,18 +262,20 @@ def export(path, depsgraph):
     world = scene.world
     background = surface(world.node_tree, 'OUTPUT_WORLD') if world else None
     color = value(background, 'Color', world.color if world else (0, 0, 0))
-    strength = value(background, 'Strength', 1)
+    strength = max(0, value(background, 'Strength', 1))
+    hdri = environment(background)
     cache, images, next_mesh, objects = {}, {}, 0, 0
     with path.open('wb') as stream:
         stream.write(b'RXD2')
-        stream.write(struct.pack('<I3f', 4, *(max(0, strength*v) for v in color[:3])))
+        if not hdri or not sky(stream, hdri[0], strength, hdri[1]):
+            stream.write(struct.pack('<I3f', 4, *(max(0, strength*v) for v in color[:3])))
         for instance in depsgraph.object_instances:
             obj = instance.object
             if not instance.show_self or (depsgraph.mode == 'RENDER' and obj.hide_render):
                 continue
             m = transform @ instance.matrix_world
             if obj.type == 'LIGHT':
-                light(stream, obj.data, m)
+                light(stream, obj.data, m, transform[0][0])
                 continue
             if obj.type not in {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}:
                 continue

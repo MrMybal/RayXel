@@ -10,6 +10,16 @@ public uint pcgHash(uint v) {
     return (word >> 22u) ^ word;
 }
 
+// R2 low-discrepancy sequence in 32-bit fixed point: a float product loses the
+// subpixel digits after a few thousand frames.
+public float2 r2Sequence(uint2 shift, uint index) {
+    return float2((shift + uint2(3242174889u, 2447445414u) * index) >> 8u) * (1.0 / 16777216.0);
+}
+
+public float2 r2Jitter(uint sampleIdx, uint pixelHash) {
+    return r2Sequence(uint2(pcgHash(pixelHash), pcgHash(pixelHash ^ 0x68BC21EBu)), sampleIdx + 1u);
+}
+
 public struct RngState {
     public uint state;
 

@@ -138,9 +138,26 @@ def test(folder, shared, key):
         assert gradient[0][0]>gradient[0][2]+10 and gradient[1][2]>gradient[1][0]+10, gradient
         assert swapped[0][2]>swapped[0][0]+10 and swapped[1][0]>swapped[1][2]+10, swapped
         # The procedural emission map modulates a white material, including live edits.
-        emit = render(ints(12,7,0,12,1,1,14,1,0,32)+surface((2,2,2))+ints(2))
+        last = ints(12,7,0,12,1,1,14,1,0,32)+surface((2,2,2))+ints(2)
+        emit = render(last)
         assert all(min(c[0],c[2])>180 and c[1]<130 for c in emit), emit
         assert source.stat().st_mtime_ns == stamp
+        # A file that cannot be written is reported, and the image survives.
+        def save():
+            shared[60:64] = ints(1)
+            shared[:4] = ints(1)
+            deadline = time.monotonic() + 60
+            while shared[:4] == ints(1):
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(.01)
+            assert shared[:4] == ints(2), shared[128:496].split(b'\0')[0]
+            return struct.unpack('<I', shared[60:64])[0]
+        target = folder / 'RayXel.exr'
+        target.mkdir()
+        assert save() == 2 and shared[128:129] != b'\0'
+        target.rmdir()
+        assert save() == 0 and target.stat().st_size > 1000
+        assert render(last) == emit
         print('RayXel live worker passed', initial, moved, pane, green)
     finally:
         shared[4:8] = ints(1)
