@@ -4,7 +4,7 @@ title: Unreal Engine
 description: Render directly in a level viewport, adjust quality and save a multilayer EXR.
 section: RayXel
 order: 5
-revision: 7
+revision: 8
 ---
 
 ## Prepare the plugin {#install}
@@ -15,7 +15,7 @@ Use the build matching your Unreal Engine version, starting with 5.5. After [bui
 .\scripts\build-ue.ps1 -Version 5.5 -EngineRoot $env:UE_ENGINE_ROOT -Smoke
 ```
 
-Close the destination project. Copy `RayXel.uplugin`, `Binaries`, `Resources` and `Source` from `build/ue-5.5/Plugins/RayXel` into `Plugins/RayXel` in the project. Substitute the correct engine version in the path. Keep the plugin and its `Resources/Runtime` folder from the same build. Version 0.6.3 requires Niagara, the matching worker and the matching shaders. Enable RayXel in **Edit → Plugins** and restart the editor if requested. A different BuildId requires recompiling against that engine.
+Close the destination project. Copy `RayXel.uplugin`, `Binaries`, `Resources` and `Source` from `build/ue-5.5/Plugins/RayXel` into `Plugins/RayXel` in the project. Substitute the correct engine version in the path. Keep the plugin and its `Resources/Runtime` folder from the same build. Version 0.6.4 requires Niagara, the matching worker and the matching shaders. Enable RayXel in **Edit → Plugins** and restart the editor if requested. A different BuildId requires recompiling against that engine.
 
 ## Render in the level viewport {#preview}
 

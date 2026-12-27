@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "rayxel"
-version = "0.3.0"
+version = "0.4.0"
 name = "RayXel"
 tagline = "Render scenes with RayXel path tracing, ReSTIR and CyNDL"
 maintainer = "RayXel"

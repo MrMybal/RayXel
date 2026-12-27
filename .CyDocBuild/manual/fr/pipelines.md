@@ -5,7 +5,7 @@ description: Choisir un pipeline, régler ses modules et lire les compteurs de p
 section: RayXel
 parent: overview
 order: 1
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Choisir un point de départ {#choose}
@@ -18,6 +18,10 @@ sourceRevision: 2
 | Évaluer les caches neuronaux | **Préréglages → Neural-Lab** | Testez un module à la fois avec le même cadrage sous Wavefront. |
 
 Un preset charge des réglages par défaut. Un mod est un fichier texte `.rxmod` qui sélectionne un preset et remplace certains de ses réglages. Chargez d’abord le preset, ajustez **Modules neuronaux** et **Débruitage**, puis utilisez **Préréglages → Enregistrer les réglages actuels** pour garder le résultat. Une entrée grisée indique une incompatibilité ou une dépendance manquante.
+
+## Éclairer une scène avec une HDRI {#hdri}
+
+Avec un [monde Blender](doc:blender#camera) très contrasté, Wavefront, ReSTIR PT et ReSTIR DI/GI échantillonnent directement les zones lumineuses comme le soleil. Comparez les ombres à nombre d’échantillons égal. Le bruit peut diminuer au prix d’un temps de calcul par image plus long, surtout avec ReSTIR PT. Les ciels peu contrastés évitent ce calcul. Pour la lumière qui traverse une surface fine, comparez DI/GI à Wavefront car DI/GI peut encore paraître plus sombre.
 
 ## Comparer la même image {#compare}
 

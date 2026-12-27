@@ -4,7 +4,7 @@ title: Unreal Engine
 description: Rendre directement dans la vue du niveau, régler la qualité et enregistrer un EXR multicouche.
 section: RayXel
 order: 5
-sourceRevision: 7
+sourceRevision: 8
 ---
 
 ## Préparer le plugin {#install}
@@ -15,7 +15,7 @@ Utilisez la version correspondant à votre installation d’Unreal Engine à par
 .\scripts\build-ue.ps1 -Version 5.5 -EngineRoot $env:UE_ENGINE_ROOT -Smoke
 ```
 
-Fermez le projet de destination. Copiez `RayXel.uplugin`, `Binaries`, `Resources` et `Source` depuis `build/ue-5.5/Plugins/RayXel` vers `Plugins/RayXel` dans votre projet. Adaptez le numéro de version dans le chemin. Gardez le plugin et son dossier `Resources/Runtime` issus de la même compilation. La version 0.6.3 utilise Niagara et nécessite le processus Vulkan et les shaders de cette même version. Activez RayXel dans **Edit → Plugins** et redémarrez l’éditeur si nécessaire. Pour un BuildId différent, recompilez avec le moteur du projet.
+Fermez le projet de destination. Copiez `RayXel.uplugin`, `Binaries`, `Resources` et `Source` depuis `build/ue-5.5/Plugins/RayXel` vers `Plugins/RayXel` dans votre projet. Adaptez le numéro de version dans le chemin. Gardez le plugin et son dossier `Resources/Runtime` issus de la même compilation. La version 0.6.4 utilise Niagara et nécessite le processus Vulkan et les shaders de cette même version. Activez RayXel dans **Edit → Plugins** et redémarrez l’éditeur si nécessaire. Pour un BuildId différent, recompilez avec le moteur du projet.
 
 ## Rendre dans la vue du niveau {#preview}
 

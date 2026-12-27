@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "app": {
+    "id": "cyberalien.rayxel",
+    "name": "RayXel",
+    "publisher": "Cyberalien",
+    "description": {
+      "en": "Vulkan viewer and command-line renderer for path tracing, ReSTIR and neural lighting.",
+      "fr": "Visionneuse et moteur de rendu Vulkan pour le path tracing, ReSTIR et l’éclairage neuronal."
+    }
+  },
+  "source": { "github": "MrMybal/RayXel" },
+  "platforms": {
+    "windows": { "archs": ["x64"], "main_executable": "rayxel_sandbox.exe" }
+  },
+  "install": {
+    "scopes": ["user"],
+    "default_scope": "user",
+    "allow_custom_dir": true
+  },
+  "paths": { "data": "{localappdata}/RayXel" },
+  "portable": {
+    "windows": true,
+    "data": "UserData/data"
+  },
+  "integration": {
+    "shortcuts": [
+      { "location": "start_menu", "name": "RayXel", "target": "{install_dir}/{app.main_executable}" },
+      { "location": "desktop", "name": "RayXel", "target": "{install_dir}/{app.main_executable}", "option": "desktop_shortcut" }
+    ]
+  },
+  "processes": { "close_strategy": "ask", "graceful_timeout_s": 30 },
+  "update": { "channels": ["stable"], "default_channel": "stable", "confirm_startup": false },
+  "signing": { "mode": "github" }
+}

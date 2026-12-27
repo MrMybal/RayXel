@@ -4,12 +4,12 @@ title: Embed RayXel
 description: Create a scene with the C interface and release its GPU resources.
 section: RayXel
 order: 6
-revision: 1
+revision: 2
 ---
 
 ## Create a session {#create}
 
-Use the declarations in `include/rayxel/c_api.h` with the matching build of `rayxel.dll`. Keep the runtime libraries and assets together. Check the returned `RxStatus` after every call that reports a status.
+Include `include/rayxel/c_api.h` and link the CMake target `RayXel::Core` in your source build. The standard build produces a static library. Keep the runtime libraries and assets together. Check the returned `RxStatus` after every call that reports a status.
 
 1. Call `rxCreateContext`, then `rxCreateScene`. For a first image use `rxScenePopulateCornellBox`. For a scene of your own, call `rxContextSetSceneBounds` with its box in metres before the neural modes: by default they only cover a room of 3 m.
 2. Set the camera with `rxSceneSetCamera`. For depth of field, call `rxSceneSetDof` afterwards. Aperture radius and focus distance use metres.

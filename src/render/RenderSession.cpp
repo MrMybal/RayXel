@@ -1,6 +1,7 @@
 #include "rayxel/render/RenderSession.h"
 
 #include "rayxel/core/Log.h"
+#include "rayxel/core/Version.h"
 #include "rayxel/io/ExrWriter.h"
 
 #include <algorithm>
@@ -2427,7 +2428,7 @@ Status RenderSession::saveMultiLayerExr(const std::filesystem::path& filePath) {
     addChan("CryptoObject00.A", layer, 3u);
 
     std::vector<u32> idVec(uniqueIds.begin(), uniqueIds.end());
-    img.stringAttributes.push_back({"writer", "RayXel 0.1.0"});
+    img.stringAttributes.push_back({"writer", std::string("RayXel ") + versionString()});
     img.stringAttributes.push_back({"cryptomatte/3ae39a5/name", "CryptoObject"});
     img.stringAttributes.push_back({"cryptomatte/3ae39a5/hash", "MurmurHash3_32"});
     img.stringAttributes.push_back({"cryptomatte/3ae39a5/conversion", "uint32_to_float32"});

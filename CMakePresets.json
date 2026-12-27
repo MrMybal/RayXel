@@ -31,6 +31,11 @@
       }
     },
     {
+      "name": "win64-distribution",
+      "inherits": "win64-clang-release",
+      "cacheVariables": { "RAYXEL_DISTRIBUTION": "ON" }
+    },
+    {
       "name": "win64-clang-debug",
       "displayName": "Windows x64 Clang-CL + Ninja (Debug)",
       "inherits": "win64-clang-base",
@@ -54,6 +59,7 @@
     }
   ],
   "buildPresets": [
+    { "name": "win64-distribution", "configurePreset": "win64-distribution" },
     {
       "name": "win64-clang-release",
       "configurePreset": "win64-clang-release"
@@ -69,6 +75,7 @@
     }
   ],
   "testPresets": [
+    { "name": "win64-distribution", "configurePreset": "win64-distribution", "output": { "outputOnFailure": true } },
     {
       "name": "win64-clang-release",
       "configurePreset": "win64-clang-release",

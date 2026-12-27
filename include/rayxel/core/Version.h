@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #define RAYXEL_VERSION_MAJOR 0
-#define RAYXEL_VERSION_MINOR 1
+#define RAYXEL_VERSION_MINOR 2
 #define RAYXEL_VERSION_PATCH 0
 
 namespace rayxel {
@@ -19,7 +19,7 @@ struct VersionInfo {
 }
 
 [[nodiscard]] constexpr const char* versionString() noexcept {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 } // namespace rayxel

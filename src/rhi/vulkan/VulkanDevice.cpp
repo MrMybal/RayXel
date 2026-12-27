@@ -5,6 +5,7 @@ RAYXEL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "RayXel.RHI.uploadBytes", "bytes", 
 #include "rhi/vulkan/VulkanDevice.h"
 
 #include "rayxel/core/Log.h"
+#include "rayxel/core/Version.h"
 #include "rhi/vulkan/VulkanCommandList.h"
 #include "rhi/vulkan/VulkanFeatureChain.h"
 #include "rhi/vulkan/VulkanSwapchain.h"
@@ -349,9 +350,9 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
 
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     appInfo.pApplicationName = desc.applicationName.c_str();
-    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
+    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, RAYXEL_VERSION_MAJOR, RAYXEL_VERSION_MINOR, RAYXEL_VERSION_PATCH);
     appInfo.pEngineName = "RayXel";
-    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
+    appInfo.engineVersion = VK_MAKE_API_VERSION(0, RAYXEL_VERSION_MAJOR, RAYXEL_VERSION_MINOR, RAYXEL_VERSION_PATCH);
     appInfo.apiVersion = requestedApiVersion;
     instanceApiVersion_ = requestedApiVersion;
 

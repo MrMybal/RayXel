@@ -5,7 +5,7 @@ description: Choose a pipeline, adjust its modules and read the performance coun
 section: RayXel
 parent: overview
 order: 1
-revision: 2
+revision: 3
 ---
 
 ## Pick a starting point {#choose}
@@ -18,6 +18,10 @@ revision: 2
 | Experiment with neural caches | **Préréglages → Neural-Lab** | Test one module at a time against the same Wavefront framing. |
 
 A preset loads a set of defaults. A mod is a text file with a `.rxmod` extension that selects a preset and overrides individual settings. Load the preset first, adjust **Modules neuronaux** and **Débruitage**, then use **Préréglages → Enregistrer les réglages actuels** to keep the result. A grey entry indicates an incompatible pipeline or dependency.
+
+## Light a scene with an HDRI {#hdri}
+
+With a high-contrast [Blender World](doc:blender#camera), Wavefront, ReSTIR PT and ReSTIR DI/GI sample bright regions such as the sun directly. Compare shadows at the same sample count. This can reduce noise while increasing frame time, especially with ReSTIR PT. Low-contrast skies skip this extra sampling. For light passing through thin surfaces, compare DI/GI against Wavefront as DI/GI can still look darker.
 
 ## Compare the same frame {#compare}
 

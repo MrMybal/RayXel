@@ -8,7 +8,8 @@ if /I "%~1"=="courtyard" (
     set "option=-Courtyard"
 )
 set "engine=%UE_5_5_ROOT%"
-if not defined engine set "engine=G:\UnrealEngine\UE_5.5"
+if not defined engine for /f "tokens=2,*" %%a in ('reg query "HKLM\SOFTWARE\EpicGames\Unreal Engine\5.5" /v InstalledDirectory 2^>nul') do set "engine=%%b"
+if not defined engine set "engine=%ProgramFiles%\Epic Games\UE_5.5"
 set "editor=%engine%\Engine\Binaries\Win64\UnrealEditor.exe"
 if not exist "%editor%" (
     echo Definissez UE_5_5_ROOT avec le dossier d'installation d'Unreal Engine 5.5.

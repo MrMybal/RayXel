@@ -1,19 +1,23 @@
 # RayXel pour Blender et Unreal Engine
 
-Les ZIP Windows x64 de `dist` contiennent le moteur Vulkan, les shaders, les modèles et les bibliothèques de débruitage. Le processus **rayxel_worker.exe** s'exécute localement avec sa propre session GPU. Blender et Unreal peuvent conserver leur API graphique habituelle. Les essais ont été effectués sur une RTX 3090.
+Les [archives Windows x64](https://github.com/MrMybal/RayXel/releases/tag/v0.2.0) et les ZIP compilés dans `dist` contiennent le moteur Vulkan, les shaders, les modèles et les bibliothèques de débruitage. Le processus **rayxel_worker.exe** s'exécute localement avec sa propre session GPU. Blender et Unreal peuvent conserver leur API graphique habituelle. Les essais ont été effectués sur une RTX 3090.
 
 ## Blender
+
+La version 0.4.0 exporte l’image du monde, sa puissance et sa rotation autour de Z. Fermez Blender avant de remplacer le ZIP complet. La mise à jour de la visionneuse ne remplace pas le moteur des plugins.
 
 1. Dans **Édition → Préférences → Extensions**, ouvrir le menu en haut à droite puis **Installer depuis le disque**. Sélectionner `RayXel-Blender-Win64.zip` sans le décompresser. Activer RayXel.
 2. Ouvrir `RayXel-Studio.blend` ou un fichier personnel. Dans les propriétés de rendu, sélectionner **RayXel** comme moteur.
 3. Choisir le pipeline et les rebonds. **F12** calcule l'image de la caméra dans **Render Result**. Blender assure la gestion des couleurs et l'enregistrement. **Échap** interrompt le calcul.
 4. Utiliser le mode **Rendu** de la vue 3D en perspective. **Aperçu (%)** réduit la résolution du viewport sans affecter F12. Chaque vue rendue utilise un processus et une copie de la scène sur le GPU.
 
-L'extension lit les maillages évalués avec leurs modificateurs, les instances, les normales des coins, la carte UV active, les matériaux par face et les lumières. Elle couvre les valeurs simples du Principled BSDF, le verre, l'émission, une couleur de monde uniforme et les images reliées directement à Base Color. Une caméra perspective sans décentrement et des pixels carrés sont requis. Désactiver la région de rendu pour F12. L'aperçu interactif ne reproduit pas le décalage d'un cadre caméra zoomé ou déplacé dans l'interface.
+L'extension lit les maillages évalués avec leurs modificateurs, les instances, les normales des coins, la carte UV active, les matériaux par face et les lumières. Elle couvre les valeurs simples du Principled BSDF, le verre, l'émission, une couleur de monde uniforme ou une HDRI équirectangulaire directement reliée à l’arrière-plan du monde et les images reliées directement à Base Color. Une caméra perspective sans décentrement et des pixels carrés sont requis. Désactiver la région de rendu pour F12. L'aperçu interactif ne reproduit pas le décalage d'un cadre caméra zoomé ou déplacé dans l'interface.
 
 ## Unreal Engine
 
-1. Fermer le projet de destination. Copier `RayXel.uplugin`, `Binaries`, `Resources` et `Source` depuis `build/ue-5.5/Plugins/RayXel` dans le dossier `Plugins/RayXel` du projet. Adapter le numéro de version à l’installation d’Unreal. La version 0.6.3 utilise Niagara et nécessite le processus Vulkan et les shaders correspondants. Vérifier le chemin `MonProjet/Plugins/RayXel/RayXel.uplugin`. Conserver **Resources/Runtime** à côté de **Binaries** et **Source**.
+Le [ZIP Unreal pour Windows x64](https://github.com/MrMybal/RayXel/releases/download/v0.2.0/RayXel-UE-Source-Win64.zip) contient les sources du module éditeur et le moteur Vulkan compilé avec ses ressources. Fermez l’éditeur, extrayez le dossier `RayXel` dans `Plugins` d’un projet C++ puis compilez la cible Editor avec votre version d’Unreal. Pour utiliser le laboratoire du dépôt, suivez les étapes ci-dessous.
+
+1. Fermer le projet de destination. Copier `RayXel.uplugin`, `Binaries`, `Resources` et `Source` depuis `build/ue-5.5/Plugins/RayXel` dans le dossier `Plugins/RayXel` du projet. Adapter le numéro de version à l’installation d’Unreal. La version 0.6.4 utilise Niagara et nécessite le processus Vulkan et les shaders correspondants. Vérifier le chemin `MonProjet/Plugins/RayXel/RayXel.uplugin`. Conserver **Resources/Runtime** à côté de **Binaries** et **Source**.
 2. Ouvrir le projet. Si nécessaire, activer **RayXel** dans **Edit → Plugins** et redémarrer l'éditeur. Les binaires sont liés aux builds locaux. En cas de BuildId différent, recompiler le plugin à partir du code source fourni avec le moteur du projet.
 ### Rendre dans la vue du niveau
 
@@ -50,7 +54,7 @@ L’export accepte les maillages statiques, les instances ISM et HISM et la géo
 
 ## Profondeur de champ
 
-La version 0.3.0 ajoute CyNDOF RT et PT aux trois choix existants. Fermer les anciennes sessions RayXel avant de mettre à jour le ZIP complet.
+Les deux plugins proposent CyNDOF RT et PT. Fermer les anciennes sessions RayXel avant de mettre à jour le ZIP complet.
 
 | Choix | Effet |
 |---|---|

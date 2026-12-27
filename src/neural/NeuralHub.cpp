@@ -27,6 +27,13 @@
 #include <cynm/core/container.hpp>
 #include <cynm/vk/material.hpp>
 
+#if defined(RAYXEL_DISTRIBUTION) && defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -109,6 +116,14 @@ cy3dgne::Float4 previousDepth(const scene::GpuCamera& c) {
 std::filesystem::path resolveModelPath(const std::filesystem::path& file) {
     std::error_code ec;
     if (file.is_absolute()) return file;
+#if defined(RAYXEL_DISTRIBUTION) && defined(_WIN32)
+    wchar_t exe[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    if (n && n < std::size(exe)) {
+        const auto shipped = std::filesystem::path(exe).parent_path() / "models" / file;
+        if (std::filesystem::is_regular_file(shipped, ec)) return shipped;
+    }
+#endif
     const std::filesystem::path local = std::filesystem::path("models") / file;
     if (std::filesystem::exists(local, ec)) return local;
 #ifdef RAYXEL_MODELS_DIR

@@ -1,7 +1,7 @@
 {
     "FileVersion": 3,
-    "Version": 9,
-    "VersionName": "0.6.3",
+    "Version": 10,
+    "VersionName": "0.6.4",
     "FriendlyName": "RayXel",
     "Description": "Render a level viewport with RayXel Vulkan and save multilayer EXRs.",
     "Category": "Rendering",

@@ -4,12 +4,12 @@ title: Intégrer RayXel
 description: Créer une scène avec l’interface C et libérer ses ressources GPU.
 section: RayXel
 order: 6
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Créer une session {#create}
 
-Utilisez les déclarations de `include/rayxel/c_api.h` avec la version correspondante de `rayxel.dll`. Regroupez les bibliothèques et les ressources du moteur. Vérifiez le `RxStatus` de chaque fonction qui en renvoie un.
+Incluez `include/rayxel/c_api.h` et liez la cible CMake `RayXel::Core` dans votre projet source. La compilation standard produit une bibliothèque statique. Regroupez les bibliothèques et les ressources du moteur. Vérifiez le `RxStatus` de chaque fonction qui en renvoie un.
 
 1. Appelez `rxCreateContext` puis `rxCreateScene`. Pour une première image, utilisez `rxScenePopulateCornellBox`. Pour votre propre scène, appelez `rxContextSetSceneBounds` avec sa boîte en mètres avant les modes neuronaux : par défaut, ils ne couvrent qu’une pièce de 3 m.
 2. Réglez la caméra avec `rxSceneSetCamera`. Pour la profondeur de champ, appelez ensuite `rxSceneSetDof`. Le rayon d’ouverture et la distance de mise au point sont exprimés en mètres.

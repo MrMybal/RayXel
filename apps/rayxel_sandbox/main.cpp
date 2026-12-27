@@ -21,6 +21,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #endif
 
@@ -37,11 +38,53 @@ namespace rxs = rayxel::app::rxs;
 std::vector<rayxel::app::Shot> shots(std::begin(rayxel::app::shots), std::end(rayxel::app::shots));
 rayxel::u32 shotCount = 0;
 
+// Keep captures and custom presets outside the files replaced by CyInstaller.
+std::filesystem::path userDir;
+#if defined(_WIN32)
+std::filesystem::path updater;
+void findInstallation() {
+    wchar_t exe[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    if (!n || n >= std::size(exe)) return;
+    const auto root = std::filesystem::path(exe).parent_path();
+    const auto engine = root / "_cyinstall";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(engine / "app-install.json", ec)) return;
+    updater = engine / "cyinstall-ui.exe";
+    if (std::filesystem::is_regular_file(engine / "portable.json", ec)) {
+        userDir = root / "UserData" / "data";
+    } else {
+        wchar_t local[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local)))
+            userDir = std::filesystem::path(local) / "RayXel";
+    }
+}
+
+void checkUpdates(HWND hwnd) {
+    const auto args = L"update ui --wait-pid " + std::to_wstring(GetCurrentProcessId()) + L" --relaunch";
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", updater.c_str(), args.c_str(),
+                                               updater.parent_path().c_str(), SW_SHOWNORMAL)) <= 32)
+        MessageBoxW(hwnd, L"Impossible de lancer CyInstaller. R\u00e9parez RayXel avec le programme d'installation.",
+                    L"RayXel", MB_OK | MB_ICONWARNING);
+}
+#endif
+
+std::filesystem::path bundledMods() {
+#if defined(RAYXEL_DISTRIBUTION) && defined(_WIN32)
+    wchar_t exe[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    if (n && n < std::size(exe)) return std::filesystem::path(exe).parent_path() / "mods";
+#elif defined(RAYXEL_MODS_DIR)
+    if (!std::filesystem::is_directory("mods")) return RAYXEL_MODS_DIR;
+#endif
+    return "mods";
+}
+
 std::filesystem::path intelFile(const rayxel::app::Shot& shot) {
     auto relative = std::filesystem::path("scenes") / "intel" / (std::string(shot.key) + ".rxs");
     std::error_code ec;
     if (std::filesystem::is_regular_file(relative, ec)) return relative;
-    return std::filesystem::path(RAYXEL_MODS_DIR).parent_path() / relative;
+    return bundledMods().parent_path() / relative;
 }
 
 // CyNDL weights baked for a scene, used by the "trained" start mode.
@@ -260,7 +303,7 @@ enum : UINT { PipelineBase = 1000, PresetBase = 1100, ResolutionBase = 1150, Sav
               NdlModelBase = 2520, NdlStepsBase = 2530, NdlProfileBase = 2540, NdlStartBase = 2550,
               NdlCorrectionBase = 2560, NdlSppBase = 2600,
               BounceBase = 2700, ToneBase = 2800, ExposureBase = 2810, ModulesHint = 2900, SplitHint, Shortcuts, GpuName,
-              NdlRunBase = 3000, NdlPointsBase = 5000 };
+              CheckUpdates, NdlRunBase = 3000, NdlPointsBase = 5000 };
 constexpr int kMaxStops = 3; // exposure offset, in stops
 
 std::wstring widen(std::string_view utf8) {
@@ -286,11 +329,15 @@ void refreshMods(SandboxState& s) {
     auto menu = s.presets;
     while (GetMenuItemCount(menu) > static_cast<int>(RenderMode::presets.size())) DeleteMenu(menu, RenderMode::presets.size(), MF_BYPOSITION);
     s.mods.clear();
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(s.modDir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec) && it->path().extension() == ".rxmod" && s.mods.size() < 1024)
-            s.mods.push_back(it->path());
-    }
+    auto scan = [&](const std::filesystem::path& dir) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_regular_file(ec) && it->path().extension() == ".rxmod" && s.mods.size() < 1024)
+                s.mods.push_back(it->path());
+        }
+    };
+    if (!userDir.empty()) scan(bundledMods());
+    scan(s.modDir);
     std::sort(s.mods.begin(), s.mods.end(), [](const auto& a, const auto& b) { return a.stem() < b.stem(); });
     addSeparator(menu);
     addNote(menu, 0, L"Configurations du dossier mods");
@@ -491,6 +538,7 @@ HMENU makeMenu(SandboxState& s) {
     auto help = addPopup(bar, L"Aide");
     addItem(help, VK_F12, L"Ouvrir le manuel\tF12");
     addItem(help, Shortcuts, L"Raccourcis clavier et souris");
+    if (!updater.empty()) addItem(help, CheckUpdates, L"Rechercher des mises \u00e0 jour...");
     addSeparator(help);
     addNote(help, GpuName, L"");
     return bar;
@@ -845,6 +893,8 @@ void menuCommand(HWND hwnd, SandboxState& s, UINT command) {
         changeMode(hwnd, s, RenderMode::preset("cyndl"));
     } else if (command == Shortcuts) {
         showShortcuts(hwnd);
+    } else if (command == CheckUpdates && !updater.empty()) {
+        checkUpdates(hwnd);
     } else if (in(ToneBase, 4)) {
         s.toneMap = static_cast<rayxel::render::ToneMapOperator>(command - ToneBase);
     } else if (in(ExposureBase, 2*kMaxStops+1)) {
@@ -1166,6 +1216,9 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    findInstallation();
+#endif
     for (const auto& shot : rayxel::app::intelShots) {
         std::error_code ec;
         if (std::filesystem::is_regular_file(intelFile(shot), ec)) shots.push_back(shot);
@@ -1180,6 +1233,11 @@ int main(int argc, char** argv) {
     bool benchmark = false;
     bool streamLod = false;
     auto mode = RenderMode::preset("realtime").takeValue();
+    if (argc == 1 && !userDir.empty()) {
+        selected = static_cast<rayxel::u32>(rayxel::app::Set::Jade);
+        mode = RenderMode::preset("balanced").takeValue();
+        validation = false;
+    }
     rayxel::u32 headlessFrames = 8u;
     rayxel::u32 width = 1280u;
     rayxel::u32 height = 720u;
@@ -1453,8 +1511,7 @@ int main(int argc, char** argv) {
         state.mode.settings.neural.enableNfi = true;
         state.mode.settings.stabilize = false;
     }
-    state.modDir = std::filesystem::is_directory("mods") ? std::filesystem::path("mods") :
-                   std::filesystem::path(RAYXEL_MODS_DIR);
+    state.modDir = userDir.empty() ? bundledMods() : userDir / "mods";
     state.resolution = resolution;
     state.width = width;
     state.height = height;
@@ -1792,7 +1849,7 @@ int main(int argc, char** argv) {
                           cfg.ndl.steps, cfg.ndlScale, static_cast<unsigned long long>(stats.ndlFrames),
                           aovName(cfg.displayAov));
             const auto dir = presentTest ? std::filesystem::path(argv[0]).parent_path() / "test-captures"
-                                         : std::filesystem::path("captures") / "CyNDL";
+                                         : userDir / "captures" / "CyNDL";
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);
             auto file = dir / (std::string(name) + ".png");
@@ -1983,9 +2040,11 @@ int main(int argc, char** argv) {
         if (state.requestSave && (!active.finalFrame || qualityReady)) {
             state.requestSave = false;
             state.meter.reset();
-            auto st = session.saveDisplayPpm("rayxel_capture.ppm");
-            if (st) st = session.saveCombinedHdr("rayxel_capture.hdr");
-            if (st) st = session.saveMultiLayerExr("rayxel_capture.exr");
+            std::error_code ec;
+            if (!userDir.empty()) std::filesystem::create_directories(userDir, ec);
+            auto st = session.saveDisplayPpm(userDir / "rayxel_capture.ppm");
+            if (st) st = session.saveCombinedHdr(userDir / "rayxel_capture.hdr");
+            if (st) st = session.saveMultiLayerExr(userDir / "rayxel_capture.exr");
             if (st) std::printf("[RayXel Sandbox] Saved rayxel_capture.{ppm,hdr,exr} (%u spp)\n",
                                 session.stats().accumulatedSamples);
             else std::fprintf(stderr, "Capture failed: %s\n", st.message.c_str());
